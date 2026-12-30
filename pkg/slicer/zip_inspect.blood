@@ -419,3 +419,97 @@ pub fn ensure_job_thumbnail(
     }
     res.thumbnail_path
 }
+
+@derive(std.Json)
+pub struct ModelInfo {
+    pub size_x_mm: f64 = 0.0
+    pub size_y_mm: f64 = 0.0
+    pub size_z_mm: f64 = 0.0
+    pub layer_count: u64 = 0
+    pub plate_count: u64 = 1
+    pub supports_used: bool = false
+    pub filament_type: str = "PLA"
+    pub filament_grams: f64 = 0.0
+    pub estimated_time_sec: u64 = 0
+}
+
+/// Parses bounding dimensions (mm), layer count, supports usage, and slice stats from a `.gcode.3mf`.
+pub fn inspect_model_info(
+    path: str,
+) -> ModelInfo needs { std.sys.Fs } fails { SlicerError } {
+    let raw = std.sys.Fs.read(path) catch {
+        err => fail io_err("failed to read 3mf archive", err)
+    }
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(raw.view_of(), opts) catch {
+        err => fail SlicerError { message: "failed to parse 3mf zip archive ($path): ${std.text.show(err)}" }
+    }
+
+    let gcode_entry = ""
+    let has_slice_info = false
+    let gcode_plates: u64 = 0
+    for entry in archive.entries() {
+        let ep = entry.path
+        let lower = std.text.ascii_lower_str(ep)
+        if ep == "Metadata/slice_info.config" {
+            has_slice_info = true
+        }
+        if ep.starts_with("Metadata/plate_") && lower.ends_with(".gcode") {
+            gcode_plates += 1
+            if ep == "Metadata/plate_1.gcode" || gcode_entry.is_empty() {
+                gcode_entry = ep.clone()
+            }
+        }
+    }
+
+    let meta = ParsedMeta {}
+    let supports_used = false
+    if has_slice_info {
+        let info_res = try archive.bytes("Metadata/slice_info.config", opts)
+        if info_res is .Ok(info_bytes) && !info_bytes.is_empty() {
+            let xml = std.text.from_utf8_lossy(info_bytes.view_of())
+            parse_slice_info_xml(xml, mut meta)
+            if xml.contains("key=\"support_used\" value=\"true\"") {
+                supports_used = true
+            }
+        }
+    }
+
+    let size_x: f64 = 0.0
+    let size_y: f64 = 0.0
+    let size_z: f64 = 0.0
+    if !gcode_entry.is_empty() {
+        let gcode_res = try archive.bytes(gcode_entry, opts)
+        if gcode_res is .Ok(gcode_bytes) && !gcode_bytes.is_empty() {
+            let text = decode_gcode_comment_window(gcode_bytes.view_of())
+            parse_gcode_comments(text, mut meta)
+            let full_gcode = std.text.from_utf8_lossy(gcode_bytes.view_of())
+            let tp = parse_gcode_toolpath(full_gcode)
+            if tp.has_bounds {
+                size_x = std.num.max(0.0, tp.max_x - tp.min_x)
+                size_y = std.num.max(0.0, tp.max_y - tp.min_y)
+                size_z = std.num.max(0.0, tp.max_z)
+            }
+            if !supports_used {
+                for seg in tp.segs {
+                    if seg.kind == KIND_SUPPORT {
+                        supports_used = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    ModelInfo {
+        size_x_mm: size_x
+        size_y_mm: size_y
+        size_z_mm: size_z
+        layer_count: meta.layer_count
+        plate_count: if gcode_plates > 0 { gcode_plates } else { 1 }
+        supports_used: supports_used
+        filament_type: if meta.filament_type.is_empty() { "PLA" } else { meta.filament_type }
+        filament_grams: meta.filament_grams
+        estimated_time_sec: meta.estimated_time_sec
+    }
+}

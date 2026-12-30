@@ -967,6 +967,32 @@ pub fn cmd_jobs(base_url: str, args: [str]) needs { http.Client, std.sys.Stdio }
     println_out(format_jobs_text(jobs))
 }
 
+pub fn cmd_delete_job(base_url: str, args: [str]) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let url = base_url.clone()
+    let job_id = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let raw = args[i]
+        let (flag, inline_val) = split_opt(raw)
+        if flag == "--url" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--url")?
+            url = trim_trailing_slash(v.trim())
+            i = next_i
+        } else if !raw.starts_with("-") && job_id.is_empty() {
+            job_id = raw.trim()
+            i += 1
+        } else {
+            fail CliError { exit_code: 2, message: "Unknown delete-job argument: '$raw'" }
+        }
+    }
+    if job_id.is_empty() {
+        fail CliError { exit_code: 2, message: "Usage: bloodprint delete-job <job_id>" }
+    }
+    let req = http.ClientRequest.delete("$url/api/jobs/$job_id").with_timeout(cli_http_timeout(10_000))
+    let _raw = execute_http_text(req)?
+    println_out("Removed job: $job_id")
+}
+
 pub struct PrepareCliArgs {
     pub api_url: str = "http://127.0.0.1:8420"
     pub as_json: bool = false
@@ -1419,6 +1445,8 @@ pub fn run_cli(args: [str]) -> u8 needs {
             cmd_slice(cfg.api_url, sub_args.view_of())?
         } else if cmd == "jobs" {
             cmd_jobs(cfg.api_url, sub_args.view_of())?
+        } else if cmd == "delete-job" {
+            cmd_delete_job(cfg.api_url, sub_args.view_of())?
         } else if cmd == "prepare" {
             cmd_prepare(cfg.api_url, sub_args.view_of())?
         } else if cmd == "start" {

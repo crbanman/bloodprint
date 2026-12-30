@@ -286,6 +286,19 @@ priv fn db_list_jobs(
     out
 }
 
+priv fn db_delete_job(
+    mut db: bsqlite.Database,
+    id: str,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(id)]
+    let changed = try {
+        db.exec_params("DELETE FROM jobs WHERE id = ?", params.view_of())?
+    } catch {
+        e => fail db_err("delete_job", e)
+    }
+    changed > 0
+}
+
 priv fn db_max_event_seq(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { StoreError } {
     let rs = try {
         db.query("SELECT COALESCE(MAX(seq), 0) FROM events")?

@@ -385,10 +385,28 @@ test "printer controls, safety, SSE stream, camera urls, and webhook validation 
             let wh_body = ok_wh.body_text()?
             assert !wh_body.contains("my-secret")
 
-            // Missing job returns 404 on prepare/start/get
+            // Missing job returns 404 on prepare/start/get/delete/info
             assert srv.get("/api/jobs/missing").status == 404
+            assert srv.get("/api/jobs/missing/info").status == 404
+            assert srv.call(http.TestReq.delete("/api/jobs/missing")).status == 404
             assert srv.call(http.TestReq.post("/api/jobs/missing/prepare")).status == 404
             assert srv.call(http.TestReq.post("/api/jobs/missing/start").body_json(r#"{"confirm_token":"abc"}"#)).status == 404
+
+            // Job info & delete lifecycle
+            st.save_job(core.PrintJob {
+                id: "job-del-1"
+                name: "removable.stl"
+                status: "sliced"
+                filament_type: "PLA"
+                filament_grams: 12.5
+                estimated_time_sec: 900
+            })?
+            let info_res = srv.get("/api/jobs/job-del-1/info")
+            assert info_res.status == 200
+            assert (info_res.body_text()?).contains("\"filament_type\":\"PLA\"")
+            let del_res = srv.call(http.TestReq.delete("/api/jobs/job-del-1"))
+            assert del_res.status == 200
+            assert srv.get("/api/jobs/job-del-1").status == 404
         }
     }
 }

@@ -34,6 +34,8 @@ priv const RT_ADD_WEBHOOK: u32 = 29
 priv const RT_DELETE_WEBHOOK: u32 = 30
 priv const RT_CAMERA_SNAPSHOT: u32 = 31
 priv const RT_CAMERA_URLS: u32 = 32
+priv const RT_DELETE_JOB: u32 = 33
+priv const RT_JOB_INFO: u32 = 34
 
 @derive(std.Json)
 priv struct ApiErrorBody {
@@ -340,6 +342,8 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/slice", RT_SLICE)?
     b.add(.Get, "/api/jobs", RT_LIST_JOBS)?
     b.add(.Get, "/api/jobs/{id}", RT_GET_JOB)?
+    b.add(.Delete, "/api/jobs/{id}", RT_DELETE_JOB)?
+    b.add(.Get, "/api/jobs/{id}/info", RT_JOB_INFO)?
     b.add(.Get, "/api/jobs/{id}/thumbnail", RT_JOB_THUMBNAIL)?
     b.add(.Post, "/api/jobs/{id}/prepare", RT_PREPARE_JOB)?
     b.add(.Post, "/api/jobs/{id}/start", RT_START_JOB)?
@@ -693,6 +697,87 @@ priv fn handle_slice(
     http.Response.json(201, job)
 }
 
+priv fn remove_file_if_inside(base_dir: str, path: str) needs { std.sys.Fs } {
+    if path.is_empty() || base_dir.is_empty() {
+        return
+    }
+    let abs_base = std.sys.Fs.resolve(base_dir) catch { std.sys.IoError { .. } => return }
+    let abs_path = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return }
+    if abs_path.starts_with(abs_base) && abs_path.len() > abs_base.len() {
+        let _ = try std.sys.Fs.remove(abs_path)
+    }
+}
+
+priv fn handle_delete_job(
+    cfg: core.AppConfig,
+    st: store.Store,
+    job_id: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let maybe_job = try {
+        st.get_job(job_id)?
+    } catch {
+        store.StoreError { message } => return json_error(500, message)
+    }
+    let .Some(job) = maybe_job else {
+        return json_error(404, "Job not found")
+    }
+    let deleted = try {
+        st.delete_job(job_id)?
+    } catch {
+        store.StoreError { message } => return json_error(500, message)
+    }
+    if !deleted {
+        return json_error(404, "Job not found")
+    }
+    let sliced_dir = std.path.join(cfg.data_dir, "sliced")
+    remove_file_if_inside(sliced_dir, job.sliced_3mf_path)
+    remove_file_if_inside(sliced_dir, job.thumbnail_path)
+    let _ = try {
+        let _ev = st.append_event("job.deleted", "Removed job: ${job.name}", "{\"id\":\"$job_id\"}", now_ms())?
+        ()
+    } catch {
+        store.StoreError { .. } => ()
+    }
+    http.Response.json(200, DeletedResponse { deleted: true })
+}
+
+priv fn handle_job_info(
+    st: store.Store,
+    job_id: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let maybe_job = try {
+        st.get_job(job_id)?
+    } catch {
+        store.StoreError { message } => return json_error(500, message)
+    }
+    let .Some(job) = maybe_job else {
+        return json_error(404, "Job not found")
+    }
+    if job.sliced_3mf_path.is_empty() {
+        return http.Response.json(200, slicer.ModelInfo {
+            filament_type: job.filament_type
+            filament_grams: job.filament_grams
+            estimated_time_sec: job.estimated_time_sec
+        })
+    }
+    try {
+        let info = slicer.inspect_model_info(job.sliced_3mf_path)?
+        if info.estimated_time_sec == 0 {
+            info.estimated_time_sec = job.estimated_time_sec
+        }
+        if info.filament_grams <= 0.0 {
+            info.filament_grams = job.filament_grams
+        }
+        http.Response.json(200, info)
+    } catch {
+        slicer.SlicerError { .. } => http.Response.json(200, slicer.ModelInfo {
+            filament_type: job.filament_type
+            filament_grams: job.filament_grams
+            estimated_time_sec: job.estimated_time_sec
+        })
+    }
+}
+
 priv fn handle_job_thumbnail(
     cfg: core.AppConfig,
     st: store.Store,
@@ -987,6 +1072,14 @@ pub fn handle_api_request_with_bridge(
             } catch {
                 store.StoreError { message } => json_error(500, message)
             }
+        }
+        RT_DELETE_JOB => {
+            let id = req.param(0) ?? ""
+            handle_delete_job(cfg, st, id)
+        }
+        RT_JOB_INFO => {
+            let id = req.param(0) ?? ""
+            handle_job_info(st, id)
         }
         RT_JOB_THUMBNAIL => {
             let id = req.param(0) ?? ""

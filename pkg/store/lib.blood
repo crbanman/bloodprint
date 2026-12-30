@@ -242,6 +242,17 @@ pub fn Store.list_jobs(
     })
 }
 
+pub fn Store.delete_job(
+    s: Store,
+    id: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { StoreError } {
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let db = open_db(st.data_dir)?
+        defer bsqlite.Database.close(move db)
+        db_delete_job(mut db, id)?
+    })
+}
+
 pub fn Store.append_event(
     s: Store,
     kind: str,

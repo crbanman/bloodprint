@@ -66,6 +66,23 @@ priv struct GetJobPreviewArgs {
     pub job_id: str
 }
 
+@derive(std.Json)
+priv struct DeleteJobArgs {
+    pub job_id: str
+}
+
+@derive(std.Json)
+priv struct JobPreviewOutput {
+    pub job: core.PrintJob
+    pub model_info: Option<slicer.ModelInfo> = .None
+}
+
+@derive(std.Json)
+priv struct DeleteJobOutput {
+    pub deleted: bool = true
+    pub job_id: str = ""
+}
+
 @derive(std.Json, Copy)
 priv struct GetEventsArgs {
     pub after_seq: Option<u64> = .None
@@ -233,10 +250,18 @@ pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
         )?,
         make_tool(
             "get_job_preview",
-            "Get a visual 3D isometric preview PNG and metadata for a sliced or prepared print job.",
+            "Get a visual 3D isometric preview PNG, model dimensions/layer info, and metadata for a sliced or prepared print job.",
             r#"{"type":"object","properties":{"job_id":{"type":"string","description":"Job ID to preview."}},"required":["job_id"],"additionalProperties":false}"#,
             true,
             false,
+            true,
+        )?,
+        make_tool(
+            "delete_job",
+            "Delete a saved print job and remove its sliced preview artifacts.",
+            r#"{"type":"object","properties":{"job_id":{"type":"string","description":"Job ID to delete."}},"required":["job_id"],"additionalProperties":false}"#,
+            false,
+            true,
             true,
         )?,
         make_tool(
@@ -534,7 +559,19 @@ priv fn handle_tool_get_job_preview(
     let .Some(job) = maybe_job else {
         return mcp.Tool.Result.error("Job not found: $job_id")
     }
-    let result = structured_ok(job)
+    let info: Option<slicer.ModelInfo> = if !job.sliced_3mf_path.is_empty() {
+        try {
+            .Some(slicer.inspect_model_info(job.sliced_3mf_path)?)
+        } catch {
+            slicer.SlicerError { .. } => .None
+        }
+    } else {
+        .None
+    }
+    let result = structured_ok(JobPreviewOutput {
+        job: job.clone()
+        model_info: info
+    })
     if ensure_and_read_job_thumbnail(cfg, st, job) is .Some((bytes, mime)) {
         let b64 = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
         result.content.push(mcp.Content.Image {
@@ -543,6 +580,51 @@ priv fn handle_tool_get_job_preview(
         })
     }
     result
+}
+
+priv fn handle_tool_delete_job(
+    cfg: core.AppConfig,
+    st: store.Store,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let args = call.decode<DeleteJobArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    let job_id = args.job_id.trim()
+    if job_id.is_empty() {
+        return mcp.Tool.Result.error("job_id is required")
+    }
+    let maybe_job = st.get_job(job_id) catch {
+        store.StoreError { message } => return mcp.Tool.Result.error("Failed to load job: $message")
+    }
+    let .Some(job) = maybe_job else {
+        return mcp.Tool.Result.error("Job not found: $job_id")
+    }
+    let deleted = st.delete_job(job_id) catch {
+        store.StoreError { message } => return mcp.Tool.Result.error("Failed to delete job: $message")
+    }
+    if !deleted {
+        return mcp.Tool.Result.error("Job not found: $job_id")
+    }
+    let sliced_dir = std.path.join(cfg.data_dir, "sliced")
+    let abs_base = std.sys.Fs.resolve(sliced_dir) catch { std.sys.IoError { .. } => "" }
+    if !abs_base.is_empty() {
+        for p in [job.sliced_3mf_path, job.thumbnail_path] {
+            if !p.is_empty() {
+                let abs_p = std.sys.Fs.resolve(p) catch { std.sys.IoError { .. } => "" }
+                if abs_p.starts_with(abs_base) && abs_p.len() > abs_base.len() {
+                    let _ = try std.sys.Fs.remove(abs_p)
+                }
+            }
+        }
+    }
+    let _ = try {
+        let _ev = st.append_event("job.deleted", "Removed job: ${job.name}", "{\"id\":\"$job_id\"}", server.now_ms())?
+        ()
+    } catch {
+        store.StoreError { .. } => ()
+    }
+    structured_ok(DeleteJobOutput { deleted: true, job_id: job_id })
 }
 
 priv fn handle_tool_list_jobs(
@@ -998,6 +1080,7 @@ pub fn dispatch_tool_call(
         "list_profiles" => structured_ok(slicer.list_profiles(cfg))
         "list_jobs" => handle_tool_list_jobs(st, call)
         "get_job_preview" => handle_tool_get_job_preview(cfg, st, call)
+        "delete_job" => handle_tool_delete_job(cfg, st, call)
         "get_events" => handle_tool_get_events(st, call)
         "set_plate_clear" => handle_tool_set_plate_clear(st, call)
         "set_manual_approval" => handle_tool_set_manual_approval(st, call)
