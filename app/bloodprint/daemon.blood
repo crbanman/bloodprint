@@ -1,0 +1,697 @@
+namespace bloodprint
+
+@derive(Eq)
+pub struct DaemonError {
+    pub message: str
+}
+
+/// Unified HTTP `Exchange` layer combining the REST/Dashboard/SSE routes from `pkg/server`
+/// and the Streamable HTTP MCP routes from `pkg/mcp` on one shared listener.
+pub layer UnifiedBloodprintExchange(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    bridge: server.TestConnBridge,
+    mcp_bridge: mcp_server.McpBridge,
+): http.Exchange needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Process,
+    crypto.Crypto,
+    http.Client,
+    http.SseHub,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        server.register_routes(mut b)?
+        mcp_server.McpBridge.register_routes(mut b)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if mcp_server.is_mcp_route(req.route_id) {
+            return mcp_bridge.handle_http(meta, mut req)
+        }
+        server.handle_api_request_with_bridge(cfg, st, hub, .Some(bridge), meta, mut req)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+        mcp_bridge.on_disconnect(meta.conn_id.raw())
+    }
+}
+
+priv struct WebhookDeliveryJob {
+    pub sub: core.WebhookSub
+    pub event: core.PrintEvent
+}
+
+priv struct WebhookQueue {
+    priv inner: std.sync.Shared<std.sync.Mutex<Vec<WebhookDeliveryJob>>>
+}
+
+priv fn WebhookQueue.new() -> WebhookQueue {
+    WebhookQueue {
+        inner: std.sync.Shared.new_mutex<Vec<WebhookDeliveryJob>>([])
+    }
+}
+
+priv fn WebhookQueue.share(q: WebhookQueue) -> WebhookQueue {
+    WebhookQueue { inner: q.inner.share() }
+}
+
+priv fn WebhookQueue.release(move q: WebhookQueue) {
+    let WebhookQueue { inner } = move q
+    let _ = std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn WebhookQueue.push(q: WebhookQueue, move job: WebhookDeliveryJob) {
+    std.sync.Shared.with_mutex(q.inner, { mut items =>
+        if items.len() < 1024 {
+            items.push(move job)
+        }
+    })
+}
+
+priv fn WebhookQueue.drain(q: WebhookQueue) -> Vec<WebhookDeliveryJob> {
+    std.sync.Shared.with_mutex(q.inner, { mut items =>
+        std.mem.take(mut items)
+    })
+}
+
+/// Deduplicates `mcp_bridge.push_event` calls across the immediate printer event persister
+/// and the reactor `EventPumpTicker` so every persisted event `seq` reaches MCP exactly once.
+pub struct McpEventGate {
+    priv inner: std.sync.Shared<std.sync.Mutex<Vec<u64>>>
+}
+
+pub fn McpEventGate.new() -> McpEventGate {
+    McpEventGate {
+        inner: std.sync.Shared.new_mutex<Vec<u64>>([])
+    }
+}
+
+pub fn McpEventGate.share(g: McpEventGate) -> McpEventGate {
+    McpEventGate { inner: g.inner.share() }
+}
+
+pub fn McpEventGate.release(move g: McpEventGate) {
+    let McpEventGate { inner } = move g
+    let _ = std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn McpEventGate.claim(g: McpEventGate, seq: u64) -> bool {
+    std.sync.Shared.with_mutex(g.inner, { mut seen =>
+        if seen.contains(seq) {
+            return false
+        }
+        if seen.len() >= 512 {
+            let trimmed: Vec<u64> = Vec.with_capacity(256)
+            for i in 256..seen.len() {
+                trimmed.push(seen[i])
+            }
+            seen = move trimmed
+        }
+        seen.push(seq)
+        true
+    })
+}
+
+priv fn push_mcp_event_once(
+    gate: McpEventGate,
+    mcp_bridge: mcp_server.McpBridge,
+    ev: core.PrintEvent,
+) {
+    if gate.claim(ev.seq) {
+        mcp_bridge.push_event(ev)
+    }
+}
+
+/// Reactor ticker draining `Store.subscribe_events()` into `http.SseHub`, `WebhookQueue`,
+/// and `mcp_bridge.push_event`.
+priv layer EventPumpTicker(
+    st: store.Store,
+    ev_ch: std.sync.Channel<core.PrintEvent>,
+    wq: WebhookQueue,
+    mcp_bridge: mcp_server.McpBridge,
+    mcp_gate: McpEventGate,
+): http.Ticker needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        loop {
+            match ev_ch.try_recv() {
+                .Ok(ev) => {
+                    let _ = http.SseHub.publish("events", server.event_to_sse_frame(ev))
+                    push_mcp_event_once(mcp_gate, mcp_bridge, ev)
+                    let subs = try {
+                        st.list_webhooks()?
+                    } catch {
+                        store.StoreError { .. } => []
+                    }
+                    for sub in subs {
+                        if server.webhook_matches(sub, ev.kind) {
+                            wq.push(WebhookDeliveryJob {
+                                sub: sub.clone()
+                                event: ev.clone()
+                            })
+                        }
+                    }
+                }
+                .Err(std.sync.TryRecvError.Empty) => break
+                .Err(std.sync.TryRecvError.Closed) => break
+            }
+        }
+        http.TickAction.Continue
+    }
+}
+
+priv fn parse_bind_addr(host: str) -> u32 {
+    let h = host.trim()
+    if h.is_empty() || h == "0.0.0.0" || h == "*" {
+        return http.ANY_ADDR
+    }
+    if h == "localhost" {
+        return http.LOOPBACK
+    }
+    match http.parse_ip(h) {
+        .Some(http.Ip.V4 { addr }) => addr
+        _ => http.LOOPBACK
+    }
+}
+
+priv fn is_printer_configured(pcfg: core.PrinterConfig) -> bool {
+    !pcfg.host.trim().is_empty() && !pcfg.serial.trim().is_empty() && !pcfg.access_code.trim().is_empty()
+}
+
+priv fn load_configured_printer(
+    st: store.Store,
+) -> Option<core.PrinterConfig> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto } {
+    let loaded = try {
+        st.load_printer_config()?
+    } catch {
+        store.StoreError { .. } => return .None
+    }
+    match loaded {
+        .Some(pcfg) if is_printer_configured(pcfg) => .Some(pcfg)
+        _ => .None
+    }
+}
+
+priv linear struct ConfigWatchArgs {
+    pub st: store.Store
+    pub expected_cfg: core.PrinterConfig
+}
+
+priv fn ConfigWatchArgs.release(move a: ConfigWatchArgs) {
+    let ConfigWatchArgs { st, expected_cfg: _ } = move a
+    st.release()
+}
+
+pub linear struct PrinterTaskArgs {
+    pub st: store.Store
+    pub hub: printer.PrinterHub
+    pub ev_sink: std.sync.Sink<core.PrintEvent>
+}
+
+pub fn PrinterTaskArgs.release(move a: PrinterTaskArgs) {
+    let PrinterTaskArgs { st, hub, ev_sink } = move a
+    st.release()
+    hub.release()
+    std.sync.Sink.release(move ev_sink)
+}
+
+priv linear struct PersistTaskArgs {
+    pub st: store.Store
+    pub mcp_bridge: mcp_server.McpBridge
+    pub ev_ch: std.sync.Channel<core.PrintEvent>
+}
+
+priv fn PersistTaskArgs.release(move a: PersistTaskArgs) {
+    let PersistTaskArgs { st, mcp_bridge, ev_ch } = move a
+    st.release()
+    mcp_bridge.release()
+    std.sync.Channel.release(move ev_ch)
+}
+
+/// Runs the printer loop (mock or live MQTT). In live mode, polls every 2s until the printer
+/// is configured, and cleanly restarts the MQTT session whenever the stored config changes.
+pub fn run_printer_runner(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    ev_sink: std.sync.Sink<core.PrintEvent>,
+    cancel: std.tasks.CancelToken,
+) needs {
+    printer.TlsSys,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    crypto.Crypto,
+} {
+    if cfg.mock_printer {
+        printer.run_mock_loop(hub, ev_sink, cancel)
+        return
+    }
+
+    while !cancel.is_cancelled() {
+        let maybe_cfg = load_configured_printer(st)
+        let .Some(pcfg) = maybe_cfg else {
+            let _ = cancel.wait_timeout(2_000_000_000)
+            continue
+        }
+
+        let session_cancel = std.tasks.CancelSource.new()
+        defer session_cancel.close()
+        let session_tok = session_cancel.token()
+
+        let watch_ch: std.sync.Channel<ConfigWatchArgs> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move watch_ch) { move a => a.release() }
+        match watch_ch.try_send(ConfigWatchArgs {
+            st: st.share()
+            expected_cfg: pcfg.clone()
+        }) {
+            .Ok(()) => ()
+            .Err(.Full { item }) => item.release()
+            .Err(.Closed { item }) => item.release()
+        }
+
+        scope {
+            let watcher = fork {
+                match try watch_ch.recv() {
+                    .Ok(wargs) => {
+                        let ConfigWatchArgs { st: st_watch, expected_cfg } = move wargs
+                        defer st_watch.release()
+                        let ticks: u64 = 0
+                        while !session_tok.is_cancelled() {
+                            if cancel.is_cancelled() {
+                                session_tok.cancel()
+                                break
+                            }
+                            let _ = cancel.wait_timeout(250_000_000)
+                            if cancel.is_cancelled() {
+                                session_tok.cancel()
+                                break
+                            }
+                            ticks += 1
+                            if ticks >= 8 {
+                                ticks = 0
+                                let current = load_configured_printer(st_watch)
+                                let changed = match current {
+                                    .Some(cur) => cur != expected_cfg
+                                    .None => true
+                                }
+                                if changed {
+                                    std.sys.Stdio.eprintln("bloodprint: printer configuration changed, restarting MQTT loop")
+                                    session_tok.cancel()
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    .Err(_) => ()
+                }
+            }
+
+            let mqtt_res = try printer.run_mqtt_loop(hub, pcfg, ev_sink, session_tok)
+            if mqtt_res is .Err(printer.PrinterError { message }) {
+                if !cancel.is_cancelled() {
+                    std.sys.Stdio.eprintln("bloodprint: printer MQTT loop exited: $message")
+                }
+            }
+            session_tok.cancel()
+            let _ = std.tasks.Task.join_ok(move watcher)
+        }
+
+        if !cancel.is_cancelled() {
+            let _ = cancel.wait_timeout(500_000_000)
+        }
+    }
+}
+
+/// Drains `printer_ev_ch`, persisting each event into `Store`, pushing to `McpBridge`,
+/// and marking the build plate dirty after finished/failed prints.
+pub fn run_printer_event_persister(
+    st: store.Store,
+    mcp_bridge: mcp_server.McpBridge,
+    mcp_gate: McpEventGate,
+    printer_ev_ch: std.sync.Channel<core.PrintEvent>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    loop {
+        match printer_ev_ch.recv_timeout(50_000_000) {
+            .Ok(ev) => {
+                let ts = if ev.ts_ms == 0 { server.now_ms() } else { ev.ts_ms }
+                let saved_res = try st.append_event(ev.kind, ev.summary, ev.payload_json, ts)
+                if saved_res is .Ok(saved_ev) {
+                    push_mcp_event_once(mcp_gate, mcp_bridge, saved_ev)
+                }
+                if ev.kind == "print.finished" || ev.kind == "print.failed" {
+                    let note = "Auto-marked dirty after ${ev.kind}"
+                    let safety_res = try st.set_plate_clear(false, note, ts)
+                    if safety_res is .Ok(updated_safety) {
+                        let plate_ev_res = try st.append_event(
+                            "safety.plate_changed",
+                            "Build plate marked dirty (${ev.kind})",
+                            std.json.encode(updated_safety),
+                            ts,
+                        )
+                        if plate_ev_res is .Ok(plate_ev) {
+                            push_mcp_event_once(mcp_gate, mcp_bridge, plate_ev)
+                        }
+                    }
+                }
+            }
+            .Err(std.sync.RecvTimeoutError.Timeout) => {
+                if stop.load(std.sync.Ordering.Acquire) {
+                    break
+                }
+            }
+            .Err(std.sync.RecvTimeoutError.Closed) => break
+        }
+    }
+}
+
+/// Persister variant for `mcp-stdio` mode where no HTTP `McpBridge` is active.
+pub fn run_stdio_event_persister(
+    st: store.Store,
+    printer_ev_ch: std.sync.Channel<core.PrintEvent>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    loop {
+        match printer_ev_ch.recv_timeout(50_000_000) {
+            .Ok(ev) => {
+                let ts = if ev.ts_ms == 0 { server.now_ms() } else { ev.ts_ms }
+                let ev_res = try st.append_event(ev.kind, ev.summary, ev.payload_json, ts)
+                if ev_res is .Err(store.StoreError { message }) {
+                    std.sys.Stdio.eprintln("bloodprint: failed to persist printer event: $message")
+                }
+                if ev.kind == "print.finished" || ev.kind == "print.failed" {
+                    let note = "Auto-marked dirty after ${ev.kind}"
+                    let safety_res = try st.set_plate_clear(false, note, ts)
+                    if safety_res is .Ok(updated_safety) {
+                        let plate_res = try st.append_event(
+                            "safety.plate_changed",
+                            "Build plate marked dirty (${ev.kind})",
+                            std.json.encode(updated_safety),
+                            ts,
+                        )
+                        if plate_res is .Err(store.StoreError { message }) {
+                            std.sys.Stdio.eprintln("bloodprint: failed to persist safety.plate_changed: $message")
+                        }
+                    }
+                }
+            }
+            .Err(std.sync.RecvTimeoutError.Timeout) => {
+                if stop.load(std.sync.Ordering.Acquire) {
+                    break
+                }
+            }
+            .Err(std.sync.RecvTimeoutError.Closed) => break
+        }
+    }
+}
+
+priv fn webhook_worker_loop(
+    wq: WebhookQueue,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Clock, crypto.Crypto, http.Client } {
+    loop {
+        let jobs = wq.drain()
+        for job in jobs {
+            let _ = server.dispatch_webhook_one(job.sub, job.event)
+        }
+        if stop.load(std.sync.Ordering.Acquire) {
+            break
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+}
+
+priv fn test_conn_worker_loop(
+    bridge: server.TestConnBridge,
+    stop: std.sync.Atomic<bool>,
+) needs { printer.TlsSys, std.sys.Clock } {
+    loop {
+        if bridge.take_pending() is .Some(pcfg) {
+            let res: std.Result<core.PrinterState, str> = try {
+                .Ok(printer.test_connection(pcfg)?)
+            } catch {
+                printer.PrinterError { message } => .Err(message)
+            }
+            bridge.complete(move res)
+        }
+        if stop.load(std.sync.Ordering.Acquire) {
+            break
+        }
+        std.time.sleep(std.time.millis(25))
+    }
+}
+
+pub fn format_startup_banner(
+    cfg: core.AppConfig,
+    printer_host: Option<str>,
+) -> str {
+    let display_host = if cfg.bind_host == "0.0.0.0" || cfg.bind_host == "*" || cfg.bind_host.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        cfg.bind_host.clone()
+    }
+    let mode_line = if cfg.mock_printer {
+        "mock (simulated Bambu Lab X1C)"
+    } else if printer_host is .Some(h) {
+        "live (X1C @ $h)"
+    } else {
+        "live (unconfigured — open dashboard or run 'bloodprint setup')"
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("bloodprint v${core.version()} daemon listening\n")
+    out.push_str("  Bind:       ${cfg.bind_host}:${cfg.bind_port}\n")
+    out.push_str("  Dashboard:  http://$display_host:${cfg.bind_port}/\n")
+    out.push_str("  MCP (HTTP): http://$display_host:${cfg.bind_port}/mcp\n")
+    out.push_str("  Data dir:   ${cfg.data_dir}\n")
+    out.push_str("  Printer:    $mode_line\n")
+    out.push_str("  Tailscale:  tailscale serve --bg http://127.0.0.1:${cfg.bind_port}")
+    out.into_str_lossy()
+}
+
+priv fn run_daemon_inner(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    sig_opt: Option<view std.sys.SignalWatcher>,
+) needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    crypto.Crypto,
+    printer.TlsSys,
+    http.Client,
+} fails { DaemonError } {
+    let mcp_bridge = mcp_server.McpBridge.new(cfg, st, hub)
+    defer mcp_bridge.release()
+
+    // Shared handles for background workers and HTTP layers
+    let st_tick = st.share()
+    defer st_tick.release()
+    let mcp_tick = mcp_bridge.share()
+    defer mcp_tick.release()
+
+    let store_ev_ch = st.subscribe_events()
+    defer std.sync.Channel.release(move store_ev_ch)
+
+    let test_bridge = server.TestConnBridge.new()
+    defer test_bridge.release()
+
+    let wq = WebhookQueue.new()
+    defer wq.release()
+
+    let mcp_gate = McpEventGate.new()
+    defer mcp_gate.release()
+
+    let cancel_src = std.tasks.CancelSource.new()
+    defer cancel_src.close()
+
+    let stop_workers = std.sync.Atomic.new<bool>(false)
+
+    let initial_host: Option<str> = match load_configured_printer(st) {
+        .Some(pcfg) => .Some(pcfg.host.clone())
+        .None => .None
+    }
+
+    let bind_addr = parse_bind_addr(cfg.bind_host)
+    let run_res: std.Result<(), DaemonError> = try {
+        provide {
+            http.SseHub.Memory(http.SseHubConfig {}),
+            EventPumpTicker(st_tick, store_ev_ch, wq, mcp_tick, mcp_gate),
+            http.WorkerLane.None,
+            http.PipeLane.None,
+            UnifiedBloodprintExchange(cfg, st, hub, test_bridge, mcp_bridge),
+        } {
+            let server_cfg = http.ServerConfig {
+                addr: bind_addr
+                port: cfg.bind_port.to_u16()
+                tick_ms: .Some(50)
+                config: http.Config {
+                    // Allow up to 64 MiB model uploads (.stl / .3mf).
+                    max_body: 64 * 1024 * 1024
+                }
+            }
+            let (bound, handle) = http.BoundServer.bind(move server_cfg)?
+            defer handle.release()
+
+            std.sys.Stdio.eprintln(format_startup_banner(cfg, initial_host))
+
+            let test_bridge_worker = test_bridge.share()
+            defer test_bridge_worker.release()
+            let wq_worker = wq.share()
+            defer wq_worker.release()
+            let mcp_gate_persist = mcp_gate.share()
+            defer mcp_gate_persist.release()
+
+            let printer_ev_ch: std.sync.Channel<core.PrintEvent> = std.sync.Channel.new(256)
+            let printer_ev_sink = printer_ev_ch.sink()
+
+            let printer_args_ch: std.sync.Channel<PrinterTaskArgs> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move printer_args_ch) { move a => a.release() }
+            match printer_args_ch.try_send(PrinterTaskArgs {
+                st: st.share()
+                hub: hub.share()
+                ev_sink: move printer_ev_sink
+            }) {
+                .Ok(()) => ()
+                .Err(.Full { item }) => item.release()
+                .Err(.Closed { item }) => item.release()
+            }
+
+            let persist_args_ch: std.sync.Channel<PersistTaskArgs> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move persist_args_ch) { move a => a.release() }
+            match persist_args_ch.try_send(PersistTaskArgs {
+                st: st.share()
+                mcp_bridge: mcp_bridge.share()
+                ev_ch: move printer_ev_ch
+            }) {
+                .Ok(()) => ()
+                .Err(.Full { item }) => item.release()
+                .Err(.Closed { item }) => item.release()
+            }
+
+            let cancel_tok = cancel_src.token()
+
+            let srv_err: Option<DaemonError> = scope {
+                let printer_task = fork {
+                    match try printer_args_ch.recv() {
+                        .Ok(pargs) => {
+                            let PrinterTaskArgs { st: st_p, hub: hub_p, ev_sink } = move pargs
+                            defer st_p.release()
+                            defer hub_p.release()
+                            defer std.sync.Sink.release(move ev_sink)
+                            run_printer_runner(cfg, st_p, hub_p, ev_sink, cancel_tok)
+                        }
+                        .Err(_) => ()
+                    }
+                }
+                let persist_task = fork {
+                    match try persist_args_ch.recv() {
+                        .Ok(eargs) => {
+                            let PersistTaskArgs { st: st_e, mcp_bridge: mcp_e, ev_ch } = move eargs
+                            defer st_e.release()
+                            defer mcp_e.release()
+                            defer std.sync.Channel.release(move ev_ch)
+                            run_printer_event_persister(st_e, mcp_e, mcp_gate_persist, ev_ch, stop_workers)
+                        }
+                        .Err(_) => ()
+                    }
+                }
+                let wh_task = fork {
+                    webhook_worker_loop(wq_worker, stop_workers)
+                }
+                let conn_task = fork {
+                    test_conn_worker_loop(test_bridge_worker, stop_workers)
+                }
+
+                let err_opt: Option<DaemonError> = match sig_opt {
+                    .Some(w) => {
+                        try {
+                            bound.run_on_signals(w)?
+                            .None
+                        } catch {
+                            std.sys.IoError { .. } => .Some(DaemonError { message: "HTTP server I/O error" })
+                            _ => .Some(DaemonError { message: "HTTP route conflict" })
+                        }
+                    }
+                    .None => {
+                        try {
+                            bound.run()?
+                            .None
+                        } catch {
+                            std.sys.IoError { .. } => .Some(DaemonError { message: "HTTP server I/O error" })
+                            _ => .Some(DaemonError { message: "HTTP route conflict" })
+                        }
+                    }
+                }
+
+                cancel_src.cancel()
+                stop_workers.store(true, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join_ok(move printer_task)
+                let _ = std.tasks.Task.join_ok(move persist_task)
+                let _ = std.tasks.Task.join_ok(move wh_task)
+                let _ = std.tasks.Task.join_ok(move conn_task)
+                err_opt
+            }
+            match srv_err {
+                .Some(e) => fail e
+                .None => ()
+            }
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(DaemonError { message: "Failed to bind HTTP server on ${cfg.bind_host}:${cfg.bind_port}" })
+        DaemonError { message } => .Err(DaemonError { message })
+    }
+
+    match run_res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Runs the unified `bloodprint` daemon: HTTP dashboard/REST/SSE + MCP Streamable HTTP +
+/// background printer runner + event persister + webhook worker + connection-test worker.
+pub fn run_daemon(
+    cfg: core.AppConfig,
+) needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    crypto.Crypto,
+    printer.TlsSys,
+    http.Client,
+} fails { DaemonError } {
+    if cfg.bind_port == 0 || cfg.bind_port > 65535 {
+        fail DaemonError { message: "Invalid bind port: ${cfg.bind_port}" }
+    }
+
+    let st = store.Store.open(cfg.data_dir) catch {
+        store.StoreError { message } => fail DaemonError { message: "Failed to open store at '${cfg.data_dir}': $message" }
+    }
+    defer st.release()
+
+    let hub = printer.PrinterHub.new()
+    defer hub.release()
+
+    // Watch SIGINT/SIGTERM before spawning worker threads so Linux signal mask is inherited cleanly.
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+
+    match move sig_watcher_opt {
+        .Some(w) => {
+            defer {
+                let _ = try std.sys.SignalWatcher.close(move w)
+            }
+            run_daemon_inner(cfg, st, hub, .Some(w))?
+        }
+        .None => run_daemon_inner(cfg, st, hub, .None)?
+    }
+}

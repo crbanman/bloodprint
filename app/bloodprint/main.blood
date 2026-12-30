@@ -1,6 +1,236 @@
 namespace bloodprint
 
+priv struct LocalClientSlot {
+    pub gen: u32
+    pub body: Vec<u8>
+    pub offset: u64
+    pub open: bool
+}
+
+priv struct LocalClientState {
+    pub cap: http.BodyMintCap
+    pub slots: Vec<LocalClientSlot>
+}
+
+priv fn local_client_store_new() -> std.sync.Shared<std.sync.Mutex<LocalClientState>> {
+    std.sync.Shared.new_mutex<LocalClientState>(LocalClientState {
+        cap: http.next_client_issuer()
+        slots: []
+    })
+}
+
+priv fn local_client_store_shutdown(move state: std.sync.Shared<std.sync.Mutex<LocalClientState>>) {
+    let _ = std.sync.Shared.release_mutex(move state)
+}
+
+priv fn local_client_invalid_handle(detail: str) -> http.ClientError {
+    http.ClientError.Request {
+        method: http.Method.Get
+        url: ""
+        kind: http.RequestError.BodyRead { detail: detail.clone() }
+    }
+}
+
+priv fn local_client_open(
+    state: std.sync.Shared<std.sync.Mutex<LocalClientState>>,
+    allow_http: bool,
+    allow_private_ips: bool,
+    req: http.ClientRequest,
+) -> http.OpenedResponse needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { http.ClientError } {
+    let stream_cfg = http.StreamConfig {
+        allow_http: allow_http
+        allow_private_ips: allow_private_ips
+        max_body_bytes: if req.max_response_bytes == 0 {
+            .None
+        } else {
+            .Some(req.max_response_bytes)
+        }
+    }
+    let (status, headers, body) = provide { http.TlsNone } {
+        let stream = http.HttpStream.open(req, stream_cfg)?
+        defer http.HttpStream.close(move stream)
+        let st_code = stream.status()
+        let hdrs = stream.headers()
+        let b = stream.read_all_bytes()?
+        (st_code, hdrs, move b)
+    }
+
+    let handle = std.sync.Shared.with_mutex(state, { mut st =>
+        let found_idx: Option<u64> = .None
+        for i in 0..st.slots.len() {
+            if !st.slots[i].open {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        match found_idx {
+            .Some(idx) => {
+                let next_gen = st.slots[idx].gen + 1
+                st.slots[idx] = LocalClientSlot {
+                    gen: next_gen
+                    body: move body
+                    offset: 0
+                    open: true
+                }
+                http.BodyHandle.mint(st.cap, idx.to_u32(), next_gen)
+            }
+            .None => {
+                let idx = st.slots.len()
+                st.slots.push(LocalClientSlot {
+                    gen: 1
+                    body: move body
+                    offset: 0
+                    open: true
+                })
+                http.BodyHandle.mint(st.cap, idx.to_u32(), 1)
+            }
+        }
+    })
+    http.OpenedResponse.new(status, move headers, move handle)
+}
+
+priv fn local_client_read_body(
+    state: std.sync.Shared<std.sync.Mutex<LocalClientState>>,
+    handle: http.BodyHandle,
+    max_bytes: u64,
+) -> http.ClientBodyChunk fails { http.ClientError } {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let .Some((slot, gen)) = http.BodyHandle.parts(st.cap, handle) else {
+            fail local_client_invalid_handle("body handle belongs to another http.Client provider")
+        }
+        let idx = slot.to_u64()
+        if idx >= st.slots.len() || !st.slots[idx].open || st.slots[idx].gen != gen {
+            fail local_client_invalid_handle("stale or closed body handle")
+        }
+        let total = st.slots[idx].body.len()
+        let off = st.slots[idx].offset
+        if off >= total {
+            return http.ClientBodyChunk { data: [], done: true }
+        }
+        let take = if max_bytes == 0 || off + max_bytes >= total {
+            total - off
+        } else {
+            max_bytes
+        }
+        let chunk: Vec<u8> = Vec.with_capacity(take)
+        for i in off..(off + take) {
+            chunk.push(st.slots[idx].body[i])
+        }
+        st.slots[idx].offset = off + take
+        let done = st.slots[idx].offset >= total
+        http.ClientBodyChunk { data: move chunk, done }
+    })
+}
+
+priv fn local_client_close_body(
+    state: std.sync.Shared<std.sync.Mutex<LocalClientState>>,
+    move handle: http.BodyHandle,
+) fails { http.ClientError } {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let .Some((slot, gen)) = http.BodyHandle.unpack(st.cap, move handle) else {
+            fail local_client_invalid_handle("body handle belongs to another http.Client provider")
+        }
+        let idx = slot.to_u64()
+        if idx >= st.slots.len() || !st.slots[idx].open || st.slots[idx].gen != gen {
+            fail local_client_invalid_handle("stale or closed body handle")
+        }
+        st.slots[idx].open = false
+        st.slots[idx].body.clear()
+        st.slots[idx].offset = 0
+    })
+}
+
+priv fn local_client_execute_all(
+    allow_http: bool,
+    allow_private_ips: bool,
+    reqs: [http.ClientRequest],
+) -> Vec<std.Result<http.ClientResponse, http.ClientError>> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    let out: Vec<std.Result<http.ClientResponse, http.ClientError>> = Vec.with_capacity(reqs.len())
+    provide { http.TlsNone } {
+        for req in reqs {
+            let method = req.method
+            let url = req.url.clone()
+            let stream_cfg = http.StreamConfig {
+                allow_http: allow_http
+                allow_private_ips: allow_private_ips
+                max_body_bytes: if req.max_response_bytes == 0 {
+                    .None
+                } else {
+                    .Some(req.max_response_bytes)
+                }
+            }
+            let res: std.Result<http.ClientResponse, http.ClientError> = try {
+                let stream = http.HttpStream.open(req, stream_cfg)?
+                defer http.HttpStream.close(move stream)
+                let status = stream.status()
+                let headers = stream.headers()
+                let body = stream.read_all_bytes()?
+                .Ok(http.ClientResponse {
+                    status: status
+                    headers: headers
+                    body: move body
+                    method: method
+                    url: url
+                })
+            } catch {
+                err => .Err(err)
+            }
+            out.push(move res)
+        }
+    }
+    out
+}
+
+/// Live `http.Client` layer over `http.HttpStream` + `http.TlsNone` that permits cleartext
+/// `http://` and loopback/private RFC 6890 addresses (local daemon, local `go2rtc`, LAN/Tailscale).
+pub layer LocalHttpClient(allow_http: bool, allow_private_ips: bool): http.Client needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    let state: std.sync.Shared<std.sync.Mutex<LocalClientState>> = local_client_store_new()
+    defer local_client_store_shutdown(move state)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        local_client_open(state, allow_http, allow_private_ips, req)?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        local_client_read_body(state, handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        local_client_close_body(state, move handle)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<std.Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        local_client_execute_all(allow_http, allow_private_ips, reqs)
+    }
+}
+
 pub fn main() -> u8 {
-    let _ = core.version()
-    0
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        printer.TlsSys,
+        http.DnsLookup,
+        LocalHttpClient(true, true),
+    } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
 }

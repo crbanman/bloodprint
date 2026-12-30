@@ -1,0 +1,1455 @@
+namespace bloodprint
+
+@derive(Eq)
+pub struct CliError {
+    pub exit_code: u8
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct ApiErrorPayload {
+    pub ok: bool = false
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct StatusPayload {
+    pub printer: core.PrinterState = core.PrinterState {}
+    pub safety: core.SafetyState = core.SafetyState {}
+    pub config: core.PrinterConfigPublic = core.PrinterConfigPublic {}
+    pub camera: slicer.CameraUrls = slicer.CameraUrls {}
+    pub mock_printer: bool = false
+}
+
+@derive(std.Json)
+pub struct AmsPayload {
+    pub active_tray: i64 = -1
+    pub units: Vec<core.AmsUnit> = []
+    pub external_spool: Option<core.AmsTray> = .None
+}
+
+@derive(std.Json)
+pub struct UploadPayload {
+    pub filename: str = ""
+    pub path: str = ""
+    pub size_bytes: u64 = 0
+}
+
+@derive(std.Json)
+priv struct CliPlateClearReq {
+    pub clear: bool = false
+    pub note: str = ""
+}
+
+@derive(std.Json, Copy)
+priv struct CliManualApprovalReq {
+    pub required: bool = false
+}
+
+@derive(std.Json, Copy)
+priv struct CliLightReq {
+    pub on: bool = false
+}
+
+@derive(std.Json, Copy)
+priv struct CliSpeedReq {
+    pub level: u64 = 2
+}
+
+@derive(std.Json)
+priv struct CliSliceReq {
+    pub input_path: str = ""
+    pub filename: str = ""
+    pub name: str = ""
+    pub options: core.SliceOptions = core.SliceOptions {}
+}
+
+@derive(std.Json, Copy)
+priv struct CliPrepareReq {
+    pub preferred_slot: Option<u64> = .None
+    pub bed_leveling: bool = true
+    pub flow_cali: bool = false
+    pub timelapse: bool = false
+}
+
+@derive(std.Json)
+priv struct CliStartReq {
+    pub confirm_token: str = ""
+    pub force_plate_override: bool = false
+    pub human_approved: bool = false
+}
+
+pub fn render_help() -> str {
+    """
+bloodprint v${core.version()} — Bambu Lab X1C 3D printing daemon, MCP server, and CLI
+
+USAGE:
+  bloodprint [GLOBAL FLAGS] <COMMAND> [OPTIONS]
+
+DAEMON & SETUP COMMANDS:
+  serve [OPTIONS]             Start unified HTTP dashboard, REST/SSE API, and MCP server
+    --host <H>                  Bind host (env: BLOODPRINT_HOST, default: 127.0.0.1)
+    --port <P>                  Bind port (env: BLOODPRINT_PORT, default: 8420)
+    --data-dir <D>              Data directory (env: BLOODPRINT_DATA_DIR, default: ./data)
+    --go2rtc-url <U>            go2rtc URL (env: BLOODPRINT_GO2RTC_URL, default: http://127.0.0.1:1984)
+    --slicer-mode <M>           Slicer mode: docker|native (env: BLOODPRINT_SLICER_MODE)
+    --slicer-image <I>          OrcaSlicer Docker image (env: BLOODPRINT_SLICER_IMAGE)
+    --slicer-bin <B>            Native OrcaSlicer binary (env: BLOODPRINT_SLICER_BIN)
+    --slicer-datadir <D>        OrcaSlicer profile dir (env: BLOODPRINT_SLICER_DATADIR)
+    --mock                      Run with simulated X1C printer (env: BLOODPRINT_MOCK=1)
+
+  mcp-stdio [OPTIONS]         Run MCP server over stdio for local AI agent clients
+    --data-dir <D>              Data directory (default: ./data)
+    --mock                      Run with simulated X1C printer
+
+  setup [OPTIONS]             Save encrypted X1C credentials and sync go2rtc.yaml
+    --host <IP>                 Printer LAN IP address (required)
+    --serial <SERIAL>           Printer serial number (required)
+    --code <ACCESS_CODE>        Printer LAN access code (required)
+    --mqtt-port <N>             MQTT TLS port (default: 8883)
+    --ftps-port <N>             FTPS port (default: 990)
+    --camera-port <N>           RTSPS camera port (default: 322)
+    --stream-name <NAME>        go2rtc stream name (default: x1c)
+    --data-dir <D>              Data directory (default: ./data)
+    --test                      Test live MQTT TLS connection after saving
+
+CLIENT COMMANDS (talk to daemon at BLOODPRINT_URL or --url, default http://127.0.0.1:8420):
+  status [--json]             Show printer, safety, config, and camera status
+  ams [--json]                Show AMS trays and active spool
+  plate-clear <true|false> [note]
+                              Mark build plate clear or dirty
+  manual-approval <true|false>
+                              Require or disable manual approval before starting prints
+  upload <file.stl|file.3mf> [--json]
+                              Upload a model file to the daemon
+  slice <input_path> [OPTIONS]
+                              Slice a model and create a print job
+    --filament <PROFILE>        Filament profile name
+    --process <PROFILE>         Process profile name
+    --printer <PROFILE>         Printer profile name
+    --layer-height <MM>         Layer height override (e.g. 0.16)
+    --infill <PCT>              Sparse infill percentage override
+    --supports                  Enable support generation
+    --brim                      Enable brim
+    --plate-type <TYPE>         Build plate type
+    --name <NAME>               Custom job name
+    --json                      Print raw JSON response
+  jobs [--limit N] [--json]   List recent print jobs
+  prepare <job_id> [OPTIONS]  Prepare a job and generate confirmation token
+    --ams-slot <N>              Preferred AMS slot index (0-based)
+    --no-bed-leveling           Disable bed leveling
+    --flow-cali                 Enable flow calibration
+    --timelapse                 Enable timelapse recording
+    --json                      Print raw JSON response
+  start <job_id> --token <TOKEN> [--force-plate] [--approve] [--json]
+                              Upload 3MF to printer and start printing
+  pause                       Pause the active print
+  resume                      Resume a paused print
+  stop                        Stop/cancel the active print
+  light <on|off>              Toggle chamber light
+  speed <1|2|3|4>             Set print speed (1=silent, 2=standard, 3=sport, 4=ludicrous)
+  events [--after N] [--limit N] [--json]
+                              List persisted printer and safety events
+  watch [--after N] [--json]  Tail live events from the daemon
+
+OTHER:
+  version                     Print bloodprint version
+  help, -h, --help            Show this help message
+"""
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes) catch {
+        err => std.sys.Stdio.eprintln("bloodprint: stdout write failed: ${std.text.show(err.kind)}")
+    }
+}
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    write_stdout("$s\n")
+}
+
+priv fn hex_upper_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+pub fn url_encode_component(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        let is_unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '~'
+        if is_unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper_digit((b >> 4) & 0x0F))
+            out.push_byte(hex_upper_digit(b & 0x0F))
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn format_duration(sec: u64) -> str {
+    if sec == 0 {
+        return "0m"
+    }
+    let hours = sec / 3600
+    let mins = (sec % 3600) / 60
+    let rem_s = sec % 60
+    if hours > 0 {
+        "${hours}h ${mins}m"
+    } else if mins > 0 {
+        "${mins}m ${rem_s}s"
+    } else {
+        "${rem_s}s"
+    }
+}
+
+pub fn speed_label(level: u64) -> str {
+    match level {
+        1 => "1 (Silent)"
+        2 => "2 (Standard)"
+        3 => "3 (Sport)"
+        4 => "4 (Ludicrous)"
+        _ => "$level"
+    }
+}
+
+pub fn parse_speed_level(raw: str) -> Option<u64> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "1" || lower == "silent" {
+        .Some(1)
+    } else if lower == "2" || lower == "standard" {
+        .Some(2)
+    } else if lower == "3" || lower == "sport" {
+        .Some(3)
+    } else if lower == "4" || lower == "ludicrous" {
+        .Some(4)
+    } else {
+        .None
+    }
+}
+
+pub fn format_status_text(st: StatusPayload) -> str {
+    let p = st.printer
+    let s = st.safety
+    let c = st.config
+    let out = std.bytes.Bytes.with_capacity(512)
+    let conn_str = if p.connected { "connected" } else { "disconnected" }
+    let mode_str = if st.mock_printer { "mock" } else { "live" }
+    out.push_str("Printer:  $conn_str ($mode_str) | state=${p.gcode_state}\n")
+    if c.configured {
+        out.push_str("Device:   ${c.host} (serial=${c.serial})\n")
+    } else if !st.mock_printer {
+        out.push_str("Device:   not configured (run 'bloodprint setup')\n")
+    }
+    if !p.subtask_name.is_empty() || !p.gcode_file.is_empty() {
+        let job_label = if !p.subtask_name.is_empty() { p.subtask_name.clone() } else { p.gcode_file.clone() }
+        out.push_str("Job:      $job_label (${p.progress_pct}%, layer ${p.layer_num}/${p.total_layer_num}, ~${p.remaining_min}m left)\n")
+    }
+    out.push_str("Temps:    nozzle=${p.nozzle_temp}/${p.nozzle_target_temp}C | bed=${p.bed_temp}/${p.bed_target_temp}C | chamber=${p.chamber_temp}C\n")
+    out.push_str("Fans:     cooling=${p.cooling_fan_pct}% | aux=${p.aux_fan_pct}% | chamber=${p.chamber_fan_pct}%\n")
+    let light_str = if p.chamber_light_on { "on" } else { "off" }
+    out.push_str("Controls: speed=${speed_label(p.speed_level)} | light=$light_str | active_tray=${p.ams_active_tray}\n")
+    let plate_str = if s.plate_clear { "CLEAR" } else { "DIRTY" }
+    let approve_str = if s.require_manual_approval { "required" } else { "not required" }
+    out.push_str("Safety:   plate=$plate_str (${s.plate_note}) | manual_approval=$approve_str\n")
+    if !p.hms_alerts.is_empty() {
+        out.push_str("HMS:      ${p.hms_alerts.len()} active alert(s)\n")
+        for alert in p.hms_alerts {
+            out.push_str("          - [${alert.severity}] ${alert.code_str} (${alert.module}): ${alert.message}\n")
+        }
+    }
+    if !st.camera.snapshot_url.is_empty() {
+        out.push_str("Camera:   ${st.camera.snapshot_url}")
+    }
+    out.into_str_lossy().trim()
+}
+
+pub fn format_ams_text(ams: AmsPayload) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("Active tray: ${ams.active_tray}\n")
+    if ams.units.is_empty() {
+        out.push_str("No AMS units reported.\n")
+    } else {
+        for unit in ams.units {
+            out.push_str("AMS #${unit.id} (humidity=${unit.humidity}, temp=${unit.temp_c}C):\n")
+            for tray in unit.trays {
+                let active_mark = if ams.active_tray >= 0 && ams.active_tray.to_u64() == tray.slot_index { "*" } else { " " }
+                if !tray.present && tray.tray_type.is_empty() {
+                    out.push_str(" $active_mark Slot ${tray.slot_index}: (empty)\n")
+                } else {
+                    let remain = if tray.remain_pct >= 0 { "${tray.remain_pct}%" } else { "n/a" }
+                    let brand = if tray.sub_brands.is_empty() { tray.tray_type.clone() } else { "${tray.tray_type} (${tray.sub_brands})" }
+                    out.push_str(" $active_mark Slot ${tray.slot_index}: $brand | color=#${tray.color_hex} | remain=$remain | nozzle=${tray.nozzle_temp_min}-${tray.nozzle_temp_max}C\n")
+                }
+            }
+        }
+    }
+    if ams.external_spool is .Some(ext) {
+        if ext.present || !ext.tray_type.is_empty() {
+            out.push_str("External spool: ${ext.tray_type} (${ext.sub_brands}) color=#${ext.color_hex}")
+        }
+    }
+    out.into_str_lossy().trim()
+}
+
+pub fn format_jobs_text(jobs: Vec<core.PrintJob>) -> str {
+    if jobs.is_empty() {
+        return "No print jobs found."
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    for job in jobs {
+        out.push_str("${job.id}  [${job.status}]  ${job.name}  (${job.filament_type}, ${job.filament_grams}g, ${format_duration(job.estimated_time_sec)})\n")
+    }
+    out.into_str_lossy().trim()
+}
+
+pub fn format_prepare_text(s: core.PreparePrintSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("Prepared job: ${s.job_id} (${s.name})\n")
+    out.push_str("  Confirm token:   ${s.confirm_token}\n")
+    out.push_str("  Estimated time:  ${format_duration(s.estimated_time_sec)}\n")
+    out.push_str("  Filament:        ${s.filament_type} (${s.filament_grams}g)\n")
+    out.push_str("  AMS match ok:    ${s.ams_match_ok}\n")
+    for w in s.ams_warnings {
+        out.push_str("  AMS warning:     $w\n")
+    }
+    out.push_str("  Plate clear:     ${s.plate_clear}\n")
+    out.push_str("  Manual approval: ${s.require_manual_approval}\n")
+    out.push_str("  Can start now:   ${s.can_start_now}\n")
+    if !s.blockers.is_empty() {
+        out.push_str("  Blockers:\n")
+        for b in s.blockers {
+            out.push_str("    - $b\n")
+        }
+    }
+    out.push_str("  Next: bloodprint start ${s.job_id} --token ${s.confirm_token}")
+    out.into_str_lossy()
+}
+
+pub fn format_event_line(ev: core.PrintEvent) -> str {
+    "[#${ev.seq}] ${ev.ts_ms} ${ev.kind} - ${ev.summary}"
+}
+
+pub fn format_json_output(raw: str) -> str {
+    std.json.format_pretty(raw) catch {
+        std.json.Bad { .. } => raw.clone()
+    }
+}
+
+priv fn split_opt(arg: str) -> (str, Option<str>) {
+    let eq_res = try arg.find("=")
+    match eq_res {
+        .Ok(idx) => (arg[0..idx].clone(), .Some(arg[idx + 1..arg.len()].clone()))
+        .Err(_) => (arg.clone(), .None)
+    }
+}
+
+priv fn next_opt_val(args: [str], i: u64, inline_val: Option<str>, name: str) -> (str, u64) fails { CliError } {
+    if inline_val is .Some(v) {
+        return (v.clone(), i + 1)
+    }
+    if i + 1 >= args.len() {
+        fail CliError { exit_code: 2, message: "Missing value for $name" }
+    }
+    (args[i + 1].clone(), i + 2)
+}
+
+priv fn cli_http_timeout(total_ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 5_000
+        headers_ms: total_ms
+        total_ms: total_ms
+        idle_ms: 30_000
+    }
+}
+
+priv fn extract_api_error(resp: http.ClientResponse) -> str {
+    let txt = resp.text() catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return "HTTP ${resp.status}"
+    }
+    if !txt.trim().is_empty() {
+        let parsed = try std.json.decode<ApiErrorPayload>(txt)
+        if parsed is .Ok(e) {
+            if !e.error.is_empty() {
+                return "HTTP ${resp.status}: ${e.error}"
+            }
+        }
+        return "HTTP ${resp.status}: ${txt.trim()}"
+    }
+    "HTTP ${resp.status}"
+}
+
+pub fn execute_http_text(req: http.ClientRequest) -> str needs { http.Client } fails { CliError } {
+    let resp = http.Client.execute(req) catch {
+        err => fail CliError { exit_code: 1, message: "HTTP request failed: ${err.describe()}" }
+    }
+    if !resp.is_ok() {
+        fail CliError { exit_code: 1, message: extract_api_error(resp) }
+    }
+    resp.text() catch {
+        err => fail CliError { exit_code: 1, message: "Failed to read HTTP response body: ${err.describe()}" }
+    }
+}
+
+priv fn parse_common_client_flags(
+    base_url: str,
+    args: [str],
+) -> (str, bool, Vec<str>) fails { CliError } {
+    let url = base_url.clone()
+    let as_json = false
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let raw = args[i]
+        let (flag, inline_val) = split_opt(raw)
+        if flag == "--url" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--url")?
+            let cleaned = trim_trailing_slash(v.trim())
+            if cleaned.is_empty() {
+                fail CliError { exit_code: 2, message: "Invalid empty value for --url" }
+            }
+            url = cleaned
+            i = next_i
+        } else if flag == "--json" {
+            as_json = true
+            i += 1
+        } else {
+            rest.push(raw.clone())
+            i += 1
+        }
+    }
+    (url, as_json, rest)
+}
+
+priv fn cmd_serve(base: CliConfig, args: [str]) needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    crypto.Crypto,
+    printer.TlsSys,
+    http.Client,
+} fails { CliError } {
+    let (cfg, rest) = apply_flag_overrides(base, args) catch {
+        ConfigError { message } => fail CliError { exit_code: 2, message }
+    }
+    if !rest.is_empty() {
+        fail CliError { exit_code: 2, message: "Unknown argument for 'serve': ${rest[0]}" }
+    }
+    run_daemon(cfg.app) catch {
+        DaemonError { message } => fail CliError { exit_code: 1, message }
+    }
+}
+
+priv linear struct StdioPersistTaskArgs {
+    pub st: store.Store
+    pub ev_ch: std.sync.Channel<core.PrintEvent>
+}
+
+priv fn StdioPersistTaskArgs.release(move a: StdioPersistTaskArgs) {
+    let StdioPersistTaskArgs { st, ev_ch } = move a
+    st.release()
+    std.sync.Channel.release(move ev_ch)
+}
+
+priv fn cmd_mcp_stdio(base: CliConfig, args: [str]) needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    crypto.Crypto,
+    printer.TlsSys,
+    http.Client,
+} fails { CliError } {
+    let (cfg, rest) = apply_flag_overrides(base, args) catch {
+        ConfigError { message } => fail CliError { exit_code: 2, message }
+    }
+    if !rest.is_empty() {
+        fail CliError { exit_code: 2, message: "Unknown argument for 'mcp-stdio': ${rest[0]}" }
+    }
+
+    let st = store.Store.open(cfg.app.data_dir) catch {
+        store.StoreError { message } => fail CliError { exit_code: 1, message: "Failed to open store: $message" }
+    }
+    defer st.release()
+
+    let hub = printer.PrinterHub.new()
+    defer hub.release()
+
+    let printer_ev_ch: std.sync.Channel<core.PrintEvent> = std.sync.Channel.new(256)
+    let printer_ev_sink = printer_ev_ch.sink()
+
+    let printer_args_ch: std.sync.Channel<PrinterTaskArgs> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move printer_args_ch) { move a => a.release() }
+    match printer_args_ch.try_send(PrinterTaskArgs {
+        st: st.share()
+        hub: hub.share()
+        ev_sink: move printer_ev_sink
+    }) {
+        .Ok(()) => ()
+        .Err(.Full { item }) => item.release()
+        .Err(.Closed { item }) => item.release()
+    }
+
+    let persist_args_ch: std.sync.Channel<StdioPersistTaskArgs> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move persist_args_ch) { move a => a.release() }
+    match persist_args_ch.try_send(StdioPersistTaskArgs {
+        st: st.share()
+        ev_ch: move printer_ev_ch
+    }) {
+        .Ok(()) => ()
+        .Err(.Full { item }) => item.release()
+        .Err(.Closed { item }) => item.release()
+    }
+
+    let cancel_src = std.tasks.CancelSource.new()
+    defer cancel_src.close()
+    let cancel_tok = cancel_src.token()
+    let stop_workers = std.sync.Atomic.new<bool>(false)
+
+    let mcp_err: Option<CliError> = scope {
+        let printer_task = fork {
+            match try printer_args_ch.recv() {
+                .Ok(pargs) => {
+                    let PrinterTaskArgs { st: st_p, hub: hub_p, ev_sink } = move pargs
+                    defer st_p.release()
+                    defer hub_p.release()
+                    defer std.sync.Sink.release(move ev_sink)
+                    run_printer_runner(cfg.app, st_p, hub_p, ev_sink, cancel_tok)
+                }
+                .Err(_) => ()
+            }
+        }
+        let persist_task = fork {
+            match try persist_args_ch.recv() {
+                .Ok(eargs) => {
+                    let StdioPersistTaskArgs { st: st_e, ev_ch } = move eargs
+                    defer st_e.release()
+                    defer std.sync.Channel.release(move ev_ch)
+                    run_stdio_event_persister(st_e, ev_ch, stop_workers)
+                }
+                .Err(_) => ()
+            }
+        }
+
+        let err_opt: Option<CliError> = try {
+            mcp_server.serve_stdio(cfg.app, st, hub)?
+            .None
+        } catch {
+            mcp_server.McpError { message } => .Some(CliError { exit_code: 1, message: "MCP stdio failed: $message" })
+        }
+
+        cancel_src.cancel()
+        stop_workers.store(true, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join_ok(move printer_task)
+        let _ = std.tasks.Task.join_ok(move persist_task)
+        err_opt
+    }
+
+    if mcp_err is .Some(e) {
+        fail e
+    }
+}
+
+pub struct SetupArgs {
+    pub data_dir: str = "./data"
+    pub printer_cfg: core.PrinterConfig = core.PrinterConfig {}
+    pub run_test: bool = false
+}
+
+pub fn parse_setup_args(base_data_dir: str, args: [str]) -> SetupArgs fails { CliError } {
+    let out = SetupArgs {
+        data_dir: base_data_dir.clone()
+        printer_cfg: core.PrinterConfig {}
+        run_test: false
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let raw = args[i]
+        let (flag, inline_val) = split_opt(raw)
+        if flag == "--host" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--host")?
+            out.printer_cfg.host = v.trim()
+            i = next_i
+        } else if flag == "--serial" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--serial")?
+            out.printer_cfg.serial = v.trim()
+            i = next_i
+        } else if flag == "--code" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--code")?
+            out.printer_cfg.access_code = v.trim()
+            i = next_i
+        } else if flag == "--mqtt-port" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--mqtt-port")?
+            out.printer_cfg.mqtt_port = parse_port_str(v, "--mqtt-port") catch {
+                ConfigError { message } => fail CliError { exit_code: 2, message }
+            }
+            i = next_i
+        } else if flag == "--ftps-port" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--ftps-port")?
+            out.printer_cfg.ftps_port = parse_port_str(v, "--ftps-port") catch {
+                ConfigError { message } => fail CliError { exit_code: 2, message }
+            }
+            i = next_i
+        } else if flag == "--camera-port" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--camera-port")?
+            out.printer_cfg.camera_port = parse_port_str(v, "--camera-port") catch {
+                ConfigError { message } => fail CliError { exit_code: 2, message }
+            }
+            i = next_i
+        } else if flag == "--stream-name" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--stream-name")?
+            out.printer_cfg.camera_stream_name = v.trim()
+            i = next_i
+        } else if flag == "--data-dir" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--data-dir")?
+            out.data_dir = v
+            i = next_i
+        } else if flag == "--test" {
+            out.run_test = true
+            i += 1
+        } else {
+            fail CliError { exit_code: 2, message: "Unknown argument for 'setup': $raw" }
+        }
+    }
+
+    if out.printer_cfg.host.is_empty() {
+        fail CliError { exit_code: 2, message: "setup requires --host <printer_ip>" }
+    }
+    if out.printer_cfg.serial.is_empty() {
+        fail CliError { exit_code: 2, message: "setup requires --serial <serial>" }
+    }
+    if out.printer_cfg.access_code.is_empty() {
+        fail CliError { exit_code: 2, message: "setup requires --code <access_code>" }
+    }
+    if out.printer_cfg.camera_stream_name.is_empty() {
+        out.printer_cfg.camera_stream_name = "x1c"
+    }
+    out
+}
+
+priv fn cmd_setup(base: CliConfig, args: [str]) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    crypto.Crypto,
+    printer.TlsSys,
+} fails { CliError } {
+    let parsed = parse_setup_args(base.app.data_dir, args)?
+
+    let st = store.Store.open(parsed.data_dir) catch {
+        store.StoreError { message } => fail CliError { exit_code: 1, message: "Failed to open store: $message" }
+    }
+    defer st.release()
+
+    st.save_printer_config(parsed.printer_cfg) catch {
+        store.StoreError { message } => fail CliError { exit_code: 1, message: "Failed to save printer config: $message" }
+    }
+
+    let go2rtc_path = "${parsed.data_dir}/go2rtc/go2rtc.yaml"
+    slicer.sync_go2rtc_config(go2rtc_path, parsed.printer_cfg) catch {
+        slicer.SlicerError { message } => std.sys.Stdio.eprintln("warning: failed to sync go2rtc.yaml: $message")
+    }
+
+    println_out("Saved encrypted X1C config for ${parsed.printer_cfg.host} (serial=${parsed.printer_cfg.serial})")
+    println_out("Synced go2rtc config: $go2rtc_path")
+
+    if parsed.run_test {
+        println_out("Testing MQTT TLS connection to ${parsed.printer_cfg.host}:${parsed.printer_cfg.mqtt_port}...")
+        let state = printer.test_connection(parsed.printer_cfg) catch {
+            printer.PrinterError { message } => fail CliError { exit_code: 1, message: "Connection test failed: $message" }
+        }
+        println_out("Connection OK!")
+        println_out("  State:   ${state.gcode_state}")
+        println_out("  Nozzle:  ${state.nozzle_temp}/${state.nozzle_target_temp}C")
+        println_out("  Bed:     ${state.bed_temp}/${state.bed_target_temp}C")
+        println_out("  Chamber: ${state.chamber_temp}C")
+        println_out("  AMS:     ${state.ams_units.len()} unit(s), active_tray=${state.ams_active_tray}")
+    }
+}
+
+pub fn cmd_status(base_url: str, args: [str]) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let (url, as_json, rest) = parse_common_client_flags(base_url, args)?
+    if !rest.is_empty() {
+        fail CliError { exit_code: 2, message: "Unexpected argument for 'status': ${rest[0]}" }
+    }
+    let req = http.ClientRequest.get("$url/api/status").with_timeout(cli_http_timeout(10_000))
+    let raw = execute_http_text(req)?
+    if as_json {
+        println_out(format_json_output(raw))
+        return
+    }
+    let parsed = std.json.decode<StatusPayload>(raw) catch {
+        std.json.Bad { .. } => {
+            println_out(raw)
+            return
+        }
+    }
+    println_out(format_status_text(parsed))
+}
+
+pub fn cmd_ams(base_url: str, args: [str]) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let (url, as_json, rest) = parse_common_client_flags(base_url, args)?
+    if !rest.is_empty() {
+        fail CliError { exit_code: 2, message: "Unexpected argument for 'ams': ${rest[0]}" }
+    }
+    let req = http.ClientRequest.get("$url/api/ams").with_timeout(cli_http_timeout(10_000))
+    let raw = execute_http_text(req)?
+    if as_json {
+        println_out(format_json_output(raw))
+        return
+    }
+    let parsed = std.json.decode<AmsPayload>(raw) catch {
+        std.json.Bad { .. } => {
+            println_out(raw)
+            return
+        }
+    }
+    println_out(format_ams_text(parsed))
+}
+
+pub fn cmd_plate_clear(base_url: str, args: [str]) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let (url, as_json, rest) = parse_common_client_flags(base_url, args)?
+    if rest.is_empty() {
+        fail CliError { exit_code: 2, message: "Usage: bloodprint plate-clear <true|false> [note]" }
+    }
+    let .Some(clear) = parse_bool_str(rest[0]) else {
+        fail CliError { exit_code: 2, message: "Expected 'true' or 'false', got '${rest[0]}'" }
+    }
+    let note_parts: Vec<str> = []
+    for i in 1..rest.len() {
+        note_parts.push(rest[i].clone())
+    }
+    let note = if note_parts.is_empty() {
+        if clear { "Confirmed clear via CLI" } else { "Marked dirty via CLI" }
+    } else {
+        std.text.join(note_parts, " ")
+    }
+
+    let req = http.ClientRequest.post("$url/api/safety/plate-clear")
+        .with_json(CliPlateClearReq { clear: clear, note: note })
+        .with_timeout(cli_http_timeout(10_000))
+    let raw = execute_http_text(req)?
+    if as_json {
+        println_out(format_json_output(raw))
+        return
+    }
+    let st = std.json.decode<core.SafetyState>(raw) catch {
+        std.json.Bad { .. } => {
+            println_out(raw)
+            return
+        }
+    }
+    let label = if st.plate_clear { "CLEAR" } else { "DIRTY" }
+    println_out("Build plate: $label (${st.plate_note})")
+}
+
+pub fn cmd_manual_approval(base_url: str, args: [str]) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let (url, as_json, rest) = parse_common_client_flags(base_url, args)?
+    if rest.len() != 1 {
+        fail CliError { exit_code: 2, message: "Usage: bloodprint manual-approval <true|false>" }
+    }
+    let .Some(required) = parse_bool_str(rest[0]) else {
+        fail CliError { exit_code: 2, message: "Expected 'true' or 'false', got '${rest[0]}'" }
+    }
+    let req = http.ClientRequest.post("$url/api/safety/manual-approval")
+        .with_json(CliManualApprovalReq { required: required })
+        .with_timeout(cli_http_timeout(10_000))
+    let raw = execute_http_text(req)?
+    if as_json {
+        println_out(format_json_output(raw))
+        return
+    }
+    let st = std.json.decode<core.SafetyState>(raw) catch {
+        std.json.Bad { .. } => {
+            println_out(raw)
+            return
+        }
+    }
+    println_out("Require manual approval: ${st.require_manual_approval}")
+}
+
+pub fn cmd_upload(base_url: str, args: [str]) needs { std.sys.Fs, http.Client, std.sys.Stdio } fails { CliError } {
+    let (url, as_json, rest) = parse_common_client_flags(base_url, args)?
+    if rest.len() != 1 {
+        fail CliError { exit_code: 2, message: "Usage: bloodprint upload <file.stl|file.3mf>" }
+    }
+    let file_path = rest[0]
+    let data = std.sys.Fs.read(file_path) catch {
+        err => fail CliError { exit_code: 1, message: "Failed to read '$file_path': ${std.text.show(err.kind)}" }
+    }
+    let filename = std.path.file_name(file_path) catch {
+        NotFound {} => file_path.clone()
+    }
+    let encoded_name = url_encode_component(filename)
+    let base_req = http.ClientRequest.post("$url/api/models/upload?filename=$encoded_name")
+        .with_bytes_body(move data)
+        .with_timeout(cli_http_timeout(120_000))
+    let req = base_req.with_header("Content-Type", "application/octet-stream") catch {
+        _ => fail CliError { exit_code: 1, message: "Invalid Content-Type header" }
+    }
+    let raw = execute_http_text(req)?
+    if as_json {
+        println_out(format_json_output(raw))
+        return
+    }
+    let up = std.json.decode<UploadPayload>(raw) catch {
+        std.json.Bad { .. } => {
+            println_out(raw)
+            return
+        }
+    }
+    println_out("Uploaded: ${up.filename} (${up.size_bytes} bytes)")
+    println_out("Path:     ${up.path}")
+}
+
+pub struct SliceCliArgs {
+    pub api_url: str = "http://127.0.0.1:8420"
+    pub as_json: bool = false
+    pub input_path: str = ""
+    pub name: str = ""
+    pub options: core.SliceOptions = core.SliceOptions {}
+}
+
+pub fn parse_slice_args(base_url: str, args: [str]) -> SliceCliArgs fails { CliError } {
+    let out = SliceCliArgs {
+        api_url: base_url.clone()
+        as_json: false
+        input_path: ""
+        name: ""
+        options: core.SliceOptions {}
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let raw = args[i]
+        let (flag, inline_val) = split_opt(raw)
+        if flag == "--url" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--url")?
+            out.api_url = trim_trailing_slash(v.trim())
+            i = next_i
+        } else if flag == "--json" {
+            out.as_json = true
+            i += 1
+        } else if flag == "--filament" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--filament")?
+            out.options.filament_profile = v
+            i = next_i
+        } else if flag == "--process" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--process")?
+            out.options.process_profile = v
+            i = next_i
+        } else if flag == "--printer" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--printer")?
+            out.options.printer_profile = v
+            i = next_i
+        } else if flag == "--plate-type" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--plate-type")?
+            out.options.plate_type = v
+            i = next_i
+        } else if flag == "--name" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--name")?
+            out.name = v
+            i = next_i
+        } else if flag == "--layer-height" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--layer-height")?
+            let lh = std.num.parse_f64(v.trim()) catch {
+                std.Malformed { .. } => fail CliError { exit_code: 2, message: "Invalid --layer-height: '$v'" }
+            }
+            if lh <= 0.0 || lh > 1.0 {
+                fail CliError { exit_code: 2, message: "Invalid --layer-height: $lh (must be > 0 and <= 1.0)" }
+            }
+            out.options.layer_height = .Some(lh)
+            i = next_i
+        } else if flag == "--infill" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--infill")?
+            let pct = std.num.parse_u64(v.trim()) catch {
+                std.Malformed { .. } => fail CliError { exit_code: 2, message: "Invalid --infill: '$v'" }
+                std.Overflow { .. } => fail CliError { exit_code: 2, message: "Invalid --infill: '$v'" }
+            }
+            if pct > 100 {
+                fail CliError { exit_code: 2, message: "Invalid --infill: $pct (must be 0..100)" }
+            }
+            out.options.infill_pct = .Some(pct)
+            i = next_i
+        } else if flag == "--supports" {
+            out.options.supports = true
+            i += 1
+        } else if flag == "--brim" {
+            out.options.brim = true
+            i += 1
+        } else if raw.starts_with("-") {
+            fail CliError { exit_code: 2, message: "Unknown option for 'slice': $raw" }
+        } else if out.input_path.is_empty() {
+            out.input_path = raw.clone()
+            i += 1
+        } else {
+            fail CliError { exit_code: 2, message: "Unexpected positional argument for 'slice': $raw" }
+        }
+    }
+    if out.input_path.is_empty() {
+        fail CliError { exit_code: 2, message: "Usage: bloodprint slice <input_path> [OPTIONS]" }
+    }
+    out
+}
+
+pub fn cmd_slice(base_url: str, args: [str]) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let parsed = parse_slice_args(base_url, args)?
+    let req = http.ClientRequest.post("${parsed.api_url}/api/slice")
+        .with_json(CliSliceReq {
+            input_path: parsed.input_path
+            filename: ""
+            name: parsed.name
+            options: parsed.options
+        })
+        .with_timeout(cli_http_timeout(300_000))
+    let raw = execute_http_text(req)?
+    if parsed.as_json {
+        println_out(format_json_output(raw))
+        return
+    }
+    let job = std.json.decode<core.PrintJob>(raw) catch {
+        std.json.Bad { .. } => {
+            println_out(raw)
+            return
+        }
+    }
+    println_out("Sliced job: ${job.id} (${job.name})")
+    println_out("  Status:   ${job.status}")
+    println_out("  Filament: ${job.filament_type} (${job.filament_grams}g)")
+    println_out("  Est time: ${format_duration(job.estimated_time_sec)}")
+    println_out("  Output:   ${job.sliced_3mf_path}")
+    println_out("  Next:     bloodprint prepare ${job.id}")
+}
+
+pub fn cmd_jobs(base_url: str, args: [str]) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let url = base_url.clone()
+    let as_json = false
+    let limit: u64 = 50
+    let i: u64 = 0
+    while i < args.len() {
+        let raw = args[i]
+        let (flag, inline_val) = split_opt(raw)
+        if flag == "--url" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--url")?
+            url = trim_trailing_slash(v.trim())
+            i = next_i
+        } else if flag == "--json" {
+            as_json = true
+            i += 1
+        } else if flag == "--limit" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--limit")?
+            limit = std.num.parse_u64(v.trim()) catch {
+                std.Malformed { .. } => fail CliError { exit_code: 2, message: "Invalid --limit: '$v'" }
+                std.Overflow { .. } => fail CliError { exit_code: 2, message: "Invalid --limit: '$v'" }
+            }
+            i = next_i
+        } else {
+            fail CliError { exit_code: 2, message: "Unknown option for 'jobs': $raw" }
+        }
+    }
+    let req = http.ClientRequest.get("$url/api/jobs?limit=$limit").with_timeout(cli_http_timeout(10_000))
+    let raw = execute_http_text(req)?
+    if as_json {
+        println_out(format_json_output(raw))
+        return
+    }
+    let jobs = std.json.decode<Vec<core.PrintJob>>(raw) catch {
+        std.json.Bad { .. } => {
+            println_out(raw)
+            return
+        }
+    }
+    println_out(format_jobs_text(jobs))
+}
+
+pub struct PrepareCliArgs {
+    pub api_url: str = "http://127.0.0.1:8420"
+    pub as_json: bool = false
+    pub job_id: str = ""
+    pub preferred_slot: Option<u64> = .None
+    pub bed_leveling: bool = true
+    pub flow_cali: bool = false
+    pub timelapse: bool = false
+}
+
+pub fn parse_prepare_args(base_url: str, args: [str]) -> PrepareCliArgs fails { CliError } {
+    let out = PrepareCliArgs {
+        api_url: base_url.clone()
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let raw = args[i]
+        let (flag, inline_val) = split_opt(raw)
+        if flag == "--url" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--url")?
+            out.api_url = trim_trailing_slash(v.trim())
+            i = next_i
+        } else if flag == "--json" {
+            out.as_json = true
+            i += 1
+        } else if flag == "--ams-slot" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--ams-slot")?
+            let slot = std.num.parse_u64(v.trim()) catch {
+                std.Malformed { .. } => fail CliError { exit_code: 2, message: "Invalid --ams-slot: '$v'" }
+                std.Overflow { .. } => fail CliError { exit_code: 2, message: "Invalid --ams-slot: '$v'" }
+            }
+            out.preferred_slot = .Some(slot)
+            i = next_i
+        } else if flag == "--no-bed-leveling" {
+            out.bed_leveling = false
+            i += 1
+        } else if flag == "--flow-cali" {
+            out.flow_cali = true
+            i += 1
+        } else if flag == "--timelapse" {
+            out.timelapse = true
+            i += 1
+        } else if raw.starts_with("-") {
+            fail CliError { exit_code: 2, message: "Unknown option for 'prepare': $raw" }
+        } else if out.job_id.is_empty() {
+            out.job_id = raw.clone()
+            i += 1
+        } else {
+            fail CliError { exit_code: 2, message: "Unexpected argument for 'prepare': $raw" }
+        }
+    }
+    if out.job_id.is_empty() {
+        fail CliError { exit_code: 2, message: "Usage: bloodprint prepare <job_id> [--ams-slot N] [--no-bed-leveling] [--flow-cali] [--timelapse]" }
+    }
+    out
+}
+
+pub fn cmd_prepare(base_url: str, args: [str]) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let parsed = parse_prepare_args(base_url, args)?
+    let encoded_id = url_encode_component(parsed.job_id)
+    let req = http.ClientRequest.post("${parsed.api_url}/api/jobs/$encoded_id/prepare")
+        .with_json(CliPrepareReq {
+            preferred_slot: parsed.preferred_slot
+            bed_leveling: parsed.bed_leveling
+            flow_cali: parsed.flow_cali
+            timelapse: parsed.timelapse
+        })
+        .with_timeout(cli_http_timeout(15_000))
+    let raw = execute_http_text(req)?
+    if parsed.as_json {
+        println_out(format_json_output(raw))
+        return
+    }
+    let summary = std.json.decode<core.PreparePrintSummary>(raw) catch {
+        std.json.Bad { .. } => {
+            println_out(raw)
+            return
+        }
+    }
+    println_out(format_prepare_text(summary))
+}
+
+pub struct StartCliArgs {
+    pub api_url: str = "http://127.0.0.1:8420"
+    pub as_json: bool = false
+    pub job_id: str = ""
+    pub confirm_token: str = ""
+    pub force_plate_override: bool = false
+    pub human_approved: bool = false
+}
+
+pub fn parse_start_args(base_url: str, args: [str]) -> StartCliArgs fails { CliError } {
+    let out = StartCliArgs {
+        api_url: base_url.clone()
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let raw = args[i]
+        let (flag, inline_val) = split_opt(raw)
+        if flag == "--url" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--url")?
+            out.api_url = trim_trailing_slash(v.trim())
+            i = next_i
+        } else if flag == "--json" {
+            out.as_json = true
+            i += 1
+        } else if flag == "--token" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--token")?
+            out.confirm_token = v.trim()
+            i = next_i
+        } else if flag == "--force-plate" {
+            out.force_plate_override = true
+            i += 1
+        } else if flag == "--approve" {
+            out.human_approved = true
+            i += 1
+        } else if raw.starts_with("-") {
+            fail CliError { exit_code: 2, message: "Unknown option for 'start': $raw" }
+        } else if out.job_id.is_empty() {
+            out.job_id = raw.clone()
+            i += 1
+        } else {
+            fail CliError { exit_code: 2, message: "Unexpected argument for 'start': $raw" }
+        }
+    }
+    if out.job_id.is_empty() {
+        fail CliError { exit_code: 2, message: "Usage: bloodprint start <job_id> --token <confirm_token> [--force-plate] [--approve]" }
+    }
+    if out.confirm_token.is_empty() {
+        fail CliError { exit_code: 2, message: "'start' requires --token <confirm_token>" }
+    }
+    out
+}
+
+pub fn cmd_start(base_url: str, args: [str]) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let parsed = parse_start_args(base_url, args)?
+    let encoded_id = url_encode_component(parsed.job_id)
+    let req = http.ClientRequest.post("${parsed.api_url}/api/jobs/$encoded_id/start")
+        .with_json(CliStartReq {
+            confirm_token: parsed.confirm_token
+            force_plate_override: parsed.force_plate_override
+            human_approved: parsed.human_approved
+        })
+        .with_timeout(cli_http_timeout(120_000))
+    let raw = execute_http_text(req)?
+    if parsed.as_json {
+        println_out(format_json_output(raw))
+        return
+    }
+    let job = std.json.decode<core.PrintJob>(raw) catch {
+        std.json.Bad { .. } => {
+            println_out(raw)
+            return
+        }
+    }
+    println_out("Started print job: ${job.id} (${job.name}) -> status=${job.status}")
+}
+
+pub fn cmd_simple_printer_action(
+    base_url: str,
+    endpoint: str,
+    label: str,
+    args: [str],
+) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let (url, as_json, rest) = parse_common_client_flags(base_url, args)?
+    if !rest.is_empty() {
+        fail CliError { exit_code: 2, message: "Unexpected argument for '$label': ${rest[0]}" }
+    }
+    let req = http.ClientRequest.post("$url$endpoint").with_timeout(cli_http_timeout(10_000))
+    let raw = execute_http_text(req)?
+    if as_json {
+        println_out(format_json_output(raw))
+    } else {
+        println_out("Sent printer command: $label")
+    }
+}
+
+pub fn cmd_light(base_url: str, args: [str]) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let (url, as_json, rest) = parse_common_client_flags(base_url, args)?
+    if rest.len() != 1 {
+        fail CliError { exit_code: 2, message: "Usage: bloodprint light <on|off>" }
+    }
+    let .Some(on) = parse_bool_str(rest[0]) else {
+        fail CliError { exit_code: 2, message: "Expected 'on' or 'off', got '${rest[0]}'" }
+    }
+    let req = http.ClientRequest.post("$url/api/printer/light")
+        .with_json(CliLightReq { on: on })
+        .with_timeout(cli_http_timeout(10_000))
+    let raw = execute_http_text(req)?
+    if as_json {
+        println_out(format_json_output(raw))
+    } else {
+        let mode = if on { "on" } else { "off" }
+        println_out("Chamber light set to: $mode")
+    }
+}
+
+pub fn cmd_speed(base_url: str, args: [str]) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let (url, as_json, rest) = parse_common_client_flags(base_url, args)?
+    if rest.len() != 1 {
+        fail CliError { exit_code: 2, message: "Usage: bloodprint speed <1|2|3|4>" }
+    }
+    let .Some(level) = parse_speed_level(rest[0]) else {
+        fail CliError { exit_code: 2, message: "Invalid speed '${rest[0]}' (expected 1..4 or silent|standard|sport|ludicrous)" }
+    }
+    let req = http.ClientRequest.post("$url/api/printer/speed")
+        .with_json(CliSpeedReq { level: level })
+        .with_timeout(cli_http_timeout(10_000))
+    let raw = execute_http_text(req)?
+    if as_json {
+        println_out(format_json_output(raw))
+    } else {
+        println_out("Print speed set to: ${speed_label(level)}")
+    }
+}
+
+pub fn cmd_events(base_url: str, args: [str]) needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let url = base_url.clone()
+    let as_json = false
+    let after_seq: u64 = 0
+    let limit: u64 = 100
+    let i: u64 = 0
+    while i < args.len() {
+        let raw = args[i]
+        let (flag, inline_val) = split_opt(raw)
+        if flag == "--url" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--url")?
+            url = trim_trailing_slash(v.trim())
+            i = next_i
+        } else if flag == "--json" {
+            as_json = true
+            i += 1
+        } else if flag == "--after" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--after")?
+            after_seq = std.num.parse_u64(v.trim()) catch {
+                std.Malformed { .. } => fail CliError { exit_code: 2, message: "Invalid --after: '$v'" }
+                std.Overflow { .. } => fail CliError { exit_code: 2, message: "Invalid --after: '$v'" }
+            }
+            i = next_i
+        } else if flag == "--limit" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--limit")?
+            limit = std.num.parse_u64(v.trim()) catch {
+                std.Malformed { .. } => fail CliError { exit_code: 2, message: "Invalid --limit: '$v'" }
+                std.Overflow { .. } => fail CliError { exit_code: 2, message: "Invalid --limit: '$v'" }
+            }
+            i = next_i
+        } else {
+            fail CliError { exit_code: 2, message: "Unknown option for 'events': $raw" }
+        }
+    }
+    let req = http.ClientRequest.get("$url/api/events?after=$after_seq&limit=$limit")
+        .with_timeout(cli_http_timeout(10_000))
+    let raw = execute_http_text(req)?
+    if as_json {
+        println_out(format_json_output(raw))
+        return
+    }
+    let events = std.json.decode<Vec<core.PrintEvent>>(raw) catch {
+        std.json.Bad { .. } => {
+            println_out(raw)
+            return
+        }
+    }
+    if events.is_empty() {
+        println_out("No events found.")
+        return
+    }
+    for ev in events {
+        println_out(format_event_line(ev))
+    }
+}
+
+/// Fetches one poll batch of events after `cursor`, prints each new event, and returns the
+/// advanced monotonic cursor. Extracted for unit testing.
+pub fn watch_poll_once(
+    base_url: str,
+    cursor: u64,
+    as_json: bool,
+) -> u64 needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let req = http.ClientRequest.get("$base_url/api/events?after=$cursor&limit=100")
+        .with_timeout(cli_http_timeout(10_000))
+    let raw = execute_http_text(req)?
+    let events = std.json.decode<Vec<core.PrintEvent>>(raw) catch {
+        std.json.Bad { .. } => fail CliError { exit_code: 1, message: "Failed to decode /api/events JSON response" }
+    }
+    let next_cursor = cursor
+    for ev in events {
+        if ev.seq > next_cursor {
+            if as_json {
+                println_out(std.json.encode(ev))
+            } else {
+                println_out(format_event_line(ev))
+            }
+            next_cursor = ev.seq
+        }
+    }
+    next_cursor
+}
+
+priv fn watch_loop_with_signals(
+    w: std.sys.SignalWatcher,
+    url: str,
+    start_cursor: u64,
+    as_json: bool,
+) needs { std.sys.Clock, std.sys.Signals, http.Client, std.sys.Stdio } {
+    let cursor = start_cursor
+    loop {
+        match try watch_poll_once(url, cursor, as_json) {
+            .Ok(next_cursor) => {
+                cursor = next_cursor
+            }
+            .Err(CliError { message, .. }) => {
+                std.sys.Stdio.eprintln("watch: $message")
+            }
+        }
+        let got = try {
+            std.sys.Signals.wait(w, .Some(1_000_000_000))?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.time.sleep(std.time.seconds(1))
+                .None
+            }
+        }
+        if got.is_some() {
+            break
+        }
+    }
+}
+
+priv fn watch_loop_plain(
+    url: str,
+    start_cursor: u64,
+    as_json: bool,
+) needs { std.sys.Clock, http.Client, std.sys.Stdio } {
+    let cursor = start_cursor
+    while true {
+        match try watch_poll_once(url, cursor, as_json) {
+            .Ok(next_cursor) => {
+                cursor = next_cursor
+            }
+            .Err(CliError { message, .. }) => {
+                std.sys.Stdio.eprintln("watch: $message")
+            }
+        }
+        std.time.sleep(std.time.seconds(1))
+    }
+}
+
+priv fn cmd_watch(base_url: str, args: [str]) needs {
+    std.sys.Clock,
+    std.sys.Signals,
+    http.Client,
+    std.sys.Stdio,
+} fails { CliError } {
+    let url = base_url.clone()
+    let as_json = false
+    let cursor: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let raw = args[i]
+        let (flag, inline_val) = split_opt(raw)
+        if flag == "--url" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--url")?
+            url = trim_trailing_slash(v.trim())
+            i = next_i
+        } else if flag == "--json" {
+            as_json = true
+            i += 1
+        } else if flag == "--after" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--after")?
+            cursor = std.num.parse_u64(v.trim()) catch {
+                std.Malformed { .. } => fail CliError { exit_code: 2, message: "Invalid --after: '$v'" }
+                std.Overflow { .. } => fail CliError { exit_code: 2, message: "Invalid --after: '$v'" }
+            }
+            i = next_i
+        } else {
+            fail CliError { exit_code: 2, message: "Unknown option for 'watch': $raw" }
+        }
+    }
+
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+
+    match move sig_watcher_opt {
+        .Some(w) => {
+            defer {
+                let _ = try std.sys.SignalWatcher.close(move w)
+            }
+            watch_loop_with_signals(w, url, cursor, as_json)
+        }
+        .None => watch_loop_plain(url, cursor, as_json)
+    }
+}
+
+/// Top-level CLI entrypoint dispatching `args` (`std.os.args()`).
+pub fn run_cli(args: [str]) -> u8 needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    crypto.Crypto,
+    printer.TlsSys,
+    http.Client,
+} {
+    let base_cfg = load_config_from_env() catch {
+        ConfigError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            return 2
+        }
+    }
+
+    let (cfg, rest) = parse_leading_global_flags(base_cfg, args) catch {
+        ConfigError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            return 2
+        }
+    }
+
+    if rest.is_empty() {
+        println_out(render_help())
+        return 0
+    }
+
+    let cmd = rest[0]
+    let sub_args = rest.slice(1, rest.len())
+
+    let res: std.Result<(), CliError> = try {
+        if cmd == "help" || cmd == "--help" || cmd == "-h" {
+            println_out(render_help())
+        } else if cmd == "version" || cmd == "--version" || cmd == "-V" {
+            println_out("bloodprint ${core.version()}")
+        } else if cmd == "serve" {
+            cmd_serve(cfg, sub_args.view_of())?
+        } else if cmd == "mcp-stdio" {
+            cmd_mcp_stdio(cfg, sub_args.view_of())?
+        } else if cmd == "setup" {
+            cmd_setup(cfg, sub_args.view_of())?
+        } else if cmd == "status" {
+            cmd_status(cfg.api_url, sub_args.view_of())?
+        } else if cmd == "ams" {
+            cmd_ams(cfg.api_url, sub_args.view_of())?
+        } else if cmd == "plate-clear" {
+            cmd_plate_clear(cfg.api_url, sub_args.view_of())?
+        } else if cmd == "manual-approval" {
+            cmd_manual_approval(cfg.api_url, sub_args.view_of())?
+        } else if cmd == "upload" {
+            cmd_upload(cfg.api_url, sub_args.view_of())?
+        } else if cmd == "slice" {
+            cmd_slice(cfg.api_url, sub_args.view_of())?
+        } else if cmd == "jobs" {
+            cmd_jobs(cfg.api_url, sub_args.view_of())?
+        } else if cmd == "prepare" {
+            cmd_prepare(cfg.api_url, sub_args.view_of())?
+        } else if cmd == "start" {
+            cmd_start(cfg.api_url, sub_args.view_of())?
+        } else if cmd == "pause" {
+            cmd_simple_printer_action(cfg.api_url, "/api/printer/pause", "pause", sub_args.view_of())?
+        } else if cmd == "resume" {
+            cmd_simple_printer_action(cfg.api_url, "/api/printer/resume", "resume", sub_args.view_of())?
+        } else if cmd == "stop" {
+            cmd_simple_printer_action(cfg.api_url, "/api/printer/stop", "stop", sub_args.view_of())?
+        } else if cmd == "light" {
+            cmd_light(cfg.api_url, sub_args.view_of())?
+        } else if cmd == "speed" {
+            cmd_speed(cfg.api_url, sub_args.view_of())?
+        } else if cmd == "events" {
+            cmd_events(cfg.api_url, sub_args.view_of())?
+        } else if cmd == "watch" {
+            cmd_watch(cfg.api_url, sub_args.view_of())?
+        } else {
+            fail CliError { exit_code: 2, message: "Unknown command: '$cmd' (run 'bloodprint --help')" }
+        }
+        .Ok(())
+    } catch {
+        CliError { exit_code, message } => .Err(CliError { exit_code, message })
+    }
+
+    match res {
+        .Ok(_) => 0
+        .Err(CliError { exit_code, message }) => {
+            std.sys.Stdio.eprintln("error: $message")
+            exit_code
+        }
+    }
+}

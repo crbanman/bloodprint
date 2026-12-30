@@ -1,0 +1,433 @@
+namespace bloodprint
+
+test "load_config_from_map uses defaults when empty" {
+    let env_map: Map<str, str> = Map.new()
+    let cfg = load_config_from_map(env_map)?
+    assert cfg.app.bind_host == "127.0.0.1"
+    assert cfg.app.bind_port == 8420
+    assert cfg.app.data_dir == "./data"
+    assert cfg.app.go2rtc_url == "http://127.0.0.1:1984"
+    assert cfg.app.slicer_mode == "docker"
+    assert cfg.app.slicer_image == "bloodprint-orcaslicer:latest"
+    assert cfg.app.slicer_bin == "orca-slicer"
+    assert cfg.app.slicer_datadir == "./data/orca-profiles"
+    assert !cfg.app.mock_printer
+    assert cfg.api_url == "http://127.0.0.1:8420"
+}
+
+test "load_config_from_map parses all BLOODPRINT_* variables" {
+    let env_map: Map<str, str> = Map.new()
+    env_map.insert("BLOODPRINT_HOST", "0.0.0.0")
+    env_map.insert("BLOODPRINT_PORT", "9090")
+    env_map.insert("BLOODPRINT_DATA_DIR", "/var/lib/bloodprint")
+    env_map.insert("BLOODPRINT_GO2RTC_URL", "http://127.0.0.1:1999/")
+    env_map.insert("BLOODPRINT_SLICER_MODE", "native")
+    env_map.insert("BLOODPRINT_SLICER_IMAGE", "custom-orca:1.0")
+    env_map.insert("BLOODPRINT_SLICER_BIN", "/usr/local/bin/orca-slicer")
+    env_map.insert("BLOODPRINT_SLICER_DATADIR", "/opt/orca")
+    env_map.insert("BLOODPRINT_MOCK", "true")
+    env_map.insert("BLOODPRINT_URL", "http://100.64.0.10:8420/")
+
+    let cfg = load_config_from_map(env_map)?
+    assert cfg.app.bind_host == "0.0.0.0"
+    assert cfg.app.bind_port == 9090
+    assert cfg.app.data_dir == "/var/lib/bloodprint"
+    assert cfg.app.go2rtc_url == "http://127.0.0.1:1999"
+    assert cfg.app.slicer_mode == "native"
+    assert cfg.app.slicer_image == "custom-orca:1.0"
+    assert cfg.app.slicer_bin == "/usr/local/bin/orca-slicer"
+    assert cfg.app.slicer_datadir == "/opt/orca"
+    assert cfg.app.mock_printer
+    assert cfg.api_url == "http://100.64.0.10:8420"
+}
+
+test "load_config_from_map rejects invalid port" {
+    let env_map: Map<str, str> = Map.new()
+    env_map.insert("BLOODPRINT_PORT", "99999")
+    let res = try load_config_from_map(env_map)
+    assert res.is_err()
+}
+
+test "apply_flag_overrides supports both space and equals syntax" {
+    let base = CliConfig {}
+    let args: Vec<str> = [
+        "--host", "0.0.0.0",
+        "--port=8888",
+        "--data-dir", "/tmp/bp-data",
+        "--go2rtc-url=http://127.0.0.1:2984/",
+        "--slicer-mode", "native",
+        "--mock",
+        "--url", "http://127.0.0.1:8888/",
+        "extra",
+    ]
+    let (cfg, rest) = apply_flag_overrides(base, args.view_of())?
+    assert cfg.app.bind_host == "0.0.0.0"
+    assert cfg.app.bind_port == 8888
+    assert cfg.app.data_dir == "/tmp/bp-data"
+    assert cfg.app.go2rtc_url == "http://127.0.0.1:2984"
+    assert cfg.app.slicer_mode == "native"
+    assert cfg.app.mock_printer
+    assert cfg.api_url == "http://127.0.0.1:8888"
+    assert rest.len() == 1
+    assert rest[0] == "extra"
+}
+
+test "parse_leading_global_flags stops at subcommand and preserves setup --host" {
+    let base = CliConfig {}
+    let args: Vec<str> = [
+        "--data-dir", "/tmp/bp",
+        "setup",
+        "--host", "192.168.1.42",
+        "--serial", "00M09A123",
+        "--code", "12345678",
+        "--test",
+    ]
+    let (cfg, rest) = parse_leading_global_flags(base, args.view_of())?
+    assert cfg.app.data_dir == "/tmp/bp"
+    assert cfg.app.bind_host == "127.0.0.1"
+    assert rest[0] == "setup"
+
+    let sub = rest.slice(1, rest.len())
+    let setup = parse_setup_args(cfg.app.data_dir, sub.view_of())?
+    assert setup.data_dir == "/tmp/bp"
+    assert setup.printer_cfg.host == "192.168.1.42"
+    assert setup.printer_cfg.serial == "00M09A123"
+    assert setup.printer_cfg.access_code == "12345678"
+    assert setup.run_test
+}
+
+test "parse_slice_args parses profile and numeric overrides" {
+    let args: Vec<str> = [
+        "benchy.stl",
+        "--filament", "Bambu PETG HF @BBL X1C",
+        "--process=0.16mm Optimal @BBL X1C",
+        "--printer", "Bambu Lab X1 Carbon 0.4 nozzle",
+        "--layer-height", "0.16",
+        "--infill", "25",
+        "--supports",
+        "--brim",
+        "--json",
+    ]
+    let parsed = parse_slice_args("http://127.0.0.1:8420", args.view_of())?
+    assert parsed.input_path == "benchy.stl"
+    assert parsed.as_json
+    assert parsed.options.filament_profile == "Bambu PETG HF @BBL X1C"
+    assert parsed.options.process_profile == "0.16mm Optimal @BBL X1C"
+    assert parsed.options.layer_height == .Some(0.16)
+    assert parsed.options.infill_pct == .Some(25)
+    assert parsed.options.supports
+    assert parsed.options.brim
+}
+
+test "parse_prepare_args and parse_start_args validate required flags" {
+    let prep = parse_prepare_args(
+        "http://127.0.0.1:8420",
+        ["job-42", "--ams-slot", "2", "--no-bed-leveling", "--flow-cali", "--timelapse"],
+    )?
+    assert prep.job_id == "job-42"
+    assert prep.preferred_slot == .Some(2)
+    assert !prep.bed_leveling
+    assert prep.flow_cali
+    assert prep.timelapse
+
+    let start = parse_start_args(
+        "http://127.0.0.1:8420",
+        ["job-42", "--token", "tok-abc", "--force-plate", "--approve"],
+    )?
+    assert start.job_id == "job-42"
+    assert start.confirm_token == "tok-abc"
+    assert start.force_plate_override
+    assert start.human_approved
+
+    let missing_tok = try parse_start_args("http://127.0.0.1:8420", ["job-42"])
+    assert missing_tok.is_err()
+}
+
+test "render_help and format_startup_banner include key endpoints and commands" {
+    let help = render_help()
+    assert help.contains("serve")
+    assert help.contains("mcp-stdio")
+    assert help.contains("setup")
+    assert help.contains("plate-clear")
+    assert help.contains("watch")
+
+    let banner = format_startup_banner(core.AppConfig { bind_port: 8420, mock_printer: true }, .None)
+    assert banner.contains("127.0.0.1:8420")
+    assert banner.contains("/mcp")
+    assert banner.contains("mock")
+    assert banner.contains("tailscale serve")
+}
+
+test "formatters render readable status, ams, jobs, prepare, and events" {
+    let status = StatusPayload {
+        printer: core.PrinterState {
+            connected: true
+            gcode_state: "RUNNING"
+            subtask_name: "benchy"
+            progress_pct: 42
+            layer_num: 42
+            total_layer_num: 100
+            remaining_min: 18
+            nozzle_temp: 220.0
+            nozzle_target_temp: 220.0
+            bed_temp: 55.0
+            bed_target_temp: 55.0
+            chamber_temp: 32.0
+            speed_level: 3
+            chamber_light_on: true
+        }
+        safety: core.SafetyState {
+            plate_clear: true
+            plate_note: "Checked"
+            require_manual_approval: false
+        }
+        mock_printer: true
+    }
+    let st_txt = format_status_text(status)
+    assert st_txt.contains("connected (mock)")
+    assert st_txt.contains("RUNNING")
+    assert st_txt.contains("benchy")
+    assert st_txt.contains("CLEAR")
+    assert st_txt.contains("3 (Sport)")
+
+    let ams_txt = format_ams_text(AmsPayload {
+        active_tray: 1
+        units: [
+            core.AmsUnit {
+                id: 0
+                humidity: 2
+                temp_c: 24.5
+                trays: [
+                    core.AmsTray {
+                        slot_index: 1
+                        tray_type: "PLA"
+                        sub_brands: "Bambu PLA Matte"
+                        color_hex: "161616FF"
+                        remain_pct: 64
+                        nozzle_temp_min: 190
+                        nozzle_temp_max: 230
+                        present: true
+                    }
+                ]
+            }
+        ]
+    })
+    assert ams_txt.contains("* Slot 1: PLA (Bambu PLA Matte)")
+    assert ams_txt.contains("64%")
+
+    let ev_line = format_event_line(core.PrintEvent {
+        seq: 7
+        kind: "print.finished"
+        ts_ms: 1700000000
+        summary: "Completed benchy"
+    })
+    assert ev_line == "[#7] 1700000000 print.finished - Completed benchy"
+    assert url_encode_component("my model #1.stl") == "my%20model%20%231.stl"
+}
+
+test "HTTP client CLI commands work against http.Client.Stub" {
+    provide {
+        std.sys.Host,
+        http.Client.Stub(.empty()),
+    } {
+        let status_body = std.json.encode(StatusPayload {
+            printer: core.PrinterState { connected: true, gcode_state: "IDLE" }
+            safety: core.SafetyState { plate_clear: true, plate_note: "clean" }
+            mock_printer: true
+        })
+        http.ClientStubCtrl.on_get("/api/status", 200, status_body)
+        http.ClientStubCtrl.on_post("/api/printer/pause", 200, "{\"ok\":true}")
+        http.ClientStubCtrl.on_post("/api/printer/light", 200, "{\"ok\":true}")
+        http.ClientStubCtrl.on_post("/api/printer/speed", 200, "{\"ok\":true}")
+        http.ClientStubCtrl.on_get(
+            "/api/events",
+            200,
+            std.json.encode<Vec<core.PrintEvent>>([
+                core.PrintEvent { seq: 5, kind: "printer.connected", ts_ms: 1000, summary: "Connected" }
+                core.PrintEvent { seq: 6, kind: "print.finished", ts_ms: 2000, summary: "Done" }
+            ]),
+        )
+
+        cmd_status("http://127.0.0.1:8420", [])?
+        cmd_simple_printer_action("http://127.0.0.1:8420", "/api/printer/pause", "pause", [])?
+        cmd_light("http://127.0.0.1:8420", ["on"])?
+        cmd_speed("http://127.0.0.1:8420", ["sport"])?
+
+        let cursor = watch_poll_once("http://127.0.0.1:8420", 4, false)?
+        assert cursor == 6
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 5
+        assert reqs[0].url == "http://127.0.0.1:8420/api/status"
+        assert reqs[1].url == "http://127.0.0.1:8420/api/printer/pause"
+        assert reqs[2].url == "http://127.0.0.1:8420/api/printer/light"
+        assert reqs[3].url == "http://127.0.0.1:8420/api/printer/speed"
+        assert reqs[4].url == "http://127.0.0.1:8420/api/events?after=4&limit=100"
+    }
+}
+
+test "UnifiedBloodprintExchange serves both REST and MCP routes" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        http.Client.Stub(.empty()),
+        http.SseHub.None,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-unified-")?
+        defer tmp.close() ?? ()
+        let cfg = core.AppConfig { data_dir: tmp.path().clone(), mock_printer: true }
+        let st = store.Store.open(cfg.data_dir)?
+        defer st.release()
+        let hub = printer.PrinterHub.new()
+        defer hub.release()
+        let bridge = server.TestConnBridge.new()
+        defer bridge.release()
+        let mcp_bridge = mcp_server.McpBridge.new(cfg, st, hub)
+        defer mcp_bridge.release()
+
+        provide { UnifiedBloodprintExchange(cfg, st, hub, bridge, mcp_bridge) } {
+            let srv = http.TestServer.new()?
+            let health = srv.get("/api/health")
+            assert health.status == 200
+            let health_body = health.body_text()?
+            assert health_body.contains("\"ok\":true")
+
+            // MCP route is registered and dispatched to mcp_bridge (returns 501 in stub or 200/4xx once implemented)
+            let mcp_res = srv.post_json("/mcp", core.SafetyState {})
+            assert mcp_res.status != 404
+        }
+    }
+}
+
+test "HTTP client workflow commands (plate-clear, manual-approval, upload, slice, jobs, prepare, start)" {
+    provide {
+        std.sys.Host,
+        http.Client.Stub(.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-cli-upload-")?
+        defer tmp.close() ?? ()
+        let stl_path = "${tmp.path()}/cube part.stl"
+        std.sys.write_text(stl_path, "solid cube\nendsolid cube\n")?
+
+        http.ClientStubCtrl.on_post(
+            "/api/safety/plate-clear",
+            200,
+            std.json.encode(core.SafetyState { plate_clear: true, plate_note: "Visual check ok" }),
+        )
+        http.ClientStubCtrl.on_post(
+            "/api/safety/manual-approval",
+            200,
+            std.json.encode(core.SafetyState { require_manual_approval: true }),
+        )
+        http.ClientStubCtrl.on_post(
+            "/api/models/upload",
+            201,
+            std.json.encode(UploadPayload {
+                filename: "cube part.stl"
+                path: "/data/models/cube_part.stl"
+                size_bytes: 25
+            }),
+        )
+        http.ClientStubCtrl.on_post(
+            "/api/slice",
+            201,
+            std.json.encode(core.PrintJob {
+                id: "job-77"
+                name: "cube part.stl"
+                status: "sliced"
+                filament_type: "PLA"
+                filament_grams: 12.0
+                estimated_time_sec: 900
+            }),
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/jobs",
+            200,
+            std.json.encode<Vec<core.PrintJob>>([
+                core.PrintJob { id: "job-77", name: "cube part.stl", status: "sliced" }
+            ]),
+        )
+        http.ClientStubCtrl.on_post(
+            "/api/jobs/job-77/prepare",
+            200,
+            std.json.encode(core.PreparePrintSummary {
+                job_id: "job-77"
+                confirm_token: "tok-999"
+                name: "cube part.stl"
+                ams_match_ok: true
+                plate_clear: true
+                can_start_now: true
+            }),
+        )
+        http.ClientStubCtrl.on_post(
+            "/api/jobs/job-77/start",
+            200,
+            std.json.encode(core.PrintJob { id: "job-77", name: "cube part.stl", status: "printing" }),
+        )
+
+        let base = "http://127.0.0.1:8420"
+        cmd_plate_clear(base, ["true", "Visual", "check", "ok"])?
+        cmd_manual_approval(base, ["true"])?
+        cmd_upload(base, [stl_path])?
+        cmd_slice(base, ["/data/models/cube_part.stl", "--infill", "20", "--supports"])?
+        cmd_jobs(base, ["--limit", "10"])?
+        cmd_prepare(base, ["job-77", "--ams-slot", "0", "--flow-cali"])?
+        cmd_start(base, ["job-77", "--token", "tok-999", "--approve"])?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 7
+        assert reqs[0].url == "http://127.0.0.1:8420/api/safety/plate-clear"
+        assert reqs[1].url == "http://127.0.0.1:8420/api/safety/manual-approval"
+        assert reqs[2].url == "http://127.0.0.1:8420/api/models/upload?filename=cube%20part.stl"
+        assert reqs[3].url == "http://127.0.0.1:8420/api/slice"
+        assert reqs[4].url == "http://127.0.0.1:8420/api/jobs?limit=10"
+        assert reqs[5].url == "http://127.0.0.1:8420/api/jobs/job-77/prepare"
+        assert reqs[6].url == "http://127.0.0.1:8420/api/jobs/job-77/start"
+    }
+}
+
+test "printer event persister auto-marks plate dirty after print.finished" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-persist-")?
+        defer tmp.close() ?? ()
+        let cfg = core.AppConfig { data_dir: tmp.path().clone(), mock_printer: true }
+        let st = store.Store.open(cfg.data_dir)?
+        defer st.release()
+        let hub = printer.PrinterHub.new()
+        defer hub.release()
+        let mcp_bridge = mcp_server.McpBridge.new(cfg, st, hub)
+        defer mcp_bridge.release()
+        let gate = McpEventGate.new()
+        defer gate.release()
+
+        // Start with a clean build plate.
+        let s0 = st.set_plate_clear(true, "Cleaned by operator", 1000)?
+        assert s0.plate_clear
+
+        let ch: std.sync.Channel<core.PrintEvent> = std.sync.Channel.new(8)
+        defer std.sync.Channel.release(move ch)
+        let _ = ch.try_send(core.PrintEvent {
+            seq: 1
+            kind: "print.finished"
+            ts_ms: 2000
+            summary: "Print completed"
+            payload_json: "{}"
+        })
+        ch.close()
+
+        let stop = std.sync.Atomic.new<bool>(true)
+        run_printer_event_persister(st, mcp_bridge, gate, ch, stop)
+
+        let s1 = st.get_safety()?
+        assert !s1.plate_clear
+        assert s1.plate_note.contains("print.finished")
+
+        let evs = st.list_events_after(0, 10)?
+        assert evs.len() == 2
+        assert evs[0].kind == "print.finished"
+        assert evs[1].kind == "safety.plate_changed"
+    }
+}
