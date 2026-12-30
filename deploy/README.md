@@ -52,15 +52,15 @@ By default, `bloodprint` binds to `127.0.0.1:8420`, reads camera streams from `h
 
 ## 4. Expose securely over Tailscale
 
-Serve the local `bloodprint` web UI and API privately on your tailnet with automatic HTTPS:
+Serve the local `bloodprint` web UI, API, and `/mcp` endpoint privately on your tailnet with automatic HTTPS (pick an unused HTTPS port so you don't overwrite an existing `tailscale serve` binding on 443):
 
 ```sh
-tailscale serve --bg http://127.0.0.1:8420
+tailscale serve --bg --https=12443 http://127.0.0.1:8420
 ```
 
 Check status or tear down later:
 
 ```sh
 tailscale serve status
-tailscale serve --https=443 off
+tailscale serve --https=12443 off
 ```
