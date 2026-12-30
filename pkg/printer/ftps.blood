@@ -110,3 +110,168 @@ pub fn upload_3mf_ftps(
         }
     }
 }
+
+@derive(std.Json, Eq)
+pub struct SdFile {
+    pub name: str = ""
+    pub size_bytes: u64 = 0
+    pub is_dir: bool = false
+}
+
+priv fn parse_ftp_list_line(line: str) -> Option<SdFile> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    // Unix-style FTP LIST line: "drwxr-xr-x 2 root root 4096 Jan 01 00:00 cache"
+    let first = trimmed.byte(0)
+    if (first == 'd' || first == '-' || first == 'l') && trimmed.len() > 20 {
+        let is_dir = first == 'd'
+        let parts: Vec<str> = []
+        let start: u64 = 0
+        let i: u64 = 0
+        let n = trimmed.len()
+        while i < n && parts.len() < 8 {
+            while i < n && (trimmed.byte(i) == ' ' || trimmed.byte(i) == '\t') {
+                i += 1
+            }
+            if i >= n {
+                break
+            }
+            start = i
+            while i < n && trimmed.byte(i) != ' ' && trimmed.byte(i) != '\t' {
+                i += 1
+            }
+            parts.push(trimmed[start..i].clone())
+        }
+        while i < n && (trimmed.byte(i) == ' ' || trimmed.byte(i) == '\t') {
+            i += 1
+        }
+        if parts.len() >= 8 && i < n {
+            let name = trimmed[i..n].trim()
+            if name.is_empty() || name == "." || name == ".." {
+                return .None
+            }
+            let size = std.num.parse_u64(parts[4]) catch { _ => 0 }
+            return .Some(SdFile {
+                name: name
+                size_bytes: size
+                is_dir: is_dir
+            })
+        }
+    }
+    if trimmed == "." || trimmed == ".." {
+        return .None
+    }
+    .Some(SdFile { name: trimmed, size_bytes: 0, is_dir: false })
+}
+
+pub fn list_sd_files_ftps(
+    cfg: core.PrinterConfig,
+    remote_dir: str,
+) -> Vec<SdFile> needs { std.sys.Process } fails { PrinterError } {
+    if cfg.host.trim().is_empty() || cfg.access_code.trim().is_empty() {
+        fail PrinterError { message: "printer host and access code must be configured" }
+    }
+    let clean_dir = strip_leading_slashes(remote_dir.trim())
+    let url = if clean_dir.is_empty() {
+        "ftps://${cfg.host}:${cfg.ftps_port}/"
+    } else if clean_dir.ends_with("/") {
+        "ftps://${cfg.host}:${cfg.ftps_port}/$clean_dir"
+    } else {
+        "ftps://${cfg.host}:${cfg.ftps_port}/$clean_dir/"
+    }
+    let user_arg = "bblp:${cfg.access_code}"
+    let cmd = std.sys.Command {
+        program: "curl"
+        args: [
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--ftp-ssl",
+            "--ssl-reqd",
+            "--insecure",
+            "--connect-timeout",
+            "15",
+            "--user",
+            user_arg,
+            url,
+        ]
+        cwd: ""
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        timeout_ns: 30_000_000_000
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { path, .. } => fail PrinterError {
+            message: redact_secret("failed to execute curl for FTPS list: $path", cfg.access_code)
+        }
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                let detail = redact_secret(out.stderr.trim(), cfg.access_code)
+                fail PrinterError { message: "FTPS list failed (curl exit $code): $detail" }
+            }
+        }
+        _ => fail PrinterError { message: "FTPS list failed" }
+    }
+    let files: Vec<SdFile> = []
+    for line in out.stdout.lines() {
+        if parse_ftp_list_line(line) is .Some(f) {
+            files.push(move f)
+        }
+    }
+    files
+}
+
+pub fn delete_sd_file_ftps(
+    cfg: core.PrinterConfig,
+    remote_path: str,
+) needs { std.sys.Process } fails { PrinterError } {
+    if cfg.host.trim().is_empty() || cfg.access_code.trim().is_empty() {
+        fail PrinterError { message: "printer host and access code must be configured" }
+    }
+    let clean = strip_leading_slashes(remote_path.trim())
+    if clean.is_empty() || clean.contains("..") || clean.contains("\r") || clean.contains("\n") {
+        fail PrinterError { message: "invalid remote SD file path" }
+    }
+    let url = "ftps://${cfg.host}:${cfg.ftps_port}/"
+    let user_arg = "bblp:${cfg.access_code}"
+    let cmd = std.sys.Command {
+        program: "curl"
+        args: [
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--ftp-ssl",
+            "--ssl-reqd",
+            "--insecure",
+            "--connect-timeout",
+            "15",
+            "--user",
+            user_arg,
+            "-Q",
+            "DELE /$clean",
+            url,
+        ]
+        cwd: ""
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        timeout_ns: 30_000_000_000
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { path, .. } => fail PrinterError {
+            message: redact_secret("failed to execute curl for FTPS delete: $path", cfg.access_code)
+        }
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                let detail = redact_secret(out.stderr.trim(), cfg.access_code)
+                fail PrinterError { message: "FTPS delete failed (curl exit $code): $detail" }
+            }
+        }
+        _ => fail PrinterError { message: "FTPS delete failed" }
+    }
+}

@@ -83,6 +83,28 @@ priv struct DeleteJobOutput {
     pub job_id: str = ""
 }
 
+@derive(std.Json)
+priv struct ListSdFilesArgs {
+    pub dir: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct DeleteSdFileArgs {
+    pub path: str
+}
+
+@derive(std.Json)
+priv struct SdFilesOutput {
+    pub dir: str = ""
+    pub files: Vec<printer.SdFile> = []
+}
+
+@derive(std.Json)
+priv struct DeleteSdFileOutput {
+    pub deleted: bool = true
+    pub path: str = ""
+}
+
 @derive(std.Json, Copy)
 priv struct GetEventsArgs {
     pub after_seq: Option<u64> = .None
@@ -327,6 +349,22 @@ pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
             false,
             false,
             false,
+        )?,
+        make_tool(
+            "list_sd_files",
+            "List files on the Bambu X1C SD card over FTPS (optional subdirectory such as 'cache' or 'timelapse').",
+            r#"{"type":"object","properties":{"dir":{"type":"string","description":"Optional SD card subdirectory (empty = root)."}},"additionalProperties":false}"#,
+            true,
+            false,
+            true,
+        )?,
+        make_tool(
+            "delete_sd_file",
+            "Delete a file from the Bambu X1C SD card over FTPS to free space.",
+            r#"{"type":"object","properties":{"path":{"type":"string","description":"Remote file path on the SD card (e.g. 'old_job.3mf' or 'cache/old.3mf')."}},"required":["path"],"additionalProperties":false}"#,
+            false,
+            true,
+            true,
         )?,
     ]
 
@@ -801,7 +839,7 @@ priv fn handle_tool_slice_model(
         source_path: input_path
         sliced_3mf_path: res.output_3mf_path.clone()
         thumbnail_path: res.thumbnail_path.clone()
-        remote_filename: "$job_id.3mf"
+        remote_filename: "$job_id.gcode.3mf"
         ams_mapping: []
         estimated_time_sec: res.estimated_time_sec
         filament_grams: res.filament_grams
@@ -996,6 +1034,49 @@ priv fn handle_tool_printer_control(
     structured_ok(ActionOutput { ok: true, action })
 }
 
+priv fn handle_tool_list_sd_files(
+    st: store.Store,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, crypto.Crypto } {
+    let args = call.decode<ListSdFilesArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    let dir = args.dir ?? ""
+    let pcfg = st.load_printer_config() catch {
+        store.StoreError { message } => return mcp.Tool.Result.error("Failed to load printer config: $message")
+    }
+    let .Some(c) = pcfg else {
+        return mcp.Tool.Result.error("Printer is not configured")
+    }
+    let files = printer.list_sd_files_ftps(c, dir) catch {
+        printer.PrinterError { message } => return mcp.Tool.Result.error(message)
+    }
+    structured_ok(SdFilesOutput { dir: dir, files: files })
+}
+
+priv fn handle_tool_delete_sd_file(
+    st: store.Store,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, crypto.Crypto } {
+    let args = call.decode<DeleteSdFileArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    let path = args.path.trim()
+    if path.is_empty() {
+        return mcp.Tool.Result.error("path is required")
+    }
+    let pcfg = st.load_printer_config() catch {
+        store.StoreError { message } => return mcp.Tool.Result.error("Failed to load printer config: $message")
+    }
+    let .Some(c) = pcfg else {
+        return mcp.Tool.Result.error("Printer is not configured")
+    }
+    printer.delete_sd_file_ftps(c, path) catch {
+        printer.PrinterError { message } => return mcp.Tool.Result.error(message)
+    }
+    structured_ok(DeleteSdFileOutput { deleted: true, path: path })
+}
+
 priv fn handle_tool_manage_webhooks(
     st: store.Store,
     call: mcp.Tool.Call,
@@ -1089,6 +1170,8 @@ pub fn dispatch_tool_call(
         "confirm_start_print" => handle_tool_confirm_start_print(cfg, st, hub, call)
         "printer_control" => handle_tool_printer_control(hub, call)
         "manage_webhooks" => handle_tool_manage_webhooks(st, call)
+        "list_sd_files" => handle_tool_list_sd_files(st, call)
+        "delete_sd_file" => handle_tool_delete_sd_file(st, call)
         _ => mcp.Tool.Result.error("Unknown tool: ${call.name}")
     }
 }

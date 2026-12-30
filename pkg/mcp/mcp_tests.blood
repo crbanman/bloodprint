@@ -105,6 +105,8 @@ test "catalog registers all 13 tools and 4 resources via tools/list and resource
         assert tools_reply.contains("\"confirm_start_print\"")
         assert tools_reply.contains("\"printer_control\"")
         assert tools_reply.contains("\"manage_webhooks\"")
+        assert tools_reply.contains("\"list_sd_files\"")
+        assert tools_reply.contains("\"delete_sd_file\"")
 
         let res_reply = feed_and_dispatch(
             cfg,

@@ -479,7 +479,23 @@ pub fn merge_report_json(
             }
         } else if f.key_eq("chamber_temper") {
             if cur_as_f64_flex(f.value) is .Some(v) {
-                state.chamber_temp = v
+                if v > 0.0 || state.chamber_temp == 0.0 {
+                    state.chamber_temp = v
+                }
+            }
+        } else if f.key_eq("device") {
+            let temp_res = try {
+                let ctc = f.value.field("ctc")?
+                let info = ctc.field("info")?
+                info.field("temp")?
+            }
+            if temp_res is .Ok(tv) {
+                if cur_as_u64_flex(tv) is .Some(packed) {
+                    let cur_c = (packed & 0xFFFF).to_f64()
+                    if cur_c > 0.0 && cur_c < 150.0 {
+                        state.chamber_temp = cur_c
+                    }
+                }
             }
         } else if f.key_eq("cooling_fan_speed") {
             if cur_as_u64_flex(f.value) is .Some(v) {

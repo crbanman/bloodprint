@@ -36,6 +36,8 @@ priv const RT_CAMERA_SNAPSHOT: u32 = 31
 priv const RT_CAMERA_URLS: u32 = 32
 priv const RT_DELETE_JOB: u32 = 33
 priv const RT_JOB_INFO: u32 = 34
+priv const RT_SD_LIST: u32 = 35
+priv const RT_SD_DELETE: u32 = 36
 
 @derive(std.Json)
 priv struct ApiErrorBody {
@@ -337,6 +339,8 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/printer/temp", RT_TEMP)?
     b.add(.Post, "/api/printer/ams/load", RT_AMS_LOAD)?
     b.add(.Post, "/api/printer/ams/unload", RT_AMS_UNLOAD)?
+    b.add(.Get, "/api/printer/sd", RT_SD_LIST)?
+    b.add(.Delete, "/api/printer/sd", RT_SD_DELETE)?
     b.add(.Post, "/api/models/upload", RT_MODEL_UPLOAD)?
     b.add(.Get, "/api/profiles", RT_PROFILES)?
     b.add(.Post, "/api/slice", RT_SLICE)?
@@ -386,7 +390,7 @@ priv fn handle_post_config(
     cfg: core.AppConfig,
     st: store.Store,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto, http.Client } {
     let incoming = decode_json_body<core.PrinterConfig>(req) catch {
         ServerError { message } => return json_error(400, message)
     }
@@ -442,6 +446,12 @@ priv fn handle_post_config(
     let go2rtc_path = "${cfg.data_dir}/go2rtc/go2rtc.yaml"
     let _ = try {
         slicer.sync_go2rtc_config(go2rtc_path, pcfg)?
+        true
+    } catch {
+        slicer.SlicerError { .. } => false
+    }
+    let _ = try {
+        slicer.push_go2rtc_stream(cfg.go2rtc_url, pcfg)?
         true
     } catch {
         slicer.SlicerError { .. } => false
@@ -667,7 +677,7 @@ priv fn handle_slice(
         source_path: input_path
         sliced_3mf_path: res.output_3mf_path.clone()
         thumbnail_path: res.thumbnail_path.clone()
-        remote_filename: "$job_id.3mf"
+        remote_filename: "$job_id.gcode.3mf"
         ams_mapping: []
         estimated_time_sec: res.estimated_time_sec
         filament_grams: res.filament_grams
@@ -1051,6 +1061,42 @@ pub fn handle_api_request_with_bridge(
             enqueue_cmd(hub, core.PrinterCommand.AmsLoad { slot: body.slot })
         }
         RT_AMS_UNLOAD => enqueue_cmd(hub, core.PrinterCommand.AmsUnload)
+        RT_SD_LIST => {
+            let dir = query_param_opt(req, "dir") ?? ""
+            let pcfg = try {
+                st.load_printer_config()?
+            } catch {
+                store.StoreError { message } => return http.Outcome.Reply(json_error(500, message))
+            }
+            match pcfg {
+                .Some(c) => try {
+                    http.Response.json(200, printer.list_sd_files_ftps(c, dir)?)
+                } catch {
+                    printer.PrinterError { message } => json_error(502, message)
+                }
+                .None => json_error(400, "Printer is not configured")
+            }
+        }
+        RT_SD_DELETE => {
+            let path = query_param_opt(req, "path") ?? ""
+            if path.trim().is_empty() {
+                return http.Outcome.Reply(json_error(400, "path query parameter is required"))
+            }
+            let pcfg = try {
+                st.load_printer_config()?
+            } catch {
+                store.StoreError { message } => return http.Outcome.Reply(json_error(500, message))
+            }
+            match pcfg {
+                .Some(c) => try {
+                    printer.delete_sd_file_ftps(c, path)?
+                    http.Response.json(200, DeletedResponse { deleted: true })
+                } catch {
+                    printer.PrinterError { message } => json_error(502, message)
+                }
+                .None => json_error(400, "Printer is not configured")
+            }
+        }
         RT_MODEL_UPLOAD => handle_model_upload(cfg, req)
         RT_PROFILES => http.Response.json(200, slicer.list_profiles(cfg))
         RT_SLICE => handle_slice(cfg, st, req)
