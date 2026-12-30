@@ -8,6 +8,7 @@ pub struct PrinterError {
 priv struct HubInner {
     pub state: core.PrinterState
     pub pending_cmds: Vec<core.PrinterCommand>
+    pub event_seq: u64
 }
 
 pub linear struct PrinterHub {
@@ -19,6 +20,7 @@ pub fn PrinterHub.new() -> PrinterHub {
         inner: std.sync.Shared.new_mutex(HubInner {
             state: core.PrinterState {}
             pending_cmds: []
+            event_seq: 0
         })
     }
 }
@@ -51,40 +53,696 @@ pub fn PrinterHub.drain_commands(h: PrinterHub) -> Vec<core.PrinterCommand> {
     })
 }
 
-pub fn PrinterHub.apply_report_json(h: PrinterHub, _json: str, now_ms: u64) -> Vec<core.PrintEvent> {
+pub fn PrinterHub.apply_report_json(h: PrinterHub, json: str, now_ms: u64) -> Vec<core.PrintEvent> {
     std.sync.Shared.with_mutex(h.inner, { mut inner =>
-        inner.state.last_updated_ms = now_ms
+        let raw_events = merge_report_json(mut inner.state, json, now_ms)
+        let stamped: Vec<core.PrintEvent> = Vec.with_capacity(raw_events.len())
+        for ev in raw_events {
+            inner.event_seq += 1
+            stamped.push(core.PrintEvent {
+                seq: inner.event_seq
+                kind: ev.kind.clone()
+                ts_ms: ev.ts_ms
+                summary: ev.summary.clone()
+                payload_json: ev.payload_json.clone()
+            })
+        }
+        stamped
     })
-    []
 }
 
-pub fn upload_3mf_ftps(
-    _cfg: core.PrinterConfig,
-    _local_path: str,
-    _remote_filename: str,
-) needs { std.sys.Process, std.sys.Fs } fails { PrinterError } {
-    fail PrinterError { message: "ftps upload not yet implemented" }
+pub fn PrinterHub.set_connected(h: PrinterHub, connected: bool, now_ms: u64) -> Option<core.PrintEvent> {
+    std.sync.Shared.with_mutex(h.inner, { mut inner =>
+        let prev = inner.state.connected
+        inner.state.connected = connected
+        inner.state.last_updated_ms = now_ms
+        if prev != connected {
+            inner.event_seq += 1
+            let kind = if connected { "printer.connected" } else { "printer.disconnected" }
+            let summary = if connected { "Printer connected" } else { "Printer disconnected" }
+            return .Some(core.PrintEvent {
+                seq: inner.event_seq
+                kind: kind
+                ts_ms: now_ms
+                summary: summary
+                payload_json: if connected { "{\"connected\":true}" } else { "{\"connected\":false}" }
+            })
+        }
+        .None
+    })
+}
+
+fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 {
+        0
+    } else {
+        (ns / 1_000_000).to_u64()
+    }
+}
+
+fn emit_event(events_tx: std.sync.Sink<core.PrintEvent>, move ev: core.PrintEvent) {
+    let _ = events_tx.try_send(move ev)
+}
+
+fn emit_events(events_tx: std.sync.Sink<core.PrintEvent>, move evs: Vec<core.PrintEvent>) {
+    for ev in evs {
+        let _ = events_tx.try_send(core.PrintEvent {
+            seq: ev.seq
+            kind: ev.kind.clone()
+            ts_ms: ev.ts_ms
+            summary: ev.summary.clone()
+            payload_json: ev.payload_json.clone()
+        })
+    }
+}
+
+fn tls_last_error_str() -> str needs { TlsSys } {
+    let buf = std.bytes.Bytes.zeroed(256)
+    let n = TlsSys.last_error(mut buf.slice_mut(0, 256)).to_u64()
+    let capped = if n > 256 { 256 } else { n }
+    if capped == 0 {
+        return "unknown TLS error"
+    }
+    buf.to_str_range(0, capped) catch { std.Malformed { .. } => "TLS error" }
+}
+
+fn tls_connect_x1c(host: str, port: u64, timeout_ms: i32) -> u64 needs { TlsSys } fails { PrinterError } {
+    if host.trim().is_empty() {
+        fail PrinterError { message: "printer host is empty" }
+    }
+    let handle: u64 = provide { std.mem.Arena } {
+        let c_host = std.ffi.CStr.from_str(host) catch {
+            std.Malformed { .. } => fail PrinterError { message: "invalid NUL byte in printer host" }
+        }
+        TlsSys.connect(c_host, port.to_u16(), timeout_ms, 0)
+    }
+    if handle == 0 {
+        let err = tls_last_error_str()
+        fail PrinterError { message: "TLS connect to $host:$port failed: $err" }
+    }
+    handle
+}
+
+fn tls_write_all(handle: u64, data: [u8]) needs { TlsSys } fails { PrinterError } {
+    let n = TlsSys.write(handle, data)
+    if n < 0 {
+        let err = tls_last_error_str()
+        fail PrinterError { message: "TLS write failed: $err" }
+    }
+}
+
+fn mqtt_connack_reason(code: u8) -> str {
+    match code {
+        0 => "accepted"
+        1 => "unacceptable protocol version"
+        2 => "identifier rejected"
+        3 => "server unavailable"
+        4 => "bad username or access code"
+        5 => "not authorized"
+        _ => "return code $code"
+    }
+}
+
+fn validate_config(cfg: core.PrinterConfig) fails { PrinterError } {
+    if cfg.host.trim().is_empty() {
+        fail PrinterError { message: "printer host is not configured" }
+    }
+    if cfg.serial.trim().is_empty() {
+        fail PrinterError { message: "printer serial is not configured" }
+    }
+    if cfg.access_code.trim().is_empty() {
+        fail PrinterError { message: "printer access code is not configured" }
+    }
 }
 
 pub fn test_connection(
-    _cfg: core.PrinterConfig,
+    cfg: core.PrinterConfig,
 ) -> core.PrinterState needs { TlsSys, std.sys.Clock } fails { PrinterError } {
-    fail PrinterError { message: "connection test not yet implemented" }
+    validate_config(cfg)?
+
+    let handle = tls_connect_x1c(cfg.host, cfg.mqtt_port, 5000)?
+    defer {
+        TlsSys.close(handle)
+    }
+
+    let report_topic = "device/${cfg.serial}/report"
+    let request_topic = "device/${cfg.serial}/request"
+
+    // 1. MQTT CONNECT
+    let conn_pkt = encode_connect("bloodprint-test", "bblp", cfg.access_code, 30)
+    tls_write_all(handle, conn_pkt)?
+
+    let decoder = MqttDecoder.new()
+    let read_buf = std.bytes.Bytes.zeroed(8192)
+    let deadline_ns = std.sys.Clock.now() + 5_000_000_000
+    let connacked = false
+
+    while !connacked && std.sys.Clock.now() < deadline_ns {
+        let n = TlsSys.read(handle, mut read_buf.slice_mut(0, 8192), 250)
+        if n == -1 {
+            fail PrinterError { message: "printer closed MQTT connection before CONNACK" }
+        }
+        if n < -1 {
+            let err = tls_last_error_str()
+            fail PrinterError { message: "TLS read error awaiting CONNACK: $err" }
+        }
+        if n > 0 {
+            decoder.push(read_buf.view_range(0, n.to_u64()))
+            let pkts = decoder.drain_packets()?
+            for pkt in pkts {
+                if pkt is .ConnAck { return_code, .. } {
+                    if return_code != 0 {
+                        let reason = mqtt_connack_reason(return_code)
+                        fail PrinterError { message: "MQTT CONNECT rejected: $reason" }
+                    }
+                    connacked = true
+                }
+            }
+        }
+    }
+
+    if !connacked {
+        fail PrinterError { message: "timed out waiting for MQTT CONNACK" }
+    }
+
+    // 2. SUBSCRIBE to report topic and PUBLISH pushall
+    let sub_pkt = encode_subscribe(1, report_topic)
+    tls_write_all(handle, sub_pkt)?
+
+    let pushall_json = encode_command(1, core.PrinterCommand.PushAll)
+    let pub_pkt = encode_publish(request_topic, std.bytes.of_str(pushall_json))
+    tls_write_all(handle, pub_pkt)?
+
+    // 3. Poll up to 5s until a report arrives or timeout
+    let state = core.PrinterState {
+        connected: true
+        last_updated_ms: wall_ms()
+    }
+    let report_deadline_ns = std.sys.Clock.now() + 5_000_000_000
+    let got_report = false
+
+    while !got_report && std.sys.Clock.now() < report_deadline_ns {
+        let n = TlsSys.read(handle, mut read_buf.slice_mut(0, 8192), 250)
+        if n < 0 {
+            break
+        }
+        if n > 0 {
+            decoder.push(read_buf.view_range(0, n.to_u64()))
+            let pkts = decoder.drain_packets() catch { PrinterError { .. } => break }
+            for pkt in pkts {
+                if pkt is .Publish { topic, payload } {
+                    if topic == report_topic || topic.ends_with("/report") {
+                        let json_str = std.text.from_utf8_slice(payload) catch {
+                            std.Malformed { .. } => continue
+                        }
+                        let _ = merge_report_json(mut state, json_str, wall_ms())
+                        got_report = true
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Graceful DISCONNECT (best effort)
+    let disc = encode_disconnect()
+    let _ = TlsSys.write(handle, disc)
+
+    state
+}
+
+fn mqtt_connect_and_handshake(
+    handle: u64,
+    cfg: core.PrinterConfig,
+    mut decoder: MqttDecoder,
+    mut read_buf: std.bytes.Bytes,
+    cancel: std.tasks.CancelToken,
+) needs { TlsSys, std.sys.Clock, std.tasks.Tasks } fails { PrinterError } {
+    let report_topic = "device/${cfg.serial}/report"
+    let request_topic = "device/${cfg.serial}/request"
+
+    let conn_pkt = encode_connect("bloodprint-${cfg.serial}", "bblp", cfg.access_code, 60)
+    tls_write_all(handle, conn_pkt)?
+
+    let deadline_ns = std.sys.Clock.now() + 5_000_000_000
+    let connacked = false
+
+    while !connacked && !cancel.is_cancelled() && std.sys.Clock.now() < deadline_ns {
+        let n = TlsSys.read(handle, mut read_buf.slice_mut(0, 8192), 250)
+        if n == -1 {
+            fail PrinterError { message: "MQTT EOF awaiting CONNACK" }
+        }
+        if n < -1 {
+            let err = tls_last_error_str()
+            fail PrinterError { message: "TLS read error awaiting CONNACK: $err" }
+        }
+        if n > 0 {
+            decoder.push(read_buf.view_range(0, n.to_u64()))
+            let pkts = decoder.drain_packets()?
+            for pkt in pkts {
+                if pkt is .ConnAck { return_code, .. } {
+                    if return_code != 0 {
+                        let reason = mqtt_connack_reason(return_code)
+                        fail PrinterError { message: "MQTT CONNACK rejected: $reason" }
+                    }
+                    connacked = true
+                }
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        fail PrinterError { message: "cancelled" }
+    }
+    if !connacked {
+        fail PrinterError { message: "timed out waiting for MQTT CONNACK" }
+    }
+
+    let sub_pkt = encode_subscribe(1, report_topic)
+    tls_write_all(handle, sub_pkt)?
+
+    let pushall_json = encode_command(1, core.PrinterCommand.PushAll)
+    let pub_pkt = encode_publish(request_topic, std.bytes.of_str(pushall_json))
+    tls_write_all(handle, pub_pkt)?
 }
 
 pub fn run_mqtt_loop(
-    _h: PrinterHub,
-    _cfg: core.PrinterConfig,
-    _events_tx: std.sync.Sink<core.PrintEvent>,
-    _cancel: std.tasks.CancelToken,
+    h: PrinterHub,
+    cfg: core.PrinterConfig,
+    events_tx: std.sync.Sink<core.PrintEvent>,
+    cancel: std.tasks.CancelToken,
 ) needs { TlsSys, std.sys.Clock, std.tasks.Tasks } fails { PrinterError } {
-    ()
+    validate_config(cfg)?
+
+    let report_topic = "device/${cfg.serial}/report"
+    let request_topic = "device/${cfg.serial}/request"
+
+    let sched = schedule.exponential(schedule.secs(1)).capped(schedule.secs(30)) catch {
+        schedule.Error { .. } => schedule.fixed(schedule.secs(5))
+    }
+    let driver = sched.start_at(std.sys.Clock.now())
+    let read_buf = std.bytes.Bytes.zeroed(8192)
+    let seq_id: u64 = 1
+
+    while !cancel.is_cancelled() {
+        let handle_res = try tls_connect_x1c(cfg.host, cfg.mqtt_port, 5000)
+        let handle: u64 = match handle_res {
+            .Ok(hd) => hd
+            .Err(_) => {
+                if h.set_connected(false, wall_ms()) is .Some(ev) {
+                    emit_event(events_tx, move ev)
+                }
+                let step = driver.step(std.sys.Clock.now(), std.sys.Clock.now(), .None)
+                if step is .Continue { delay_ns, .. } {
+                    let _ = cancel.wait_timeout(delay_ns)
+                }
+                continue
+            }
+        }
+
+        let decoder = MqttDecoder.new()
+        let hs_res = try mqtt_connect_and_handshake(handle, cfg, mut decoder, mut read_buf, cancel)
+        if hs_res is .Err(_) {
+            TlsSys.close(handle)
+            if h.set_connected(false, wall_ms()) is .Some(ev) {
+                emit_event(events_tx, move ev)
+            }
+            if !cancel.is_cancelled() {
+                let step = driver.step(std.sys.Clock.now(), std.sys.Clock.now(), .None)
+                if step is .Continue { delay_ns, .. } {
+                    let _ = cancel.wait_timeout(delay_ns)
+                }
+            }
+            continue
+        }
+
+        // Connected cleanly
+        driver.reset_at(std.sys.Clock.now())
+        if h.set_connected(true, wall_ms()) is .Some(ev) {
+            emit_event(events_tx, move ev)
+        }
+
+        let last_ping_ns = std.sys.Clock.now()
+        let session_ok = true
+
+        while session_ok && !cancel.is_cancelled() {
+            // 1. Flush queued outbound commands
+            let cmds = h.drain_commands()
+            for cmd in cmds {
+                seq_id += 1
+                let json_cmd = encode_command(seq_id, cmd)
+                let pub_pkt = encode_publish(request_topic, std.bytes.of_str(json_cmd))
+                let w_res = try tls_write_all(handle, pub_pkt)
+                if w_res is .Err(_) {
+                    session_ok = false
+                    break
+                }
+            }
+            if !session_ok {
+                break
+            }
+
+            // 2. 20s PINGREQ keepalive
+            let now_ns = std.sys.Clock.now()
+            if now_ns >= last_ping_ns && now_ns - last_ping_ns >= 20_000_000_000 {
+                let ping = encode_pingreq()
+                let w_res = try tls_write_all(handle, ping)
+                if w_res is .Err(_) {
+                    session_ok = false
+                    break
+                }
+                last_ping_ns = now_ns
+            }
+
+            // 3. Poll incoming TLS bytes (250ms timeout)
+            let n = TlsSys.read(handle, mut read_buf.slice_mut(0, 8192), 250)
+            if n < 0 {
+                session_ok = false
+                break
+            }
+            if n > 0 {
+                decoder.push(read_buf.view_range(0, n.to_u64()))
+                let pkts_res = try decoder.drain_packets()
+                match pkts_res {
+                    .Ok(pkts) => {
+                        for pkt in pkts {
+                            if pkt is .Publish { topic, payload } {
+                                if topic == report_topic || topic.ends_with("/report") {
+                                    let json_str = std.text.from_utf8_slice(payload) catch {
+                                        std.Malformed { .. } => continue
+                                    }
+                                    let evs = h.apply_report_json(json_str, wall_ms())
+                                    emit_events(events_tx, move evs)
+                                }
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        session_ok = false
+                        break
+                    }
+                }
+            }
+        }
+
+        // Clean shutdown or reconnect
+        if cancel.is_cancelled() {
+            let disc = encode_disconnect()
+            let _ = TlsSys.write(handle, disc)
+        }
+        TlsSys.close(handle)
+        if h.set_connected(false, wall_ms()) is .Some(ev) {
+            emit_event(events_tx, move ev)
+        }
+
+        if !cancel.is_cancelled() {
+            let step = driver.step(std.sys.Clock.now(), std.sys.Clock.now(), .None)
+            if step is .Continue { delay_ns, .. } {
+                let _ = cancel.wait_timeout(delay_ns)
+            }
+        }
+    }
+}
+
+priv struct MockPrinterSim {
+    gcode_state: str
+    subtask_name: str
+    gcode_file: str
+    progress_pct: u64
+    remaining_min: u64
+    layer_num: u64
+    total_layer_num: u64
+    nozzle_temp: f64
+    nozzle_target: f64
+    bed_temp: f64
+    bed_target: f64
+    chamber_temp: f64
+    cooling_fan_raw: u64
+    aux_fan_raw: u64
+    chamber_fan_raw: u64
+    speed_level: u64
+    chamber_light_on: bool
+    ams_active_tray: i64
+    prepare_ticks: u64
+    run_ticks: u64
+}
+
+fn mock_ramp(current: f64, target: f64, step: f64) -> f64 {
+    if current < target {
+        let next = current + step
+        if next > target { target } else { next }
+    } else if current > target {
+        let next = current - step
+        if next < target { target } else { next }
+    } else {
+        current
+    }
+}
+
+fn mock_render_report_json(sim: MockPrinterSim) -> str {
+    let light_mode = if sim.chamber_light_on { "on" } else { "off" }
+    let tray_now_val: i64 = if sim.ams_active_tray < 0 { 255 } else { sim.ams_active_tray }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"print\":{\"gcode_state\":")
+    std.json.push_str(mut out, sim.gcode_state)
+    out.push_str(",\"subtask_name\":")
+    std.json.push_str(mut out, sim.subtask_name)
+    out.push_str(",\"gcode_file\":")
+    std.json.push_str(mut out, sim.gcode_file)
+    out.push_str(",\"mc_percent\":")
+    out.push_u64(sim.progress_pct)
+    out.push_str(",\"mc_remaining_time\":")
+    out.push_u64(sim.remaining_min)
+    out.push_str(",\"layer_num\":")
+    out.push_u64(sim.layer_num)
+    out.push_str(",\"total_layer_num\":")
+    out.push_u64(sim.total_layer_num)
+    out.push_str(",\"nozzle_temper\":")
+    out.push_str("${sim.nozzle_temp}")
+    out.push_str(",\"nozzle_target_temper\":")
+    out.push_str("${sim.nozzle_target}")
+    out.push_str(",\"bed_temper\":")
+    out.push_str("${sim.bed_temp}")
+    out.push_str(",\"bed_target_temper\":")
+    out.push_str("${sim.bed_target}")
+    out.push_str(",\"chamber_temper\":")
+    out.push_str("${sim.chamber_temp}")
+    out.push_str(",\"cooling_fan_speed\":\"")
+    out.push_u64(sim.cooling_fan_raw)
+    out.push_str("\",\"big_fan1_speed\":\"")
+    out.push_u64(sim.aux_fan_raw)
+    out.push_str("\",\"big_fan2_speed\":\"")
+    out.push_u64(sim.chamber_fan_raw)
+    out.push_str("\",\"spd_lvl\":")
+    out.push_u64(sim.speed_level)
+    out.push_str(",\"wifi_signal\":\"-48dBm\",\"lights_report\":[{\"node\":\"chamber_light\",\"mode\":\"")
+    out.push_str(light_mode)
+    out.push_str("\"}],\"ams\":{\"tray_now\":\"")
+    out.push_i64(tray_now_val)
+    out.push_str("\",\"ams\":[{\"id\":\"0\",\"humidity\":\"2\",\"temp\":\"24.5\",\"tray\":[")
+    out.push_str("{\"id\":\"0\",\"tray_type\":\"PLA\",\"tray_sub_brands\":\"Bambu PLA Basic\",\"tray_color\":\"FFFFFFFF\",\"remain\":82,\"nozzle_temp_min\":\"190\",\"nozzle_temp_max\":\"230\"},")
+    out.push_str("{\"id\":\"1\",\"tray_type\":\"PLA\",\"tray_sub_brands\":\"Bambu PLA Matte\",\"tray_color\":\"161616FF\",\"remain\":64,\"nozzle_temp_min\":\"190\",\"nozzle_temp_max\":\"230\"},")
+    out.push_str("{\"id\":\"2\",\"tray_type\":\"PETG\",\"tray_sub_brands\":\"Bambu PETG HF\",\"tray_color\":\"FF6A00FF\",\"remain\":91,\"nozzle_temp_min\":\"230\",\"nozzle_temp_max\":\"260\"},")
+    out.push_str("{\"id\":\"3\",\"tray_type\":\"ABS\",\"tray_sub_brands\":\"Bambu ABS\",\"tray_color\":\"0055FFFF\",\"remain\":45,\"nozzle_temp_min\":\"240\",\"nozzle_temp_max\":\"270\"}")
+    out.push_str("]}]},\"vt_tray\":{\"id\":\"254\",\"tray_type\":\"\",\"tray_sub_brands\":\"\",\"tray_color\":\"00000000\",\"remain\":-1,\"nozzle_temp_min\":\"0\",\"nozzle_temp_max\":\"0\"},\"hms\":[]}}")
+    out.into_str_lossy()
+}
+
+fn mock_apply_gcode_temp(line: str, prefix: str) -> Option<f64> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with(prefix) {
+        return .None
+    }
+    let idx = trimmed.find("S") catch { NotFound { .. } => return .None }
+    let rest = trimmed[idx + 1..trimmed.len()].trim()
+    let end: u64 = 0
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if (b >= '0' && b <= '9') || b == '.' {
+            end += 1
+        } else {
+            break
+        }
+    }
+    if end == 0 {
+        return .None
+    }
+    let num_str = rest[0..end]
+    let v = std.num.parse_f64(num_str) catch { std.Malformed { .. } => return .None }
+    .Some(v)
 }
 
 pub fn run_mock_loop(
-    _h: PrinterHub,
-    _events_tx: std.sync.Sink<core.PrintEvent>,
-    _cancel: std.tasks.CancelToken,
+    h: PrinterHub,
+    events_tx: std.sync.Sink<core.PrintEvent>,
+    cancel: std.tasks.CancelToken,
 ) needs { std.sys.Clock, std.tasks.Tasks } {
-    ()
+    let sim = MockPrinterSim {
+        gcode_state: "IDLE"
+        subtask_name: ""
+        gcode_file: ""
+        progress_pct: 0
+        remaining_min: 0
+        layer_num: 0
+        total_layer_num: 0
+        nozzle_temp: 26.0
+        nozzle_target: 0.0
+        bed_temp: 24.0
+        bed_target: 0.0
+        chamber_temp: 25.0
+        cooling_fan_raw: 0
+        aux_fan_raw: 0
+        chamber_fan_raw: 4
+        speed_level: 2
+        chamber_light_on: true
+        ams_active_tray: 0
+        prepare_ticks: 0
+        run_ticks: 0
+    }
+
+    if h.set_connected(true, wall_ms()) is .Some(ev) {
+        emit_event(events_tx, move ev)
+    }
+    let init_evs = h.apply_report_json(mock_render_report_json(sim), wall_ms())
+    emit_events(events_tx, move init_evs)
+
+    while !cancel.is_cancelled() {
+        let _ = cancel.wait_timeout(250_000_000)
+        if cancel.is_cancelled() {
+            break
+        }
+
+        let dirty = false
+        let cmds = h.drain_commands()
+        for cmd in cmds {
+            dirty = true
+            match cmd {
+                .PushAll => ()
+                .Pause => {
+                    if sim.gcode_state == "RUNNING" || sim.gcode_state == "PREPARE" {
+                        sim.gcode_state = "PAUSE"
+                    }
+                }
+                .Resume => {
+                    if sim.gcode_state == "PAUSE" {
+                        sim.gcode_state = "RUNNING"
+                    }
+                }
+                .Stop => {
+                    if sim.gcode_state == "RUNNING" || sim.gcode_state == "PREPARE" || sim.gcode_state == "PAUSE" {
+                        sim.gcode_state = "FAILED"
+                        sim.nozzle_target = 0.0
+                        sim.bed_target = 0.0
+                        sim.cooling_fan_raw = 0
+                        sim.remaining_min = 0
+                    }
+                }
+                .SetLight { on } => {
+                    sim.chamber_light_on = on
+                }
+                .SetSpeed { level } => {
+                    let clamped = if level < 1 { 1 } else if level > 4 { 4 } else { level }
+                    sim.speed_level = clamped
+                }
+                .SetNozzleTemp { temp } => {
+                    sim.nozzle_target = temp.to_f64()
+                }
+                .SetBedTemp { temp } => {
+                    sim.bed_target = temp.to_f64()
+                }
+                .SendGcode { lines } => {
+                    for line in lines {
+                        if mock_apply_gcode_temp(line, "M104") is .Some(t) {
+                            sim.nozzle_target = t
+                        } else if mock_apply_gcode_temp(line, "M140") is .Some(t) {
+                            sim.bed_target = t
+                        }
+                    }
+                }
+                .StartPrint { remote_filename, subtask_name, ams_mapping, use_ams, .. } => {
+                    sim.gcode_state = "PREPARE"
+                    sim.gcode_file = remote_filename.clone()
+                    sim.subtask_name = subtask_name.clone()
+                    sim.progress_pct = 0
+                    sim.layer_num = 0
+                    sim.total_layer_num = 100
+                    sim.remaining_min = 30
+                    sim.nozzle_target = 220.0
+                    sim.bed_target = 55.0
+                    sim.cooling_fan_raw = 12
+                    sim.aux_fan_raw = 6
+                    sim.prepare_ticks = 0
+                    sim.run_ticks = 0
+                    if use_ams && !ams_mapping.is_empty() {
+                        sim.ams_active_tray = ams_mapping[0]
+                    }
+                }
+                .AmsLoad { slot } => {
+                    sim.ams_active_tray = slot.to_i64()
+                }
+                .AmsUnload => {
+                    sim.ams_active_tray = -1
+                }
+            }
+        }
+
+        // Thermal simulation
+        let ambient_nozzle = if sim.nozzle_target > 26.0 { sim.nozzle_target } else { 26.0 }
+        let ambient_bed = if sim.bed_target > 24.0 { sim.bed_target } else { 24.0 }
+        let new_nozzle = mock_ramp(sim.nozzle_temp, ambient_nozzle, 20.0)
+        let new_bed = mock_ramp(sim.bed_temp, ambient_bed, 5.0)
+        if new_nozzle != sim.nozzle_temp || new_bed != sim.bed_temp {
+            sim.nozzle_temp = new_nozzle
+            sim.bed_temp = new_bed
+            sim.chamber_temp = 24.0 + (sim.bed_temp - 24.0) * 0.25
+            dirty = true
+        }
+
+        // Print state machine progression
+        if sim.gcode_state == "PREPARE" {
+            sim.prepare_ticks += 1
+            if sim.prepare_ticks >= 2 {
+                sim.gcode_state = "RUNNING"
+                sim.layer_num = 1
+                sim.progress_pct = 1
+                dirty = true
+            }
+        } else if sim.gcode_state == "RUNNING" {
+            sim.run_ticks += 1
+            let ticks_per_layer: u64 = match sim.speed_level {
+                1 => 4
+                2 => 3
+                3 => 2
+                4 => 1
+                _ => 3
+            }
+            if sim.run_ticks % ticks_per_layer == 0 {
+                if sim.layer_num < sim.total_layer_num {
+                    sim.layer_num += 1
+                }
+                if sim.total_layer_num > 0 {
+                    sim.progress_pct = (sim.layer_num * 100) / sim.total_layer_num
+                }
+                sim.remaining_min = if sim.progress_pct >= 100 { 0 } else { ((100 - sim.progress_pct) * 30 + 99) / 100 }
+                if sim.layer_num >= sim.total_layer_num {
+                    sim.gcode_state = "FINISH"
+                    sim.progress_pct = 100
+                    sim.remaining_min = 0
+                    sim.nozzle_target = 0.0
+                    sim.bed_target = 0.0
+                    sim.cooling_fan_raw = 0
+                }
+                dirty = true
+            }
+        }
+
+        if dirty {
+            let evs = h.apply_report_json(mock_render_report_json(sim), wall_ms())
+            emit_events(events_tx, move evs)
+        }
+    }
+
+    if h.set_connected(false, wall_ms()) is .Some(ev) {
+        emit_event(events_tx, move ev)
+    }
 }

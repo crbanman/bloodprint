@@ -1,0 +1,261 @@
+namespace printer
+
+const MAX_MQTT_PACKET_LEN: u64 = 16_777_216
+
+@derive(Eq)
+pub enum MqttPacket {
+    ConnAck { session_present: bool, return_code: u8 }
+    SubAck { packet_id: u16, return_codes: Vec<u8> }
+    Publish { topic: str, payload: Vec<u8> }
+    PingResp
+    Other { packet_type: u8 }
+}
+
+fn push_remaining_len(mut b: std.bytes.Bytes, len: u64) {
+    loop (x: u64 = len) {
+        let encoded = (x % 128).to_u8()
+        let next = x / 128
+        if next > 0 {
+            b.push_byte(encoded | 128)
+            continue(next)
+        } else {
+            b.push_byte(encoded)
+            break
+        }
+    }
+}
+
+fn push_utf8_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u16_be(s.len().to_u16())
+    b.push_str(s)
+}
+
+pub fn encode_connect(
+    client_id: str,
+    username: str,
+    password: str,
+    keepalive_sec: u16,
+) -> Vec<u8> {
+    let has_user = !username.is_empty()
+    let has_pass = has_user && !password.is_empty()
+
+    let body = std.bytes.Bytes.with_capacity(
+        12 + client_id.len() + username.len() + password.len() + 6,
+    )
+    // Variable header: Protocol Name ("MQTT"), Protocol Level (4 = 3.1.1)
+    push_utf8_str(mut body, "MQTT")
+    body.push_byte(4)
+
+    // Connect flags: Clean Session (0x02) + optional Username (0x80) + Password (0x40)
+    let flags: u8 = 2
+    if has_user {
+        flags = flags | 128
+    }
+    if has_pass {
+        flags = flags | 64
+    }
+    body.push_byte(flags)
+    body.push_u16_be(keepalive_sec)
+
+    // Payload: Client ID, optional Username, optional Password
+    push_utf8_str(mut body, client_id)
+    if has_user {
+        push_utf8_str(mut body, username)
+    }
+    if has_pass {
+        push_utf8_str(mut body, password)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(body.len() + 5)
+    out.push_byte(16) // CONNECT (0x10)
+    push_remaining_len(mut out, body.len())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_subscribe(packet_id: u16, topic: str) -> Vec<u8> {
+    let rem_len = 2 + 2 + topic.len() + 1
+    let out = std.bytes.Bytes.with_capacity(rem_len + 5)
+    out.push_byte(130) // SUBSCRIBE (0x82: type 8, reserved flags 0b0010)
+    push_remaining_len(mut out, rem_len)
+    out.push_u16_be(packet_id)
+    push_utf8_str(mut out, topic)
+    out.push_byte(0) // QoS 0
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_publish(topic: str, payload: [u8]) -> Vec<u8> {
+    let rem_len = 2 + topic.len() + payload.len()
+    let out = std.bytes.Bytes.with_capacity(rem_len + 5)
+    out.push_byte(48) // PUBLISH (0x30: QoS 0, DUP 0, RETAIN 0)
+    push_remaining_len(mut out, rem_len)
+    push_utf8_str(mut out, topic)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_pingreq() -> Vec<u8> {
+    [192, 0] // 0xC0, 0x00
+}
+
+pub fn encode_disconnect() -> Vec<u8> {
+    [224, 0] // 0xE0, 0x00
+}
+
+pub struct MqttDecoder {
+    priv buf: std.bytes.Bytes
+}
+
+pub fn MqttDecoder.new() -> MqttDecoder {
+    MqttDecoder {
+        buf: std.bytes.Bytes.new()
+    }
+}
+
+pub fn MqttDecoder.push(mut d: MqttDecoder, chunk: [u8]) {
+    d.buf.push_bytes(chunk)
+}
+
+pub fn MqttDecoder.buffered_len(d: MqttDecoder) -> u64 {
+    d.buf.len()
+}
+
+pub fn MqttDecoder.clear(mut d: MqttDecoder) {
+    d.buf.clear()
+}
+
+pub fn MqttDecoder.next_packet(mut d: MqttDecoder) -> Option<MqttPacket> fails { PrinterError } {
+    if d.buf.len() < 2 {
+        return .None
+    }
+
+    let header = d.buf.byte(0)
+    let packet_type = header >> 4
+    let flags = header & 15
+
+    let idx: u64 = 1
+    let rem_len: u64 = 0
+    let mult: u64 = 1
+    let varint_bytes: u64 = 0
+    let varint_done = false
+
+    while !varint_done {
+        if idx >= d.buf.len() {
+            return .None
+        }
+        let b = d.buf.byte(idx)
+        idx += 1
+        varint_bytes += 1
+        rem_len += (b & 127).to_u64() * mult
+        if (b & 128) == 0 {
+            varint_done = true
+        } else {
+            if varint_bytes >= 4 {
+                d.buf.clear()
+                fail PrinterError { message: "malformed MQTT remaining length" }
+            }
+            mult *= 128
+        }
+    }
+
+    if rem_len > MAX_MQTT_PACKET_LEN {
+        d.buf.clear()
+        fail PrinterError { message: "MQTT packet exceeds maximum allowed size" }
+    }
+
+    let total_len = idx + rem_len
+    if d.buf.len() < total_len {
+        return .None
+    }
+
+    if packet_type == 2 {
+        // CONNACK
+        if rem_len < 2 {
+            d.buf.consume(total_len)
+            fail PrinterError { message: "truncated MQTT CONNACK packet" }
+        }
+        let session_present = (d.buf.byte(idx) & 1) != 0
+        let return_code = d.buf.byte(idx + 1)
+        d.buf.consume(total_len)
+        return .Some(MqttPacket.ConnAck {
+            session_present: session_present
+            return_code: return_code
+        })
+    }
+
+    if packet_type == 9 {
+        // SUBACK
+        if rem_len < 2 {
+            d.buf.consume(total_len)
+            fail PrinterError { message: "truncated MQTT SUBACK packet" }
+        }
+        let hi = d.buf.byte(idx).to_u16()
+        let lo = d.buf.byte(idx + 1).to_u16()
+        let packet_id = (hi << 8) | lo
+        let codes: Vec<u8> = Vec.with_capacity(rem_len - 2)
+        for i in 2..rem_len {
+            codes.push(d.buf.byte(idx + i))
+        }
+        d.buf.consume(total_len)
+        return .Some(MqttPacket.SubAck {
+            packet_id: packet_id
+            return_codes: codes
+        })
+    }
+
+    if packet_type == 3 {
+        // PUBLISH
+        if rem_len < 2 {
+            d.buf.consume(total_len)
+            fail PrinterError { message: "truncated MQTT PUBLISH packet" }
+        }
+        let t_hi = d.buf.byte(idx).to_u64()
+        let t_lo = d.buf.byte(idx + 1).to_u64()
+        let topic_len = (t_hi << 8) | t_lo
+        let qos = (flags >> 1) & 3
+        let pkt_id_len: u64 = if qos > 0 { 2 } else { 0 }
+        if 2 + topic_len + pkt_id_len > rem_len {
+            d.buf.consume(total_len)
+            fail PrinterError { message: "truncated MQTT PUBLISH topic" }
+        }
+        let topic_start = idx + 2
+        let topic_end = topic_start + topic_len
+        let topic = d.buf.to_str_range(topic_start, topic_end) catch {
+            std.Malformed { .. } => {
+                d.buf.consume(total_len)
+                fail PrinterError { message: "invalid UTF-8 in MQTT PUBLISH topic" }
+            }
+        }
+        let payload_start = topic_end + pkt_id_len
+        let payload_len = total_len - payload_start
+        let payload_buf = std.bytes.Bytes.with_capacity(payload_len)
+        if payload_len > 0 {
+            payload_buf.push_bytes(d.buf.view_range(payload_start, total_len))
+        }
+        d.buf.consume(total_len)
+        return .Some(MqttPacket.Publish {
+            topic: topic
+            payload: std.bytes.Bytes.into_vec(move payload_buf)
+        })
+    }
+
+    if packet_type == 13 {
+        // PINGRESP
+        d.buf.consume(total_len)
+        return .Some(MqttPacket.PingResp)
+    }
+
+    d.buf.consume(total_len)
+    .Some(MqttPacket.Other { packet_type: packet_type })
+}
+
+pub fn MqttDecoder.drain_packets(mut d: MqttDecoder) -> Vec<MqttPacket> fails { PrinterError } {
+    let out: Vec<MqttPacket> = []
+    while true {
+        let .Some(pkt) = d.next_packet()? else {
+            break
+        }
+        out.push(move pkt)
+    }
+    out
+}
