@@ -5,6 +5,7 @@ Package {
         Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "printer", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "slicer", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "mcp", source: .Blood }
         Dep { name: "mcp.http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }

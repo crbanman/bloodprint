@@ -5,6 +5,91 @@ pub struct McpError {
     pub message: str
 }
 
-pub fn ready() -> bool {
-    true
+pub const RT_MCP_POST: u32 = 900
+pub const RT_MCP_GET: u32 = 901
+pub const RT_MCP_DELETE: u32 = 902
+
+pub fn is_mcp_route(route_id: u32) -> bool {
+    route_id == RT_MCP_POST || route_id == RT_MCP_GET || route_id == RT_MCP_DELETE
+}
+
+priv linear struct BridgeInner {
+    pub cfg: core.AppConfig
+    pub st: store.Store
+    pub hub: printer.PrinterHub
+}
+
+pub linear struct McpBridge {
+    priv inner: std.sync.Shared<std.sync.Mutex<BridgeInner>>
+}
+
+pub fn McpBridge.new(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+) -> McpBridge {
+    McpBridge {
+        inner: std.sync.Shared.new_mutex(BridgeInner {
+            cfg: cfg.clone()
+            st: st.share()
+            hub: hub.share()
+        })
+    }
+}
+
+pub fn McpBridge.share(b: McpBridge) -> McpBridge {
+    McpBridge { inner: b.inner.share() }
+}
+
+pub fn McpBridge.release(move b: McpBridge) {
+    let McpBridge { inner } = move b
+    std.sync.Shared.release_mutex_with(move inner) { move inner =>
+        let BridgeInner { cfg: _, st, hub } = move inner
+        store.Store.release(move st)
+        printer.PrinterHub.release(move hub)
+    }
+}
+
+pub fn McpBridge.register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Post, "/mcp", RT_MCP_POST)?
+    b.add(.Get, "/mcp", RT_MCP_GET)?
+    b.add(.Delete, "/mcp", RT_MCP_DELETE)?
+}
+
+pub fn McpBridge.handle_http(
+    b: McpBridge,
+    _meta: http.RequestMeta,
+    mut _req: http.Request,
+) -> http.Outcome needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Process,
+    crypto.Crypto,
+    http.Client,
+} {
+    let _ = b
+    http.Outcome.Reply(http.Response.text(501, "mcp not yet implemented"))
+}
+
+pub fn McpBridge.push_event(b: McpBridge, _ev: core.PrintEvent) {
+    let _ = b
+}
+
+pub fn McpBridge.on_disconnect(b: McpBridge, _conn_id: u64) {
+    let _ = b
+}
+
+pub fn serve_stdio(
+    _cfg: core.AppConfig,
+    _st: store.Store,
+    _hub: printer.PrinterHub,
+) needs {
+    std.sys.Host,
+    std.tasks.Tasks,
+    crypto.Crypto,
+    http.Client,
+} fails { McpError } {
+    fail McpError { message: "mcp stdio not yet implemented" }
 }
