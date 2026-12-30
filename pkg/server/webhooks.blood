@@ -1,0 +1,97 @@
+namespace server
+
+/// Returns true when webhook subscription `sub` is enabled and accepts `event_kind`.
+pub fn webhook_matches(sub: core.WebhookSub, event_kind: str) -> bool {
+    if !sub.enabled {
+        return false
+    }
+    if sub.events.is_empty() {
+        return true
+    }
+    for ev in sub.events {
+        if ev == event_kind || ev == "*" {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes lowercase hex HMAC-SHA256 over `payload` using `secret`.
+pub fn sign_webhook_payload(secret: str, payload: str) -> Option<str> needs { crypto.Crypto } {
+    let key_bytes = std.bytes.of_str(secret)
+    let data_bytes = std.bytes.of_str(payload)
+    let mac = try {
+        crypto.hmac.sha256(key_bytes.view_of(), data_bytes.view_of())?
+    } catch {
+        crypto.Error.AuthFailed
+        | crypto.Error.InputTooLong
+        | crypto.Error.InvalidKeyLength
+        | crypto.Error.InvalidNonceLength
+        | crypto.Error.InvalidSignatureLength
+        | crypto.Error.InvalidOutputLength
+        | crypto.Error.InvalidParams
+        | crypto.Error.Unsupported
+        | crypto.Error.Backend => return .None
+    }
+    .Some(bytes_to_hex(mac[..]))
+}
+
+/// Delivers `event` to a single webhook subscription. Returns true on 2xx response and never fails.
+pub fn dispatch_webhook_one(
+    sub: core.WebhookSub,
+    event: core.PrintEvent,
+) -> bool needs { crypto.Crypto, http.Client } {
+    let payload = std.json.encode(event)
+    let timeout = http.ClientTimeout {
+        connect_ms: 2_000
+        headers_ms: 3_000
+        total_ms: 5_000
+        idle_ms: 3_000
+    }
+    let req_res = try {
+        let r0 = http.ClientRequest.post(sub.url)
+            .with_json_body(payload)
+            .with_timeout(timeout)
+            .with_max_response_bytes(64 * 1024)
+            .with_header("Content-Type", "application/json")?
+            .with_header("X-Bloodprint-Event", event.kind)?
+        if !sub.secret.is_empty() {
+            if sign_webhook_payload(sub.secret, payload) is .Some(sig) {
+                r0.with_header("X-Bloodprint-Signature", sig)?
+            } else {
+                r0
+            }
+        } else {
+            r0
+        }
+    } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => return false
+    }
+
+    try {
+        let resp = http.Client.execute(req_res)?
+        resp.is_ok()
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => false
+    }
+}
+
+/// Fetches enabled webhooks from `st` and best-effort POSTs `event` to all matching subscribers.
+pub fn dispatch_webhooks(
+    st: store.Store,
+    event: core.PrintEvent,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto, http.Client } {
+    let subs = try {
+        st.list_webhooks()?
+    } catch {
+        store.StoreError { .. } => return
+    }
+    for sub in subs {
+        if webhook_matches(sub, event.kind) {
+            let _ = dispatch_webhook_one(sub, event)
+        }
+    }
+}
