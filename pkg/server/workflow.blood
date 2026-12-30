@@ -1,0 +1,401 @@
+namespace server
+
+/// Returns the current wall-clock UTC time in milliseconds since Unix epoch.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0
+    } else {
+        (ns / 1_000_000).to_u64()
+    }
+}
+
+/// Encodes raw bytes as a lowercase hexadecimal string.
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let hex_chars = "0123456789abcdef"
+    let out = std.text.with_capacity(data.len() * 2)
+    for i in 0..data.len() {
+        let b = data[i].to_u64()
+        let hi = (b >> 4) & 15
+        let lo = b & 15
+        out.push(hex_chars[hi..hi + 1])
+        out.push(hex_chars[lo..lo + 1])
+    }
+    out
+}
+
+/// Generates `num_bytes` cryptographically random bytes encoded as `2 * num_bytes` lowercase hex chars.
+pub fn random_hex(num_bytes: u64) -> str needs { std.sys.Random } fails { ServerError } {
+    let raw = try {
+        std.sys.Random.bytes(num_bytes)?
+    } catch {
+        std.os.Errno { code } => fail ServerError { message: "Random generation failed (errno $code)" }
+    }
+    bytes_to_hex(raw.view_of())
+}
+
+/// Constant-time string comparison for confirmation tokens.
+priv fn ct_str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0
+}
+
+/// Sanitizes a user-supplied filename to prevent path traversal and invalid filesystem names.
+pub fn sanitize_filename(raw: str) -> str fails { ServerError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail ServerError { message: "Filename is required" }
+    }
+
+    // Extract basename after any '/' or '\' path separators.
+    let start: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '/' || b == '\\' {
+            start = i + 1
+        }
+    }
+    if start >= trimmed.len() {
+        fail ServerError { message: "Invalid filename" }
+    }
+
+    // Keep only safe ASCII characters [A-Za-z0-9._-], mapping others to '_',
+    // stripping leading dots, and preventing any ".." sequences.
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() - start)
+    let prev_dot = false
+    for i in start..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 0 {
+            continue
+        }
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        let is_safe = is_alnum || b == '-' || b == '_' || b == '.'
+        let ch: u8 = if is_safe { b } else { '_' }
+        if out.is_empty() && ch == '.' {
+            continue
+        }
+        if ch == '.' && prev_dot {
+            continue
+        }
+        out.push_byte(ch)
+        prev_dot = ch == '.'
+        if out.len() >= 200 {
+            break
+        }
+    }
+
+    let safe = out.to_str() catch { std.Malformed { .. } => fail ServerError { message: "Invalid UTF-8 filename" } }
+    if safe.is_empty() || safe == "." || safe == ".." {
+        fail ServerError { message: "Invalid filename after sanitization" }
+    }
+    safe
+}
+
+/// Core 2-step preparation logic operating on explicit job, printer, and safety state.
+priv fn prepare_job_core(
+    cfg: core.AppConfig,
+    job: core.PrintJob,
+    state: core.PrinterState,
+    safety: core.SafetyState,
+    preferred_slot: Option<u64>,
+    bed_leveling: bool,
+    flow_cali: bool,
+    timelapse: bool,
+) -> (core.PrintJob, core.PreparePrintSummary) needs { std.sys.Clock, std.sys.Random } fails { ServerError } {
+    let ams_match = core.match_ams_slot(job.filament_type, preferred_slot, state)
+    let blockers: Vec<str> = []
+    if !safety.plate_clear {
+        blockers.push("Build plate is not marked clear")
+    }
+    if !ams_match.matched {
+        blockers.push("No matching AMS filament loaded for ${job.filament_type}")
+    }
+    if safety.require_manual_approval {
+        blockers.push("Manual dashboard approval is required before starting")
+    }
+    if !state.connected && !cfg.mock_printer {
+        blockers.push("Printer is not connected")
+    }
+
+    let token = random_hex(8)?
+    let ts = now_ms()
+    let next_status = if safety.require_manual_approval {
+        "awaiting_approval"
+    } else {
+        "prepared"
+    }
+
+    let updated_job = core.PrintJob {
+        id: job.id.clone()
+        name: job.name.clone()
+        status: next_status
+        source_path: job.source_path.clone()
+        sliced_3mf_path: job.sliced_3mf_path.clone()
+        thumbnail_path: job.thumbnail_path.clone()
+        remote_filename: job.remote_filename.clone()
+        ams_mapping: ams_match.ams_mapping.clone()
+        estimated_time_sec: job.estimated_time_sec
+        filament_grams: job.filament_grams
+        filament_type: job.filament_type.clone()
+        confirm_token: token.clone()
+        bed_leveling: bed_leveling
+        flow_cali: flow_cali
+        timelapse: timelapse
+        created_ms: job.created_ms
+        updated_ms: ts
+        error: ""
+    }
+
+    let summary = core.PreparePrintSummary {
+        job_id: job.id.clone()
+        confirm_token: token
+        name: job.name.clone()
+        estimated_time_sec: job.estimated_time_sec
+        filament_grams: job.filament_grams
+        filament_type: job.filament_type.clone()
+        ams_mapping: ams_match.ams_mapping
+        ams_match_ok: ams_match.matched
+        ams_warnings: ams_match.warnings
+        plate_clear: safety.plate_clear
+        require_manual_approval: safety.require_manual_approval
+        thumbnail_url: "/api/jobs/${job.id}/thumbnail"
+        can_start_now: blockers.is_empty()
+        blockers: blockers
+    }
+
+    (updated_job, summary)
+}
+
+/// Step 1 of print start: inspect live AMS + safety state, mint a single-use confirm token,
+/// persist job state, append a `job.updated` event, and return a `PreparePrintSummary`.
+pub fn prepare_job(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    job_id: str,
+    preferred_slot: Option<u64>,
+    bed_leveling: bool,
+    flow_cali: bool,
+    timelapse: bool,
+) -> core.PreparePrintSummary needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ServerError } {
+    let maybe_job = try {
+        st.get_job(job_id)?
+    } catch {
+        store.StoreError { message } => fail ServerError { message: "Failed to load job: $message" }
+    }
+    let .Some(job) = maybe_job else {
+        fail ServerError { message: "Job not found: $job_id" }
+    }
+
+    let state = hub.state()
+    let safety = try {
+        st.get_safety()?
+    } catch {
+        store.StoreError { message } => fail ServerError { message: "Failed to load safety state: $message" }
+    }
+
+    let (updated_job, summary) = prepare_job_core(
+        cfg,
+        job,
+        state,
+        safety,
+        preferred_slot,
+        bed_leveling,
+        flow_cali,
+        timelapse,
+    )?
+
+    try {
+        st.save_job(updated_job)?
+    } catch {
+        store.StoreError { message } => fail ServerError { message: "Failed to save prepared job: $message" }
+    }
+
+    let payload = std.json.encode(updated_job)
+    let _ = try {
+        let _ev = st.append_event("job.updated", "Prepared job: ${updated_job.name}", payload, updated_job.updated_ms)?
+        true
+    } catch {
+        store.StoreError { .. } => false
+    }
+
+    summary
+}
+
+/// Alias matching the helper name referenced by downstream packages.
+pub fn prepare_print_job(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    job_id: str,
+    preferred_slot: Option<u64>,
+    bed_leveling: bool,
+    flow_cali: bool,
+    timelapse: bool,
+) -> core.PreparePrintSummary needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ServerError } {
+    prepare_job(cfg, st, hub, job_id, preferred_slot, bed_leveling, flow_cali, timelapse)?
+}
+
+/// Core Step 2 logic: validates confirm_token and safety gates, uploads 3MF (when not mock),
+/// enqueues `StartPrint` on `hub`, and computes the updated `PrintJob` and dirty `SafetyState`.
+priv fn confirm_start_job_core(
+    cfg: core.AppConfig,
+    hub: printer.PrinterHub,
+    job: core.PrintJob,
+    safety: core.SafetyState,
+    printer_cfg: Option<core.PrinterConfig>,
+    confirm_token: str,
+    force_plate_override: bool,
+    human_approved: bool,
+) -> (core.PrintJob, core.SafetyState) needs { std.sys.Clock, std.sys.Process, std.sys.Fs } fails { ServerError } {
+    if job.confirm_token.is_empty() || confirm_token.is_empty() || !ct_str_eq(job.confirm_token, confirm_token) {
+        fail ServerError { message: "Invalid or missing confirm_token" }
+    }
+    if !safety.plate_clear && !force_plate_override {
+        fail ServerError { message: "Build plate is not marked clear" }
+    }
+    if safety.require_manual_approval && !human_approved {
+        fail ServerError { message: "Manual dashboard approval is required before starting" }
+    }
+
+    let remote_filename = if !job.remote_filename.is_empty() {
+        job.remote_filename.clone()
+    } else {
+        "${job.id}.3mf"
+    }
+
+    if !cfg.mock_printer {
+        let .Some(pcfg) = printer_cfg else {
+            fail ServerError { message: "Printer is not configured" }
+        }
+        try {
+            printer.upload_3mf_ftps(pcfg, job.sliced_3mf_path, remote_filename)?
+        } catch {
+            printer.PrinterError { message } => fail ServerError { message: "FTPS upload failed: $message" }
+        }
+    }
+
+    let use_ams = !job.ams_mapping.is_empty() && !(job.ams_mapping.len() == 1 && job.ams_mapping[0] == 254)
+    let cmd = core.PrinterCommand.StartPrint {
+        remote_filename: remote_filename.clone()
+        subtask_name: job.name.clone()
+        plate_index: 1
+        ams_mapping: job.ams_mapping.clone()
+        use_ams: use_ams
+        bed_leveling: job.bed_leveling
+        flow_cali: job.flow_cali
+        timelapse: job.timelapse
+    }
+    try {
+        hub.send_command(move cmd)?
+    } catch {
+        printer.PrinterError { message } => fail ServerError { message: "Failed to enqueue start command: $message" }
+    }
+
+    let ts = now_ms()
+    let started_job = core.PrintJob {
+        id: job.id.clone()
+        name: job.name.clone()
+        status: "printing"
+        source_path: job.source_path.clone()
+        sliced_3mf_path: job.sliced_3mf_path.clone()
+        thumbnail_path: job.thumbnail_path.clone()
+        remote_filename: remote_filename
+        ams_mapping: job.ams_mapping.clone()
+        estimated_time_sec: job.estimated_time_sec
+        filament_grams: job.filament_grams
+        filament_type: job.filament_type.clone()
+        confirm_token: ""
+        bed_leveling: job.bed_leveling
+        flow_cali: job.flow_cali
+        timelapse: job.timelapse
+        created_ms: job.created_ms
+        updated_ms: ts
+        error: ""
+    }
+
+    let next_safety = core.SafetyState {
+        plate_clear: false
+        plate_updated_ms: ts
+        plate_note: "Print started: ${job.name}"
+        require_manual_approval: safety.require_manual_approval
+    }
+
+    (started_job, next_safety)
+}
+
+/// Step 2 of print start: validate token and safety gates, upload 3MF, enqueue StartPrint,
+/// mark the build plate dirty, persist job status as `"printing"`, and append `job.updated`.
+pub fn confirm_start_job(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    job_id: str,
+    confirm_token: str,
+    force_plate_override: bool,
+    human_approved: bool,
+) -> core.PrintJob needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, crypto.Crypto } fails { ServerError } {
+    let maybe_job = try {
+        st.get_job(job_id)?
+    } catch {
+        store.StoreError { message } => fail ServerError { message: "Failed to load job: $message" }
+    }
+    let .Some(job) = maybe_job else {
+        fail ServerError { message: "Job not found: $job_id" }
+    }
+
+    let safety = try {
+        st.get_safety()?
+    } catch {
+        store.StoreError { message } => fail ServerError { message: "Failed to load safety state: $message" }
+    }
+
+    let printer_cfg: Option<core.PrinterConfig> = if cfg.mock_printer {
+        .None
+    } else {
+        try {
+            st.load_printer_config()?
+        } catch {
+            store.StoreError { message } => fail ServerError { message: "Failed to load printer config: $message" }
+        }
+    }
+
+    let (started_job, next_safety) = confirm_start_job_core(
+        cfg,
+        hub,
+        job,
+        safety,
+        printer_cfg,
+        confirm_token,
+        force_plate_override,
+        human_approved,
+    )?
+
+    try {
+        let _s = st.set_plate_clear(false, next_safety.plate_note, next_safety.plate_updated_ms)?
+    } catch {
+        store.StoreError { message } => fail ServerError { message: "Failed to update build plate state: $message" }
+    }
+
+    try {
+        st.save_job(started_job)?
+    } catch {
+        store.StoreError { message } => fail ServerError { message: "Failed to save started job: $message" }
+    }
+
+    let payload = std.json.encode(started_job)
+    let _ = try {
+        let _ev = st.append_event("job.updated", "Print started: ${started_job.name}", payload, started_job.updated_ms)?
+        true
+    } catch {
+        store.StoreError { .. } => false
+    }
+
+    started_job
+}

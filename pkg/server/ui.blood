@@ -1,0 +1,139 @@
+namespace server
+
+/// Renders the minimal placeholder dashboard HTML for `GET /`.
+/// Dynamic server-rendered values are escaped via `pkg/html`.
+pub fn render_dashboard_html(
+    cfg: core.AppConfig,
+    state: core.PrinterState,
+    safety: core.SafetyState,
+    pub_cfg: core.PrinterConfigPublic,
+    cam: slicer.CameraUrls,
+) -> str {
+    let title = html.escape_text("bloodprint — Bambu Lab X1C")
+    let conn_label = if state.connected {
+        "Connected"
+    } else if cfg.mock_printer {
+        "Mock Printer"
+    } else {
+        "Disconnected"
+    }
+    let esc_conn = html.escape_text(conn_label)
+    let esc_gcode = html.escape_text(state.gcode_state)
+    let esc_host = html.escape_attr(pub_cfg.host)
+    let esc_serial = html.escape_attr(pub_cfg.serial)
+    let esc_stream = html.escape_attr(pub_cfg.camera_stream_name)
+    let esc_webrtc = html.escape_attr(cam.webrtc_url)
+    let esc_mse = html.escape_attr(cam.mse_url)
+    let esc_plate_note = html.escape_text(safety.plate_note)
+    let plate_checked = if safety.plate_clear { "checked" } else { "" }
+    let approval_checked = if safety.require_manual_approval { "checked" } else { "" }
+
+    let out = std.bytes.Bytes.with_capacity(8192)
+    out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+    out.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n")
+    out.push_str("<title>$title</title>\n")
+    out.push_str("<style>")
+    out.push_str("body{font-family:system-ui,sans-serif;max-width:1100px;margin:16px auto;padding:0 12px;background:#fafafa;color:#222}")
+    out.push_str("header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #ddd;padding-bottom:8px;margin-bottom:16px}")
+    out.push_str(".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}")
+    out.push_str("section{background:#fff;border:1px solid #ddd;border-radius:6px;padding:12px}")
+    out.push_str("h2{margin:0 0 8px;font-size:15px}")
+    out.push_str("table{width:100%;border-collapse:collapse;font-size:13px}th,td{border-bottom:1px solid #eee;padding:4px 6px;text-align:left}")
+    out.push_str("button{padding:5px 10px;margin:2px;cursor:pointer}input{padding:4px 6px;margin:2px}")
+    out.push_str("#cam{width:100%;max-height:240px;object-fit:contain;background:#111;border-radius:4px}")
+    out.push_str("#events{height:160px;overflow:auto;font-family:monospace;font-size:12px;background:#111;color:#ddd;padding:8px;border-radius:4px}")
+    out.push_str(".row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:4px 0}")
+    out.push_str(".thumb{width:48px;height:48px;object-fit:cover;background:#eee;border-radius:3px}")
+    out.push_str("</style>\n</head>\n<body>\n")
+
+    out.push_str("<header><strong>$title</strong><span id=\"conn\">$esc_conn ($esc_gcode)</span></header>\n")
+    out.push_str("<div class=\"grid\">\n")
+
+    // Status & controls
+    out.push_str("<section><h2>Printer Status</h2>\n")
+    out.push_str("<div id=\"status-info\">")
+    out.push_str("Nozzle: <span id=\"nozzle\">${state.nozzle_temp}</span> / <span id=\"nozzle-t\">${state.nozzle_target_temp}</span> C | ")
+    out.push_str("Bed: <span id=\"bed\">${state.bed_temp}</span> / <span id=\"bed-t\">${state.bed_target_temp}</span> C | ")
+    out.push_str("Chamber: <span id=\"chamber\">${state.chamber_temp}</span> C<br>")
+    out.push_str("Job: <span id=\"subtask\">-</span> | Progress: <span id=\"pct\">${state.progress_pct}</span>% | ")
+    out.push_str("Layer: <span id=\"layer\">${state.layer_num}/${state.total_layer_num}</span> | ")
+    out.push_str("Remaining: <span id=\"rem\">${state.remaining_min}</span> min")
+    out.push_str("</div>\n")
+    out.push_str("<div class=\"row\">")
+    out.push_str("<button onclick=\"post('/api/printer/pause',{})\">Pause</button>")
+    out.push_str("<button onclick=\"post('/api/printer/resume',{})\">Resume</button>")
+    out.push_str("<button onclick=\"post('/api/printer/stop',{})\">Stop</button>")
+    out.push_str("<button onclick=\"post('/api/printer/light',{on:true})\">Light On</button>")
+    out.push_str("<button onclick=\"post('/api/printer/light',{on:false})\">Light Off</button>")
+    out.push_str("</div>\n")
+    out.push_str("<div class=\"row\">")
+    out.push_str("<label><input type=\"checkbox\" id=\"plate-clear\" $plate_checked onchange=\"setPlate(this.checked)\"> Build Plate Clear</label> ")
+    out.push_str("<small id=\"plate-note\">$esc_plate_note</small>")
+    out.push_str("</div>\n")
+    out.push_str("<div class=\"row\">")
+    out.push_str("<label><input type=\"checkbox\" id=\"manual-approval\" $approval_checked onchange=\"setApproval(this.checked)\"> Require Manual Approval</label>")
+    out.push_str("</div>\n</section>\n")
+
+    // Live camera
+    out.push_str("<section><h2>Live Camera</h2>\n")
+    out.push_str("<img id=\"cam\" src=\"/api/camera/snapshot.jpg\" alt=\"X1C Camera\">\n")
+    out.push_str("<div class=\"row\">")
+    out.push_str("<a id=\"webrtc-link\" href=\"$esc_webrtc\" target=\"_blank\" rel=\"noopener\">WebRTC Stream</a>")
+    out.push_str("<a id=\"mse-link\" href=\"$esc_mse\" target=\"_blank\" rel=\"noopener\">MSE Stream</a>")
+    out.push_str("</div>\n</section>\n")
+
+    // AMS slots
+    out.push_str("<section><h2>AMS Slots</h2>\n")
+    out.push_str("<table><thead><tr><th>Slot</th><th>Material</th><th>Color</th><th>Remain</th><th>Action</th></tr></thead>")
+    out.push_str("<tbody id=\"ams-body\"><tr><td colspan=\"5\">No AMS data</td></tr></tbody></table>\n")
+    out.push_str("<div class=\"row\"><button onclick=\"post('/api/printer/ams/unload',{})\">Unload Filament</button></div>\n")
+    out.push_str("</section>\n")
+
+    // First-run X1C setup form
+    out.push_str("<section><h2>X1C Setup</h2>\n")
+    out.push_str("<form id=\"cfg-form\" onsubmit=\"saveConfig(event)\">\n")
+    out.push_str("<div class=\"row\"><input id=\"cfg-host\" placeholder=\"Printer IP\" value=\"$esc_host\" required></div>\n")
+    out.push_str("<div class=\"row\"><input id=\"cfg-serial\" placeholder=\"Serial Number\" value=\"$esc_serial\" required></div>\n")
+    out.push_str("<div class=\"row\"><input id=\"cfg-code\" type=\"password\" placeholder=\"LAN Access Code\"></div>\n")
+    out.push_str("<div class=\"row\"><input id=\"cfg-stream\" placeholder=\"Stream Name\" value=\"$esc_stream\"></div>\n")
+    out.push_str("<div class=\"row\"><button type=\"submit\">Save Config</button><button type=\"button\" onclick=\"testConfig()\">Test Connection</button></div>\n")
+    out.push_str("<div id=\"cfg-msg\"></div>\n</form>\n</section>\n")
+
+    // Model upload & slice
+    out.push_str("<section><h2>Upload &amp; Slice</h2>\n")
+    out.push_str("<div class=\"row\"><input type=\"file\" id=\"model-file\" accept=\".stl,.3mf,.step,.obj\">")
+    out.push_str("<button onclick=\"uploadAndSlice()\">Upload &amp; Slice</button></div>\n")
+    out.push_str("<div id=\"upload-msg\"></div>\n")
+    out.push_str("</section>\n")
+
+    // Jobs list
+    out.push_str("<section><h2>Jobs</h2>\n")
+    out.push_str("<table><thead><tr><th>Thumb</th><th>Name</th><th>Status</th><th>Filament</th><th>Actions</th></tr></thead>")
+    out.push_str("<tbody id=\"jobs-body\"><tr><td colspan=\"5\">No jobs yet</td></tr></tbody></table>\n")
+    out.push_str("</section>\n")
+
+    out.push_str("</div>\n")
+
+    // Live SSE event log
+    out.push_str("<section style=\"margin-top:12px\"><h2>Live Events (SSE)</h2>\n")
+    out.push_str("<div id=\"events\"></div>\n</section>\n")
+
+    // Minimal inline JS
+    out.push_str("<script>\n")
+    out.push_str("async function post(url, body){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});return r.json();}\n")
+    out.push_str("async function setPlate(clear){await post('/api/safety/plate-clear',{clear,note:clear?'Cleared via dashboard':'Marked dirty via dashboard'});refresh();}\n")
+    out.push_str("async function setApproval(required){await post('/api/safety/manual-approval',{required});refresh();}\n")
+    out.push_str("async function saveConfig(e){e.preventDefault();const r=await post('/api/config',{host:document.getElementById('cfg-host').value,serial:document.getElementById('cfg-serial').value,access_code:document.getElementById('cfg-code').value,camera_stream_name:document.getElementById('cfg-stream').value||'x1c'});document.getElementById('cfg-msg').textContent=r.error||'Saved ('+r.host+')';document.getElementById('cfg-code').value='';refresh();}\n")
+    out.push_str("async function testConfig(){const r=await post('/api/config/test',{host:document.getElementById('cfg-host').value,serial:document.getElementById('cfg-serial').value,access_code:document.getElementById('cfg-code').value});document.getElementById('cfg-msg').textContent=r.ok?'Connection OK':('Failed: '+(r.message||r.error||'unknown'));}\n")
+    out.push_str("async function uploadAndSlice(){const f=document.getElementById('model-file').files[0];if(!f)return;const msg=document.getElementById('upload-msg');msg.textContent='Uploading...';const up=await fetch('/api/models/upload?filename='+encodeURIComponent(f.name),{method:'POST',body:f}).then(r=>r.json());if(up.error){msg.textContent=up.error;return;}msg.textContent='Slicing...';const sl=await post('/api/slice',{input_path:up.path,name:up.filename});msg.textContent=sl.error?sl.error:('Sliced job '+sl.id);loadJobs();}\n")
+    out.push_str("async function prepareJob(id){const s=await post('/api/jobs/'+encodeURIComponent(id)+'/prepare',{});alert(s.error?s.error:('Prepared! Token: '+s.confirm_token+(s.blockers&&s.blockers.length?'\\nBlockers: '+s.blockers.join(', '):'')));loadJobs();}\n")
+    out.push_str("async function approveStart(id){const p=await post('/api/jobs/'+encodeURIComponent(id)+'/prepare',{});if(p.error){alert(p.error);return;}const st=await post('/api/jobs/'+encodeURIComponent(id)+'/start',{confirm_token:p.confirm_token,human_approved:true,force_plate_override:false});alert(st.error?st.error:('Started '+st.name));loadJobs();refresh();}\n")
+    out.push_str("async function refresh(){try{const d=await fetch('/api/status').then(r=>r.json());const p=d.printer||{};document.getElementById('conn').textContent=(p.connected?'Connected':(d.mock_printer?'Mock':'Disconnected'))+' ('+(p.gcode_state||'UNKNOWN')+')';document.getElementById('nozzle').textContent=p.nozzle_temp||0;document.getElementById('nozzle-t').textContent=p.nozzle_target_temp||0;document.getElementById('bed').textContent=p.bed_temp||0;document.getElementById('bed-t').textContent=p.bed_target_temp||0;document.getElementById('chamber').textContent=p.chamber_temp||0;document.getElementById('subtask').textContent=p.subtask_name||'-';document.getElementById('pct').textContent=p.progress_pct||0;document.getElementById('layer').textContent=(p.layer_num||0)+'/'+(p.total_layer_num||0);document.getElementById('rem').textContent=p.remaining_min||0;if(d.safety){document.getElementById('plate-clear').checked=!!d.safety.plate_clear;document.getElementById('plate-note').textContent=d.safety.plate_note||'';document.getElementById('manual-approval').checked=!!d.safety.require_manual_approval;}if(d.camera){document.getElementById('webrtc-link').href=d.camera.webrtc_url||'#';document.getElementById('mse-link').href=d.camera.mse_url||'#';}const tb=document.getElementById('ams-body');const rows=[];(p.ams_units||[]).forEach(u=>(u.trays||[]).forEach(t=>rows.push('<tr><td>'+t.slot_index+'</td><td>'+(t.tray_type||'-')+'</td><td>'+(t.color_hex||'-')+'</td><td>'+(t.remain_pct>=0?t.remain_pct+'%':'-')+'</td><td><button onclick=\"post(\\'/api/printer/ams/load\\',{slot:'+t.slot_index+'})\">Load</button></td></tr>')));tb.innerHTML=rows.length?rows.join(''):'<tr><td colspan=\"5\">No AMS slots reported</td></tr>';}catch(e){}}\n")
+    out.push_str("async function loadJobs(){try{const jobs=await fetch('/api/jobs').then(r=>r.json());const tb=document.getElementById('jobs-body');if(!Array.isArray(jobs)||!jobs.length){tb.innerHTML='<tr><td colspan=\"5\">No jobs yet</td></tr>';return;}tb.innerHTML=jobs.map(j=>'<tr><td><img class=\"thumb\" src=\"/api/jobs/'+encodeURIComponent(j.id)+'/thumbnail\" onerror=\"this.style.visibility=\\'hidden\\'\"></td><td>'+j.name+'</td><td>'+j.status+'</td><td>'+j.filament_type+' ('+(j.filament_grams||0).toFixed(1)+'g)</td><td><button onclick=\"prepareJob(\\''+j.id+'\\')\">Prepare</button><button onclick=\"approveStart(\\''+j.id+'\\')\">Approve &amp; Start</button></td></tr>').join('');}catch(e){}}\n")
+    out.push_str("setInterval(()=>{document.getElementById('cam').src='/api/camera/snapshot.jpg?t='+Date.now();},3000);\n")
+    out.push_str("setInterval(refresh,3000);refresh();loadJobs();\n")
+    out.push_str("const es=new EventSource('/api/events/stream');const evBox=document.getElementById('events');function logEv(e){const d=document.createElement('div');d.textContent='['+e.lastEventId+'] '+e.type+': '+e.data;evBox.prepend(d);}es.onmessage=logEv;['printer.status','job.updated','safety.updated','hms.alert','print.finished'].forEach(k=>es.addEventListener(k,logEv));\n")
+    out.push_str("</script>\n</body>\n</html>\n")
+
+    out.to_str() catch { std.Malformed { .. } => "<!doctype html><html><body>bloodprint</body></html>" }
+}

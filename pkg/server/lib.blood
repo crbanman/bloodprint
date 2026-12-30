@@ -5,10 +5,262 @@ pub struct ServerError {
     pub message: str
 }
 
+/// HTTP `Exchange` layer wiring `cfg`, `st`, and `hub` to `register_routes` and `handle_api_request`.
+pub layer BloodprintExchange(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+): http.Exchange needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Process,
+    crypto.Crypto,
+    http.Client,
+    http.SseHub,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        handle_api_request(cfg, st, hub, meta, mut req)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+    }
+}
+
+/// Live HTTP `Exchange` layer with an attached `TestConnBridge` for `POST /api/config/test`.
+priv layer LiveBloodprintExchange(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    bridge: TestConnBridge,
+): http.Exchange needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Process,
+    crypto.Crypto,
+    http.Client,
+    http.SseHub,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        handle_api_request_with_bridge(cfg, st, hub, .Some(bridge), meta, mut req)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+    }
+}
+
+priv struct WebhookDeliveryJob {
+    pub sub: core.WebhookSub
+    pub event: core.PrintEvent
+}
+
+priv struct WebhookQueue {
+    priv inner: std.sync.Shared<std.sync.Mutex<Vec<WebhookDeliveryJob>>>
+}
+
+priv fn WebhookQueue.new() -> WebhookQueue {
+    WebhookQueue {
+        inner: std.sync.Shared.new_mutex<Vec<WebhookDeliveryJob>>([])
+    }
+}
+
+priv fn WebhookQueue.share(q: WebhookQueue) -> WebhookQueue {
+    WebhookQueue { inner: q.inner.share() }
+}
+
+priv fn WebhookQueue.release(move q: WebhookQueue) {
+    let WebhookQueue { inner } = move q
+    let _ = std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn WebhookQueue.push(q: WebhookQueue, move job: WebhookDeliveryJob) {
+    std.sync.Shared.with_mutex(q.inner, { mut items =>
+        if items.len() < 1024 {
+            items.push(move job)
+        }
+    })
+}
+
+priv fn WebhookQueue.drain(q: WebhookQueue) -> Vec<WebhookDeliveryJob> {
+    std.sync.Shared.with_mutex(q.inner, { mut items =>
+        std.mem.take(mut items)
+    })
+}
+
+/// Reactor ticker that drains live `Store` events into `SseHub` and enqueues matching webhooks.
+priv layer EventPumpTicker(
+    st: store.Store,
+    ev_ch: std.sync.Channel<core.PrintEvent>,
+    wq: WebhookQueue,
+): http.Ticker needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        loop {
+            match ev_ch.try_recv() {
+                .Ok(ev) => {
+                    let _ = http.SseHub.publish("events", event_to_sse_frame(ev))
+                    let subs = try {
+                        st.list_webhooks()?
+                    } catch {
+                        store.StoreError { .. } => []
+                    }
+                    for sub in subs {
+                        if webhook_matches(sub, ev.kind) {
+                            wq.push(WebhookDeliveryJob {
+                                sub: sub.clone()
+                                event: ev.clone()
+                            })
+                        }
+                    }
+                }
+                .Err(std.sync.TryRecvError.Empty) => break
+                .Err(std.sync.TryRecvError.Closed) => break
+            }
+        }
+        http.TickAction.Continue
+    }
+}
+
+priv fn parse_bind_addr(host: str) -> u32 {
+    let h = host.trim()
+    if h.is_empty() || h == "0.0.0.0" || h == "*" {
+        return http.ANY_ADDR
+    }
+    if h == "localhost" {
+        return http.LOOPBACK
+    }
+    match http.parse_ip(h) {
+        .Some(http.Ip.V4 { addr }) => addr
+        _ => http.LOOPBACK
+    }
+}
+
+priv fn webhook_worker_loop(
+    wq: WebhookQueue,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Clock, crypto.Crypto, http.Client } {
+    loop {
+        let jobs = wq.drain()
+        for job in jobs {
+            let _ = dispatch_webhook_one(job.sub, job.event)
+        }
+        if stop.load(std.sync.Ordering.Acquire) {
+            break
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+}
+
+priv fn test_conn_worker_loop(
+    bridge: TestConnBridge,
+    stop: std.sync.Atomic<bool>,
+) needs { printer.TlsSys, std.sys.Clock } {
+    loop {
+        if bridge.take_pending() is .Some(pcfg) {
+            let res: std.Result<core.PrinterState, str> = try {
+                .Ok(printer.test_connection(pcfg)?)
+            } catch {
+                printer.PrinterError { message } => .Err(message)
+            }
+            bridge.complete(move res)
+        }
+        if stop.load(std.sync.Ordering.Acquire) {
+            break
+        }
+        std.time.sleep(std.time.millis(25))
+    }
+}
+
+/// Starts the HTTP + SSE server bound to `cfg.bind_host:cfg.bind_port`.
 pub fn serve_http(
-    _cfg: core.AppConfig,
-    _st: store.Store,
-    _hub: printer.PrinterHub,
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
 ) needs { std.sys.Host, std.tasks.Tasks, crypto.Crypto, printer.TlsSys, http.Client } fails { ServerError } {
-    ()
+    if cfg.bind_port > 65535 {
+        fail ServerError { message: "Invalid bind port: ${cfg.bind_port}" }
+    }
+    let bind_addr = parse_bind_addr(cfg.bind_host)
+
+    let ev_ch = st.subscribe_events()
+    defer std.sync.Channel.release(move ev_ch)
+
+    let test_bridge = TestConnBridge.new()
+    defer test_bridge.release()
+    let test_bridge_worker = test_bridge.share()
+    defer test_bridge_worker.release()
+
+    let wq = WebhookQueue.new()
+    defer wq.release()
+    let wq_worker = wq.share()
+    defer wq_worker.release()
+
+    let stop_workers = std.sync.Atomic.new<bool>(false)
+
+    let run_res: std.Result<(), ServerError> = try {
+        provide {
+            http.SseHub.Memory(http.SseHubConfig {}),
+            EventPumpTicker(st, ev_ch, wq),
+            http.WorkerLane.None,
+            http.PipeLane.None,
+            LiveBloodprintExchange(cfg, st, hub, test_bridge),
+        } {
+            let server_cfg = http.ServerConfig {
+                addr: bind_addr
+                port: cfg.bind_port.to_u16()
+                tick_ms: .Some(50)
+                config: http.Config {
+                    // Allow up to 64 MiB model uploads (.stl / .3mf).
+                    max_body: 64 * 1024 * 1024
+                }
+            }
+            let (bound, handle) = http.BoundServer.bind(move server_cfg)?
+            defer handle.release()
+
+            let srv_err: Option<ServerError> = scope {
+                let wh_task = fork {
+                    webhook_worker_loop(wq_worker, stop_workers)
+                }
+                let conn_task = fork {
+                    test_conn_worker_loop(test_bridge_worker, stop_workers)
+                }
+                let err_opt: Option<ServerError> = try {
+                    bound.run()?
+                    .None
+                } catch {
+                    std.sys.IoError { .. } => .Some(ServerError { message: "HTTP server I/O error" })
+                    _ => .Some(ServerError { message: "HTTP route conflict" })
+                }
+                stop_workers.store(true, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join_ok(move wh_task)
+                let _ = std.tasks.Task.join_ok(move conn_task)
+                err_opt
+            }
+            match srv_err {
+                .Some(e) => fail e
+                .None => ()
+            }
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(ServerError { message: "Failed to bind or initialize HTTP server on ${cfg.bind_host}:${cfg.bind_port}" })
+        ServerError { message } => .Err(ServerError { message })
+    }
+
+    match run_res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
 }

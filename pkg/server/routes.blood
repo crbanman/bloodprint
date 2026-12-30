@@ -1,0 +1,1104 @@
+namespace server
+
+// Route IDs registered with http.RouterBuilder.
+priv const RT_INDEX: u32 = 0
+priv const RT_HEALTH: u32 = 1
+priv const RT_GET_CONFIG: u32 = 2
+priv const RT_POST_CONFIG: u32 = 3
+priv const RT_TEST_CONFIG: u32 = 4
+priv const RT_STATUS: u32 = 5
+priv const RT_AMS: u32 = 6
+priv const RT_GET_SAFETY: u32 = 7
+priv const RT_PLATE_CLEAR: u32 = 8
+priv const RT_MANUAL_APPROVAL: u32 = 9
+priv const RT_PAUSE: u32 = 10
+priv const RT_RESUME: u32 = 11
+priv const RT_STOP: u32 = 12
+priv const RT_LIGHT: u32 = 13
+priv const RT_SPEED: u32 = 14
+priv const RT_TEMP: u32 = 15
+priv const RT_AMS_LOAD: u32 = 16
+priv const RT_AMS_UNLOAD: u32 = 17
+priv const RT_MODEL_UPLOAD: u32 = 18
+priv const RT_PROFILES: u32 = 19
+priv const RT_SLICE: u32 = 20
+priv const RT_LIST_JOBS: u32 = 21
+priv const RT_GET_JOB: u32 = 22
+priv const RT_JOB_THUMBNAIL: u32 = 23
+priv const RT_PREPARE_JOB: u32 = 24
+priv const RT_START_JOB: u32 = 25
+priv const RT_LIST_EVENTS: u32 = 26
+priv const RT_EVENTS_STREAM: u32 = 27
+priv const RT_LIST_WEBHOOKS: u32 = 28
+priv const RT_ADD_WEBHOOK: u32 = 29
+priv const RT_DELETE_WEBHOOK: u32 = 30
+priv const RT_CAMERA_SNAPSHOT: u32 = 31
+priv const RT_CAMERA_URLS: u32 = 32
+
+@derive(std.Json)
+priv struct ApiErrorBody {
+    pub ok: bool = false
+    pub error: str = ""
+}
+
+@derive(std.Json)
+priv struct HealthResponse {
+    pub ok: bool = true
+    pub version: str = "0.1.0"
+}
+
+@derive(std.Json, Copy)
+priv struct OkResponse {
+    pub ok: bool = true
+}
+
+@derive(std.Json, Copy)
+priv struct DeletedResponse {
+    pub deleted: bool = true
+}
+
+@derive(std.Json)
+priv struct StatusResponse {
+    pub printer: core.PrinterState = core.PrinterState {}
+    pub safety: core.SafetyState = core.SafetyState {}
+    pub config: core.PrinterConfigPublic = core.PrinterConfigPublic {}
+    pub camera: slicer.CameraUrls = slicer.CameraUrls {}
+    pub mock_printer: bool = false
+}
+
+@derive(std.Json)
+priv struct AmsResponse {
+    pub active_tray: i64 = -1
+    pub units: Vec<core.AmsUnit> = []
+    pub external_spool: Option<core.AmsTray> = .None
+}
+
+@derive(std.Json)
+priv struct TestConfigResponse {
+    pub ok: bool = false
+    pub message: str = ""
+    pub state: Option<core.PrinterState> = .None
+}
+
+@derive(std.Json)
+priv struct PlateClearRequest {
+    pub clear: bool = false
+    pub note: str = ""
+}
+
+@derive(std.Json, Copy)
+priv struct ManualApprovalRequest {
+    pub required: bool = false
+}
+
+@derive(std.Json, Copy)
+priv struct LightRequest {
+    pub on: bool = false
+}
+
+@derive(std.Json, Copy)
+priv struct SpeedRequest {
+    pub level: u64 = 2
+}
+
+@derive(std.Json, Copy)
+priv struct TempRequest {
+    pub nozzle: Option<u64> = .None
+    pub bed: Option<u64> = .None
+}
+
+@derive(std.Json, Copy)
+priv struct AmsLoadRequest {
+    pub slot: u64 = 0
+}
+
+@derive(std.Json)
+priv struct UploadResponse {
+    pub filename: str = ""
+    pub path: str = ""
+    pub size_bytes: u64 = 0
+}
+
+@derive(std.Json)
+priv struct SliceRequest {
+    pub input_path: str = ""
+    pub filename: str = ""
+    pub name: str = ""
+    pub options: core.SliceOptions = core.SliceOptions {}
+}
+
+@derive(std.Json, Copy)
+priv struct PrepareJobRequest {
+    pub preferred_slot: Option<u64> = .None
+    pub bed_leveling: bool = true
+    pub flow_cali: bool = false
+    pub timelapse: bool = false
+}
+
+@derive(std.Json)
+priv struct StartJobRequest {
+    pub confirm_token: str = ""
+    pub force_plate_override: bool = false
+    pub human_approved: bool = false
+}
+
+@derive(std.Json)
+priv struct CreateWebhookRequest {
+    pub url: str = ""
+    pub events: Vec<str> = []
+    pub secret: str = ""
+    pub enabled: bool = true
+}
+
+priv struct TestConnSlot {
+    pub busy: bool = false
+    pub pending: Option<core.PrinterConfig> = .None
+    pub result: Option<std.Result<core.PrinterState, str>> = .None
+    pub done: bool = false
+}
+
+/// Shareable handle allowing `POST /api/config/test` to dispatch `printer.test_connection`
+/// to a background worker running with `printer.TlsSys`.
+pub struct TestConnBridge {
+    priv inner: std.sync.Shared<std.sync.Mutex<TestConnSlot>>
+}
+
+pub fn TestConnBridge.new() -> TestConnBridge {
+    TestConnBridge {
+        inner: std.sync.Shared.new_mutex(TestConnSlot {})
+    }
+}
+
+pub fn TestConnBridge.share(b: TestConnBridge) -> TestConnBridge {
+    TestConnBridge { inner: b.inner.share() }
+}
+
+pub fn TestConnBridge.release(move b: TestConnBridge) {
+    let TestConnBridge { inner } = move b
+    let _ = std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn TestConnBridge.take_pending(b: TestConnBridge) -> Option<core.PrinterConfig> {
+    std.sync.Shared.with_mutex(b.inner, { mut slot =>
+        std.mem.replace(mut slot.pending, .None)
+    })
+}
+
+pub fn TestConnBridge.complete(b: TestConnBridge, move res: std.Result<core.PrinterState, str>) {
+    std.sync.Shared.with_mutex(b.inner, { mut slot =>
+        slot.result = .Some(move res)
+        slot.done = true
+    })
+}
+
+pub fn TestConnBridge.test_connection(
+    b: TestConnBridge,
+    pcfg: core.PrinterConfig,
+) -> std.Result<core.PrinterState, str> needs { std.sys.Clock } {
+    let claimed = std.sync.Shared.with_mutex(b.inner, { mut slot =>
+        if slot.busy {
+            false
+        } else {
+            slot.busy = true
+            slot.pending = .Some(pcfg.clone())
+            slot.result = .None
+            slot.done = false
+            true
+        }
+    })
+    if !claimed {
+        return .Err("Connection test already in progress")
+    }
+
+    let deadline_ms = now_ms() + 10_000
+    loop {
+        let maybe_res: Option<std.Result<core.PrinterState, str>> = std.sync.Shared.with_mutex(b.inner, { mut slot =>
+            if slot.done {
+                slot.busy = false
+                slot.done = false
+                std.mem.replace(mut slot.result, .None)
+            } else {
+                .None
+            }
+        })
+        if maybe_res is .Some(res) {
+            return res
+        }
+        if now_ms() >= deadline_ms {
+            std.sync.Shared.with_mutex(b.inner, { mut slot =>
+                slot.busy = false
+                slot.pending = .None
+                slot.result = .None
+                slot.done = false
+            })
+            return .Err("Connection test timed out")
+        }
+        std.time.sleep(std.time.millis(15))
+    }
+}
+
+priv fn json_error(status: u16, msg: str) -> http.Response {
+    http.Response.json(status, ApiErrorBody { ok: false, error: msg.clone() })
+}
+
+priv fn query_param_opt(req: http.Request, key: str) -> Option<str> {
+    let qbytes = req.query()
+    if qbytes.is_empty() {
+        return .None
+    }
+    let qstr = std.text.from_utf8_slice(qbytes) catch { std.Malformed { .. } => return .None }
+    let pairs = http.Form.parse(qstr[..])
+    http.Form.get_cloned(pairs.view_of(), key)
+}
+
+priv fn query_param_u64(req: http.Request, key: str, default_val: u64) -> u64 {
+    let .Some(v) = query_param_opt(req, key) else {
+        return default_val
+    }
+    std.num.parse_u64(v.trim()) catch {
+        std.Malformed { .. } => default_val
+        std.Overflow { .. } => default_val
+    }
+}
+
+priv fn decode_json_body<T: std.Json>(req: http.Request) -> T fails { ServerError } {
+    let raw = req.body_bytes()
+    if raw.is_empty() {
+        fail ServerError { message: "Request body is empty" }
+    }
+    let txt = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => fail ServerError { message: "Request body is not valid UTF-8" }
+    }
+    std.json.decode<T>(txt) catch {
+        std.json.Bad { .. } => fail ServerError { message: "Invalid JSON request body" }
+    }
+}
+
+priv fn load_public_config(st: store.Store) -> core.PrinterConfigPublic needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto } {
+    let maybe_cfg = try {
+        st.load_printer_config()?
+    } catch {
+        store.StoreError { .. } => .None
+    }
+    match maybe_cfg {
+        .Some(c) => core.config_public(c)
+        .None => core.PrinterConfigPublic {}
+    }
+}
+
+priv fn stream_name_for(pub_cfg: core.PrinterConfigPublic) -> str {
+    if pub_cfg.camera_stream_name.is_empty() {
+        "x1c"
+    } else {
+        pub_cfg.camera_stream_name.clone()
+    }
+}
+
+priv fn redact_webhook(sub: core.WebhookSub) -> core.WebhookSub {
+    core.WebhookSub {
+        id: sub.id.clone()
+        url: sub.url.clone()
+        events: sub.events.clone()
+        secret: ""
+        enabled: sub.enabled
+        created_ms: sub.created_ms
+    }
+}
+
+/// Converts a `core.PrintEvent` to an `http.SseFrame`.
+pub fn event_to_sse_frame(ev: core.PrintEvent) -> http.SseFrame {
+    let kind = if ev.kind.is_empty() { "message" } else { ev.kind.clone() }
+    http.SseFrame {
+        event: kind
+        id: "${ev.seq}"
+        data: std.json.encode(ev)
+    }
+}
+
+/// Registers all HTTP routes on `b`.
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/", RT_INDEX)?
+    b.add(.Get, "/api/health", RT_HEALTH)?
+    b.add(.Get, "/api/config", RT_GET_CONFIG)?
+    b.add(.Post, "/api/config", RT_POST_CONFIG)?
+    b.add(.Post, "/api/config/test", RT_TEST_CONFIG)?
+    b.add(.Get, "/api/status", RT_STATUS)?
+    b.add(.Get, "/api/ams", RT_AMS)?
+    b.add(.Get, "/api/safety", RT_GET_SAFETY)?
+    b.add(.Post, "/api/safety/plate-clear", RT_PLATE_CLEAR)?
+    b.add(.Post, "/api/safety/manual-approval", RT_MANUAL_APPROVAL)?
+    b.add(.Post, "/api/printer/pause", RT_PAUSE)?
+    b.add(.Post, "/api/printer/resume", RT_RESUME)?
+    b.add(.Post, "/api/printer/stop", RT_STOP)?
+    b.add(.Post, "/api/printer/light", RT_LIGHT)?
+    b.add(.Post, "/api/printer/speed", RT_SPEED)?
+    b.add(.Post, "/api/printer/temp", RT_TEMP)?
+    b.add(.Post, "/api/printer/ams/load", RT_AMS_LOAD)?
+    b.add(.Post, "/api/printer/ams/unload", RT_AMS_UNLOAD)?
+    b.add(.Post, "/api/models/upload", RT_MODEL_UPLOAD)?
+    b.add(.Get, "/api/profiles", RT_PROFILES)?
+    b.add(.Post, "/api/slice", RT_SLICE)?
+    b.add(.Get, "/api/jobs", RT_LIST_JOBS)?
+    b.add(.Get, "/api/jobs/{id}", RT_GET_JOB)?
+    b.add(.Get, "/api/jobs/{id}/thumbnail", RT_JOB_THUMBNAIL)?
+    b.add(.Post, "/api/jobs/{id}/prepare", RT_PREPARE_JOB)?
+    b.add(.Post, "/api/jobs/{id}/start", RT_START_JOB)?
+    b.add(.Get, "/api/events", RT_LIST_EVENTS)?
+    b.add(.Get, "/api/events/stream", RT_EVENTS_STREAM)?
+    b.add(.Get, "/api/webhooks", RT_LIST_WEBHOOKS)?
+    b.add(.Post, "/api/webhooks", RT_ADD_WEBHOOK)?
+    b.add(.Delete, "/api/webhooks/{id}", RT_DELETE_WEBHOOK)?
+    b.add(.Get, "/api/camera/snapshot.jpg", RT_CAMERA_SNAPSHOT)?
+    b.add(.Get, "/api/camera/urls", RT_CAMERA_URLS)?
+}
+
+priv fn handle_index(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto } {
+    let state = hub.state()
+    let safety = try {
+        st.get_safety()?
+    } catch {
+        store.StoreError { .. } => core.SafetyState {}
+    }
+    let pub_cfg = load_public_config(st)
+    let cam = slicer.camera_urls(cfg.go2rtc_url, stream_name_for(pub_cfg))
+    let html_body = render_dashboard_html(cfg, state, safety, pub_cfg, cam)
+    http.Response.text(200, html_body).with_content_type("text/html; charset=utf-8")
+}
+
+priv fn handle_post_config(
+    cfg: core.AppConfig,
+    st: store.Store,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto } {
+    let incoming = decode_json_body<core.PrinterConfig>(req) catch {
+        ServerError { message } => return json_error(400, message)
+    }
+
+    let existing = try {
+        st.load_printer_config()?
+    } catch {
+        store.StoreError { .. } => .None
+    }
+
+    let access_code = if !incoming.access_code.is_empty() {
+        incoming.access_code.clone()
+    } else if existing is .Some(prev) {
+        prev.access_code.clone()
+    } else {
+        ""
+    }
+
+    let host = incoming.host.trim()
+    let serial = incoming.serial.trim()
+    if host.is_empty() {
+        return json_error(400, "Printer host IP is required")
+    }
+    if serial.is_empty() {
+        return json_error(400, "Printer serial number is required")
+    }
+    if access_code.is_empty() {
+        return json_error(400, "Printer LAN access code is required")
+    }
+
+    let stream_name = if incoming.camera_stream_name.trim().is_empty() {
+        "x1c"
+    } else {
+        incoming.camera_stream_name.trim()
+    }
+
+    let pcfg = core.PrinterConfig {
+        host: host
+        serial: serial
+        access_code: access_code
+        mqtt_port: if incoming.mqtt_port == 0 { 8883 } else { incoming.mqtt_port }
+        ftps_port: if incoming.ftps_port == 0 { 990 } else { incoming.ftps_port }
+        camera_port: if incoming.camera_port == 0 { 322 } else { incoming.camera_port }
+        camera_stream_name: stream_name
+    }
+
+    try {
+        st.save_printer_config(pcfg)?
+    } catch {
+        store.StoreError { message } => return json_error(500, "Failed to save printer config: $message")
+    }
+
+    let go2rtc_path = "${cfg.data_dir}/go2rtc/go2rtc.yaml"
+    let _ = try {
+        slicer.sync_go2rtc_config(go2rtc_path, pcfg)?
+        true
+    } catch {
+        slicer.SlicerError { .. } => false
+    }
+
+    http.Response.json(200, core.config_public(pcfg))
+}
+
+priv fn handle_test_config(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    bridge: Option<view TestConnBridge>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto } {
+    if cfg.mock_printer {
+        return http.Response.json(200, TestConfigResponse {
+            ok: true
+            message: "Mock printer mode enabled"
+            state: .Some(hub.state())
+        })
+    }
+
+    let saved = try {
+        st.load_printer_config()?
+    } catch {
+        store.StoreError { .. } => .None
+    }
+
+    let target_cfg: core.PrinterConfig = if req.body_bytes().is_empty() {
+        let .Some(c) = saved else {
+            return json_error(400, "No printer configuration provided or saved")
+        }
+        c
+    } else {
+        let incoming = decode_json_body<core.PrinterConfig>(req) catch {
+            ServerError { message } => return json_error(400, message)
+        }
+        let merged_code = if !incoming.access_code.is_empty() {
+            incoming.access_code.clone()
+        } else if saved is .Some(prev) {
+            prev.access_code.clone()
+        } else {
+            ""
+        }
+        let merged_host = if !incoming.host.trim().is_empty() {
+            incoming.host.trim()
+        } else if saved is .Some(prev) {
+            prev.host.clone()
+        } else {
+            ""
+        }
+        let merged_serial = if !incoming.serial.trim().is_empty() {
+            incoming.serial.trim()
+        } else if saved is .Some(prev) {
+            prev.serial.clone()
+        } else {
+            ""
+        }
+        core.PrinterConfig {
+            host: merged_host
+            serial: merged_serial
+            access_code: merged_code
+            mqtt_port: if incoming.mqtt_port == 0 { 8883 } else { incoming.mqtt_port }
+            ftps_port: if incoming.ftps_port == 0 { 990 } else { incoming.ftps_port }
+            camera_port: if incoming.camera_port == 0 { 322 } else { incoming.camera_port }
+            camera_stream_name: if incoming.camera_stream_name.is_empty() { "x1c" } else { incoming.camera_stream_name.clone() }
+        }
+    }
+
+    if target_cfg.host.is_empty() || target_cfg.serial.is_empty() || target_cfg.access_code.is_empty() {
+        return json_error(400, "Host, serial, and access code are required to test connection")
+    }
+
+    let .Some(b) = bridge else {
+        return http.Response.json(502, TestConfigResponse {
+            ok: false
+            message: "Connection test worker unavailable"
+            state: .None
+        })
+    }
+
+    match b.test_connection(target_cfg) {
+        .Ok(st_res) => http.Response.json(200, TestConfigResponse {
+            ok: true
+            message: "Connected to printer"
+            state: .Some(st_res)
+        })
+        .Err(message) => http.Response.json(502, TestConfigResponse {
+            ok: false
+            message: message
+            state: .None
+        })
+    }
+}
+
+priv fn handle_status(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto } {
+    let state = hub.state()
+    let safety = try {
+        st.get_safety()?
+    } catch {
+        store.StoreError { .. } => core.SafetyState {}
+    }
+    let pub_cfg = load_public_config(st)
+    let cam = slicer.camera_urls(cfg.go2rtc_url, stream_name_for(pub_cfg))
+    http.Response.json(200, StatusResponse {
+        printer: state
+        safety: safety
+        config: pub_cfg
+        camera: cam
+        mock_printer: cfg.mock_printer
+    })
+}
+
+priv fn enqueue_cmd(hub: printer.PrinterHub, move cmd: core.PrinterCommand) -> http.Response {
+    try {
+        hub.send_command(move cmd)?
+        http.Response.json(200, OkResponse { ok: true })
+    } catch {
+        printer.PrinterError { message } => json_error(500, message)
+    }
+}
+
+priv fn handle_model_upload(
+    cfg: core.AppConfig,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs } {
+    let raw_name = match query_param_opt(req, "filename") {
+        .Some(v) => v
+        .None => match req.header("x-filename") {
+            .Some(h) => h
+            .None => return json_error(400, "Missing filename query parameter or X-Filename header")
+        }
+    }
+    let safe_name = sanitize_filename(raw_name) catch {
+        ServerError { message } => return json_error(400, message)
+    }
+
+    let body = req.body_bytes()
+    if body.is_empty() {
+        return json_error(400, "Uploaded model body is empty")
+    }
+
+    let models_dir = "${cfg.data_dir}/models"
+    try {
+        std.sys.Fs.make_dir_all(models_dir)?
+    } catch {
+        std.sys.IoError { .. } => return json_error(500, "Failed to create models directory")
+    }
+
+    let full_path = "$models_dir/$safe_name"
+    try {
+        std.sys.Fs.write_atomic(full_path, body)?
+    } catch {
+        std.sys.IoError { .. } => return json_error(500, "Failed to write uploaded model file")
+    }
+
+    http.Response.json(201, UploadResponse {
+        filename: safe_name
+        path: full_path
+        size_bytes: body.len()
+    })
+}
+
+priv fn handle_slice(
+    cfg: core.AppConfig,
+    st: store.Store,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+    let body = decode_json_body<SliceRequest>(req) catch {
+        ServerError { message } => return json_error(400, message)
+    }
+
+    let input_path = if !body.input_path.trim().is_empty() {
+        body.input_path.trim()
+    } else if !body.filename.trim().is_empty() {
+        let safe = sanitize_filename(body.filename) catch {
+            ServerError { message } => return json_error(400, message)
+        }
+        "${cfg.data_dir}/models/$safe"
+    } else {
+        return json_error(400, "Either input_path or filename is required")
+    }
+
+    let out_dir = "${cfg.data_dir}/sliced"
+    try {
+        std.sys.Fs.make_dir_all(out_dir)?
+    } catch {
+        std.sys.IoError { .. } => return json_error(500, "Failed to create sliced output directory")
+    }
+
+    let res = try {
+        slicer.slice_model(cfg, input_path, out_dir, body.options)?
+    } catch {
+        slicer.SlicerError { message } => return json_error(500, "Slicing failed: $message")
+    }
+
+    let job_id = if !res.id.is_empty() {
+        res.id.clone()
+    } else {
+        random_hex(8) catch {
+            ServerError { message } => return json_error(500, message)
+        }
+    }
+
+    let job_name = if !body.name.trim().is_empty() {
+        body.name.trim()
+    } else {
+        sanitize_filename(input_path) catch {
+            ServerError { .. } => job_id.clone()
+        }
+    }
+
+    let ts = now_ms()
+    let job = core.PrintJob {
+        id: job_id.clone()
+        name: job_name
+        status: "sliced"
+        source_path: input_path
+        sliced_3mf_path: res.output_3mf_path.clone()
+        thumbnail_path: res.thumbnail_path.clone()
+        remote_filename: "$job_id.3mf"
+        ams_mapping: []
+        estimated_time_sec: res.estimated_time_sec
+        filament_grams: res.filament_grams
+        filament_type: res.filament_type.clone()
+        confirm_token: ""
+        bed_leveling: true
+        flow_cali: false
+        timelapse: false
+        created_ms: ts
+        updated_ms: ts
+        error: ""
+    }
+
+    try {
+        st.save_job(job)?
+    } catch {
+        store.StoreError { message } => return json_error(500, "Failed to save job: $message")
+    }
+
+    let _ = try {
+        let _ev = st.append_event("job.updated", "Sliced job: ${job.name}", std.json.encode(job), ts)?
+        true
+    } catch {
+        store.StoreError { .. } => false
+    }
+
+    http.Response.json(201, job)
+}
+
+priv fn handle_job_thumbnail(
+    st: store.Store,
+    job_id: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let maybe_job = try {
+        st.get_job(job_id)?
+    } catch {
+        store.StoreError { message } => return json_error(500, message)
+    }
+    let .Some(job) = maybe_job else {
+        return json_error(404, "Job not found")
+    }
+    if job.thumbnail_path.is_empty() {
+        return json_error(404, "Job has no thumbnail")
+    }
+    let bytes = try {
+        std.sys.Fs.read(job.thumbnail_path)?
+    } catch {
+        std.sys.IoError { .. } => return json_error(404, "Thumbnail file not found")
+    }
+    let ct = if job.thumbnail_path.ends_with(".jpg") || job.thumbnail_path.ends_with(".jpeg") {
+        "image/jpeg"
+    } else {
+        "image/png"
+    }
+    http.Response.bytes(200, move bytes).with_content_type(ct)
+}
+
+priv fn handle_events_stream(
+    st: store.Store,
+    meta: http.RequestMeta,
+    req: http.Request,
+) -> http.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub } {
+    let after_seq: u64 = match query_param_opt(req, "after") {
+        .Some(v) => std.num.parse_u64(v.trim()) catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+        .None => match req.header("last-event-id") {
+            .Some(v) => std.num.parse_u64(v.trim()) catch {
+                std.Malformed { .. } => 0
+                std.Overflow { .. } => 0
+            }
+            .None => 0
+        }
+    }
+
+    let missed = try {
+        st.list_events_after(after_seq, 200)?
+    } catch {
+        store.StoreError { .. } => []
+    }
+
+    if http.SseHub.is_active() {
+        let _ = http.SseHub.subscribe(meta.conn_id, "events")
+        for ev in missed {
+            let _ = http.SseHub.push_to(meta.conn_id, event_to_sse_frame(ev))
+        }
+        return http.Outcome.Sse {
+            head: http.ResponseHead.sse()
+            config: http.SseConfig {
+                max_queue_bytes: 262_144
+                heartbeat_ms: 15_000
+                write_timeout_ms: 10_000
+            }
+        }
+    }
+
+    // Single-shot / test fallback when no live SseHub reactor is attached.
+    let buf = std.bytes.Bytes.new()
+    for ev in missed {
+        let frame = event_to_sse_frame(ev)
+        http.sse_event(mut buf, frame.event, frame.id, frame.data)
+    }
+    let resp = http.Response.bytes(200, std.bytes.Bytes.into_vec(move buf))
+        .with_content_type("text/event-stream; charset=utf-8")
+        .with_header("Cache-Control", "no-cache")
+    http.Outcome.Reply(resp)
+}
+
+/// Handles one routed HTTP request against `cfg`, `st`, and `hub`.
+/// Structured so unit tests can invoke it directly via `http.TestServer` without binding a TCP port.
+pub fn handle_api_request(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    meta: http.RequestMeta,
+    mut req: http.Request,
+) -> http.Outcome needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Process,
+    crypto.Crypto,
+    http.Client,
+    http.SseHub,
+} {
+    handle_api_request_with_bridge(cfg, st, hub, .None, meta, mut req)
+}
+
+/// Handles one routed HTTP request with an optional live `TestConnBridge` for `POST /api/config/test`.
+pub fn handle_api_request_with_bridge(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    bridge: Option<view TestConnBridge>,
+    meta: http.RequestMeta,
+    mut req: http.Request,
+) -> http.Outcome needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Process,
+    crypto.Crypto,
+    http.Client,
+    http.SseHub,
+} {
+    if http.unmatched_response(req) is .Some(answer) {
+        return http.Outcome.Reply(answer)
+    }
+
+    if req.route_id == RT_EVENTS_STREAM {
+        return handle_events_stream(st, meta, req)
+    }
+
+    let resp: http.Response = match req.route_id {
+        RT_INDEX => handle_index(cfg, st, hub)
+        RT_HEALTH => http.Response.json(200, HealthResponse { ok: true, version: "0.1.0" })
+        RT_GET_CONFIG => http.Response.json(200, load_public_config(st))
+        RT_POST_CONFIG => handle_post_config(cfg, st, req)
+        RT_TEST_CONFIG => handle_test_config(cfg, st, hub, bridge, req)
+        RT_STATUS => handle_status(cfg, st, hub)
+        RT_AMS => {
+            let s = hub.state()
+            http.Response.json(200, AmsResponse {
+                active_tray: s.ams_active_tray
+                units: s.ams_units
+                external_spool: s.external_spool
+            })
+        }
+        RT_GET_SAFETY => {
+            try {
+                http.Response.json(200, st.get_safety()?)
+            } catch {
+                store.StoreError { message } => json_error(500, message)
+            }
+        }
+        RT_PLATE_CLEAR => {
+            let body = decode_json_body<PlateClearRequest>(req) catch {
+                ServerError { message } => return http.Outcome.Reply(json_error(400, message))
+            }
+            let ts = now_ms()
+            let note = if body.note.is_empty() {
+                if body.clear { "Marked clear" } else { "Marked dirty" }
+            } else {
+                body.note.clone()
+            }
+            try {
+                let updated = st.set_plate_clear(body.clear, note, ts)?
+                let _ = try {
+                    let _ev = st.append_event("safety.updated", "Plate clear=${updated.plate_clear}", std.json.encode(updated), ts)?
+                    true
+                } catch {
+                    store.StoreError { .. } => false
+                }
+                http.Response.json(200, updated)
+            } catch {
+                store.StoreError { message } => json_error(500, message)
+            }
+        }
+        RT_MANUAL_APPROVAL => {
+            let body = decode_json_body<ManualApprovalRequest>(req) catch {
+                ServerError { message } => return http.Outcome.Reply(json_error(400, message))
+            }
+            let ts = now_ms()
+            try {
+                let updated = st.set_manual_approval(body.required)?
+                let _ = try {
+                    let _ev = st.append_event("safety.updated", "Manual approval=${updated.require_manual_approval}", std.json.encode(updated), ts)?
+                    true
+                } catch {
+                    store.StoreError { .. } => false
+                }
+                http.Response.json(200, updated)
+            } catch {
+                store.StoreError { message } => json_error(500, message)
+            }
+        }
+        RT_PAUSE => enqueue_cmd(hub, core.PrinterCommand.Pause)
+        RT_RESUME => enqueue_cmd(hub, core.PrinterCommand.Resume)
+        RT_STOP => enqueue_cmd(hub, core.PrinterCommand.Stop)
+        RT_LIGHT => {
+            let body = decode_json_body<LightRequest>(req) catch {
+                ServerError { message } => return http.Outcome.Reply(json_error(400, message))
+            }
+            enqueue_cmd(hub, core.PrinterCommand.SetLight { on: body.on })
+        }
+        RT_SPEED => {
+            let body = decode_json_body<SpeedRequest>(req) catch {
+                ServerError { message } => return http.Outcome.Reply(json_error(400, message))
+            }
+            if body.level < 1 || body.level > 4 {
+                json_error(400, "Speed level must be between 1 and 4")
+            } else {
+                enqueue_cmd(hub, core.PrinterCommand.SetSpeed { level: body.level })
+            }
+        }
+        RT_TEMP => {
+            let body = decode_json_body<TempRequest>(req) catch {
+                ServerError { message } => return http.Outcome.Reply(json_error(400, message))
+            }
+            if body.nozzle is .None && body.bed is .None {
+                json_error(400, "Provide nozzle and/or bed target temperature")
+            } else {
+                let err_resp: Option<http.Response> = .None
+                if body.nozzle is .Some(n) {
+                    if n > 320 {
+                        err_resp = .Some(json_error(400, "Nozzle target temperature must be <= 320C"))
+                    } else {
+                        try {
+                            hub.send_command(core.PrinterCommand.SetNozzleTemp { temp: n })?
+                        } catch {
+                            printer.PrinterError { message } => err_resp = .Some(json_error(500, message))
+                        }
+                    }
+                }
+                if err_resp is .None && body.bed is .Some(b) {
+                    if b > 120 {
+                        err_resp = .Some(json_error(400, "Bed target temperature must be <= 120C"))
+                    } else {
+                        try {
+                            hub.send_command(core.PrinterCommand.SetBedTemp { temp: b })?
+                        } catch {
+                            printer.PrinterError { message } => err_resp = .Some(json_error(500, message))
+                        }
+                    }
+                }
+                match err_resp {
+                    .Some(r) => r
+                    .None => http.Response.json(200, OkResponse { ok: true })
+                }
+            }
+        }
+        RT_AMS_LOAD => {
+            let body = decode_json_body<AmsLoadRequest>(req) catch {
+                ServerError { message } => return http.Outcome.Reply(json_error(400, message))
+            }
+            enqueue_cmd(hub, core.PrinterCommand.AmsLoad { slot: body.slot })
+        }
+        RT_AMS_UNLOAD => enqueue_cmd(hub, core.PrinterCommand.AmsUnload)
+        RT_MODEL_UPLOAD => handle_model_upload(cfg, req)
+        RT_PROFILES => http.Response.json(200, slicer.list_profiles(cfg))
+        RT_SLICE => handle_slice(cfg, st, req)
+        RT_LIST_JOBS => {
+            let limit = std.num.clamp(query_param_u64(req, "limit", 50), 1, 500)
+            try {
+                http.Response.json(200, st.list_jobs(limit)?)
+            } catch {
+                store.StoreError { message } => json_error(500, message)
+            }
+        }
+        RT_GET_JOB => {
+            let id = req.param(0) ?? ""
+            try {
+                match st.get_job(id)? {
+                    .Some(job) => http.Response.json(200, job)
+                    .None => json_error(404, "Job not found")
+                }
+            } catch {
+                store.StoreError { message } => json_error(500, message)
+            }
+        }
+        RT_JOB_THUMBNAIL => {
+            let id = req.param(0) ?? ""
+            handle_job_thumbnail(st, id)
+        }
+        RT_PREPARE_JOB => {
+            let id = req.param(0) ?? ""
+            let body: PrepareJobRequest = if req.body_bytes().is_empty() {
+                PrepareJobRequest {}
+            } else {
+                decode_json_body<PrepareJobRequest>(req) catch {
+                    ServerError { message } => return http.Outcome.Reply(json_error(400, message))
+                }
+            }
+            try {
+                let summary = prepare_job(
+                    cfg,
+                    st,
+                    hub,
+                    id,
+                    body.preferred_slot,
+                    body.bed_leveling,
+                    body.flow_cali,
+                    body.timelapse,
+                )?
+                http.Response.json(200, summary)
+            } catch {
+                ServerError { message } => {
+                    let status: u16 = if message.starts_with("Job not found") { 404 } else { 400 }
+                    json_error(status, message)
+                }
+            }
+        }
+        RT_START_JOB => {
+            let id = req.param(0) ?? ""
+            let body = decode_json_body<StartJobRequest>(req) catch {
+                ServerError { message } => return http.Outcome.Reply(json_error(400, message))
+            }
+            try {
+                let job = confirm_start_job(
+                    cfg,
+                    st,
+                    hub,
+                    id,
+                    body.confirm_token,
+                    body.force_plate_override,
+                    body.human_approved,
+                )?
+                http.Response.json(200, job)
+            } catch {
+                ServerError { message } => {
+                    let status: u16 = if message.starts_with("Job not found") {
+                        404
+                    } else if message.contains("not marked clear") || message.contains("Manual dashboard approval") {
+                        409
+                    } else {
+                        400
+                    }
+                    json_error(status, message)
+                }
+            }
+        }
+        RT_LIST_EVENTS => {
+            let after_seq = query_param_u64(req, "after", 0)
+            let limit = std.num.clamp(query_param_u64(req, "limit", 100), 1, 1000)
+            try {
+                http.Response.json(200, st.list_events_after(after_seq, limit)?)
+            } catch {
+                store.StoreError { message } => json_error(500, message)
+            }
+        }
+        RT_LIST_WEBHOOKS => {
+            try {
+                let raw_subs = st.list_webhooks()?
+                let safe_subs: Vec<core.WebhookSub> = []
+                for sub in raw_subs {
+                    safe_subs.push(redact_webhook(sub))
+                }
+                http.Response.json(200, safe_subs)
+            } catch {
+                store.StoreError { message } => json_error(500, message)
+            }
+        }
+        RT_ADD_WEBHOOK => {
+            let body = decode_json_body<CreateWebhookRequest>(req) catch {
+                ServerError { message } => return http.Outcome.Reply(json_error(400, message))
+            }
+            let url = body.url.trim()
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                json_error(400, "Webhook URL must start with http:// or https://")
+            } else {
+                let id = random_hex(8) catch {
+                    ServerError { message } => return http.Outcome.Reply(json_error(500, message))
+                }
+                let sub = core.WebhookSub {
+                    id: id
+                    url: url
+                    events: body.events
+                    secret: body.secret
+                    enabled: body.enabled
+                    created_ms: now_ms()
+                }
+                try {
+                    st.add_webhook(sub)?
+                    http.Response.json(201, redact_webhook(sub))
+                } catch {
+                    store.StoreError { message } => json_error(500, message)
+                }
+            }
+        }
+        RT_DELETE_WEBHOOK => {
+            let id = req.param(0) ?? ""
+            try {
+                let deleted = st.delete_webhook(id)?
+                if deleted {
+                    http.Response.json(200, DeletedResponse { deleted: true })
+                } else {
+                    json_error(404, "Webhook not found")
+                }
+            } catch {
+                store.StoreError { message } => json_error(500, message)
+            }
+        }
+        RT_CAMERA_SNAPSHOT => {
+            let pub_cfg = load_public_config(st)
+            let stream = stream_name_for(pub_cfg)
+            try {
+                let jpeg = slicer.fetch_camera_snapshot(cfg.go2rtc_url, stream)?
+                http.Response.bytes(200, move jpeg)
+                    .with_content_type("image/jpeg")
+                    .with_header("Cache-Control", "no-store")
+            } catch {
+                slicer.SlicerError { message } => json_error(502, "Camera snapshot unavailable: $message")
+            }
+        }
+        RT_CAMERA_URLS => {
+            let pub_cfg = load_public_config(st)
+            let stream = stream_name_for(pub_cfg)
+            http.Response.json(200, slicer.camera_urls(cfg.go2rtc_url, stream))
+        }
+        _ => json_error(404, "Not found")
+    }
+
+    http.Outcome.Reply(resp)
+}

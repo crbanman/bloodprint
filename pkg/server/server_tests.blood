@@ -1,0 +1,394 @@
+namespace server
+
+priv fn sample_ams_state(connected: bool, material: str) -> core.PrinterState {
+    core.PrinterState {
+        connected: connected
+        gcode_state: "IDLE"
+        ams_units: [
+            core.AmsUnit {
+                id: 0
+                humidity: 25
+                temp_c: 24.5
+                trays: [
+                    core.AmsTray {
+                        ams_id: 0
+                        tray_id: 0
+                        slot_index: 0
+                        tray_type: material.clone()
+                        color_hex: "FFFFFF"
+                        remain_pct: 80
+                        present: true
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+priv fn sample_job() -> core.PrintJob {
+    core.PrintJob {
+        id: "job-001"
+        name: "benchy.3mf"
+        status: "sliced"
+        source_path: "/tmp/benchy.stl"
+        sliced_3mf_path: "/tmp/benchy.3mf"
+        thumbnail_path: "/tmp/benchy.png"
+        remote_filename: "job-001.3mf"
+        estimated_time_sec: 1800
+        filament_grams: 12.5
+        filament_type: "PLA"
+    }
+}
+
+test "GET /api/health returns ok and version" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        http.Client.Stub(.empty()),
+        http.SseHub.None,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-health-")?
+        defer tmp.close() ?? ()
+        let cfg = core.AppConfig { data_dir: tmp.path().clone(), mock_printer: true }
+        let st = store.Store.open(cfg.data_dir)?
+        defer st.release()
+        let hub = printer.PrinterHub.new()
+        defer hub.release()
+
+        provide { BloodprintExchange(cfg, st, hub) } {
+            let srv = http.TestServer.new()?
+            let res = srv.get("/api/health")
+            assert res.status == 200
+            let body = res.body_text()?
+            assert body.contains("\"ok\":true")
+            assert body.contains("\"version\":\"0.1.0\"")
+        }
+    }
+}
+
+test "GET / renders minimal HTML dashboard" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        http.Client.Stub(.empty()),
+        http.SseHub.None,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-ui-")?
+        defer tmp.close() ?? ()
+        let cfg = core.AppConfig { data_dir: tmp.path().clone(), mock_printer: true }
+        let st = store.Store.open(cfg.data_dir)?
+        defer st.release()
+        let hub = printer.PrinterHub.new()
+        defer hub.release()
+
+        provide { BloodprintExchange(cfg, st, hub) } {
+            let srv = http.TestServer.new()?
+            let res = srv.get("/")
+            assert res.status == 200
+            let ct = res.content_type() ?? ""
+            assert ct.contains("text/html")
+            let body = res.body_text()?
+            assert body.contains("<!doctype html>")
+            assert body.contains("/api/camera/snapshot.jpg")
+            assert body.contains("/api/events/stream")
+            assert body.contains("Build Plate Clear")
+            assert body.contains("Require Manual Approval")
+        }
+    }
+}
+
+test "GET and POST /api/config never leak access_code" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        http.Client.Stub(.empty()),
+        http.SseHub.None,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-cfg-")?
+        defer tmp.close() ?? ()
+        let cfg = core.AppConfig { data_dir: tmp.path().clone(), mock_printer: true }
+        let st = store.Store.open(cfg.data_dir)?
+        defer st.release()
+        let hub = printer.PrinterHub.new()
+        defer hub.release()
+
+        provide { BloodprintExchange(cfg, st, hub) } {
+            let srv = http.TestServer.new()?
+            let secret_code = "SUPER_SECRET_ACCESS_999"
+            let post_res = srv.post_json("/api/config", core.PrinterConfig {
+                host: "192.168.1.50"
+                serial: "00M09A123456789"
+                access_code: secret_code.clone()
+            })
+            assert post_res.status == 200
+            let post_body = post_res.body_text()?
+            assert post_body.contains("192.168.1.50")
+            assert post_body.contains("\"configured\":true")
+            assert !post_body.contains("access_code")
+            assert !post_body.contains(secret_code)
+
+            let get_res = srv.get("/api/config")
+            assert get_res.status == 200
+            let get_body = get_res.body_text()?
+            assert !get_body.contains("access_code")
+            assert !get_body.contains(secret_code)
+        }
+    }
+}
+
+test "upload filename sanitization prevents path traversal" {
+    assert sanitize_filename("benchy.stl")? == "benchy.stl"
+    assert sanitize_filename("../../etc/passwd")? == "passwd"
+    assert sanitize_filename("C:\\Users\\alice\\part.3mf")? == "part.3mf"
+    assert sanitize_filename("..hidden..part.stl")? == "hidden.part.stl"
+    assert sanitize_filename("my model (v2).3mf")? == "my_model__v2_.3mf"
+
+    let bad1 = try sanitize_filename("../..")
+    assert bad1.is_err()
+    let bad2 = try sanitize_filename("   ")
+    assert bad2.is_err()
+
+    // Also exercise POST /api/models/upload over TestServer with traversal attempt.
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        http.Client.Stub(.empty()),
+        http.SseHub.None,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-upload-")?
+        defer tmp.close() ?? ()
+        let cfg = core.AppConfig { data_dir: tmp.path().clone(), mock_printer: true }
+        let st = store.Store.open(cfg.data_dir)?
+        defer st.release()
+        let hub = printer.PrinterHub.new()
+        defer hub.release()
+
+        provide { BloodprintExchange(cfg, st, hub) } {
+            let srv = http.TestServer.new()?
+            let req = http.TestReq.post("/api/models/upload?filename=../../evil.stl")
+                .body_text("solid cube\nendsolid cube\n")
+            let res = srv.call(req)
+            assert res.status == 201
+            let body = res.body_text()?
+            assert body.contains("\"filename\":\"evil.stl\"")
+            assert !body.contains("..")
+            let expected_path = "${cfg.data_dir}/models/evil.stl"
+            assert std.sys.Fs.exists(expected_path)?
+        }
+    }
+}
+
+test "webhook_matches filters by enabled status and event list" {
+    let sub_all = core.WebhookSub {
+        id: "w1"
+        url: "https://example.com/hook"
+        events: []
+        enabled: true
+    }
+    assert webhook_matches(sub_all, "job.updated")
+    assert webhook_matches(sub_all, "print.finished")
+
+    let sub_disabled = core.WebhookSub {
+        id: "w2"
+        url: "https://example.com/hook"
+        events: []
+        enabled: false
+    }
+    assert !webhook_matches(sub_disabled, "job.updated")
+
+    let sub_filtered = core.WebhookSub {
+        id: "w3"
+        url: "https://example.com/hook"
+        events: ["print.finished", "hms.alert"]
+        enabled: true
+    }
+    assert webhook_matches(sub_filtered, "print.finished")
+    assert webhook_matches(sub_filtered, "hms.alert")
+    assert !webhook_matches(sub_filtered, "job.updated")
+}
+
+test "webhook dispatch sends HMAC signature header and tolerates errors" {
+    provide {
+        crypto.Unaudited,
+        http.Client.Stub(.empty()),
+    } {
+        http.ClientStubCtrl.on_post("/hook", 200, r#"{"received":true}"#)
+        let sub = core.WebhookSub {
+            id: "w-sig"
+            url: "https://hooks.example.test/hook"
+            events: ["job.updated"]
+            secret: "top-secret-key"
+            enabled: true
+        }
+        let ev = core.PrintEvent {
+            seq: 7
+            kind: "job.updated"
+            ts_ms: 1700000000000
+            summary: "Prepared"
+            payload_json: "{}"
+        }
+        assert dispatch_webhook_one(sub, ev)
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        let sig_hdr = reqs[0].headers.get("X-Bloodprint-Signature") ?? ""
+        assert sig_hdr.len() == 64
+        let ev_hdr = reqs[0].headers.get("X-Bloodprint-Event") ?? ""
+        assert ev_hdr == "job.updated"
+    }
+}
+
+test "2-step prepare_job -> confirm_start_job safety flow" {
+    provide { std.sys.Host } {
+        let cfg = core.AppConfig { mock_printer: true }
+        let hub = printer.PrinterHub.new()
+        defer hub.release()
+
+        let job = sample_job()
+        let state = sample_ams_state(true, "PLA")
+
+        // Case 1: dirty plate + manual approval enabled -> blockers reported, status awaiting_approval.
+        let dirty_manual = core.SafetyState {
+            plate_clear: false
+            require_manual_approval: true
+        }
+        let (prepared1, summary1) = prepare_job_core(cfg, job, state, dirty_manual, .None, true, false, true)?
+        assert prepared1.status == "awaiting_approval"
+        assert prepared1.confirm_token.len() == 16
+        assert summary1.confirm_token == prepared1.confirm_token
+        assert summary1.ams_match_ok
+        assert !summary1.can_start_now
+        assert summary1.blockers.len() == 2
+
+        // 1a. Bad token must be rejected.
+        let bad_tok = try confirm_start_job_core(cfg, hub, prepared1, dirty_manual, .None, "wrong-token-1234", true, true)
+        assert bad_tok.is_err()
+        assert hub.drain_commands().is_empty()
+
+        // 1b. Dirty plate must be rejected when force_plate_override is false.
+        let dirty_err = try confirm_start_job_core(cfg, hub, prepared1, dirty_manual, .None, prepared1.confirm_token, false, true)
+        assert dirty_err.is_err()
+        assert hub.drain_commands().is_empty()
+
+        // 1c. Manual approval must be enforced unless human_approved is true.
+        let clear_manual = core.SafetyState {
+            plate_clear: true
+            require_manual_approval: true
+        }
+        let approval_err = try confirm_start_job_core(cfg, hub, prepared1, clear_manual, .None, prepared1.confirm_token, false, false)
+        assert approval_err.is_err()
+        assert hub.drain_commands().is_empty()
+
+        // 1d. With force_plate_override + human_approved + valid token -> succeeds, enqueues StartPrint, marks plate dirty.
+        let (started1, next_safety1) = confirm_start_job_core(cfg, hub, prepared1, dirty_manual, .None, prepared1.confirm_token, true, true)?
+        assert started1.status == "printing"
+        assert started1.confirm_token.is_empty()
+        assert !next_safety1.plate_clear
+        assert next_safety1.plate_note.contains("benchy.3mf")
+        let cmds = hub.drain_commands()
+        assert cmds.len() == 1
+        assert cmds[0] is core.PrinterCommand.StartPrint { .. }
+
+        // 1e. Reusing token on already-started job (token cleared) is rejected.
+        let replay_err = try confirm_start_job_core(cfg, hub, started1, clear_manual, .None, prepared1.confirm_token, true, true)
+        assert replay_err.is_err()
+
+        // Case 2: clean plate + no manual approval -> can_start_now == true and status == "prepared".
+        let clean_auto = core.SafetyState {
+            plate_clear: true
+            require_manual_approval: false
+        }
+        let (prepared2, summary2) = prepare_job_core(cfg, job, state, clean_auto, .Some(0), true, true, false)?
+        assert prepared2.status == "prepared"
+        assert summary2.can_start_now
+        assert summary2.blockers.is_empty()
+        assert summary2.ams_mapping == [0]
+
+        let (started2, next_safety2) = confirm_start_job_core(cfg, hub, prepared2, clean_auto, .None, prepared2.confirm_token, false, false)?
+        assert started2.status == "printing"
+        assert !next_safety2.plate_clear
+        let cmds2 = hub.drain_commands()
+        assert cmds2.len() == 1
+        assert cmds2[0] is core.PrinterCommand.StartPrint { .. }
+    }
+}
+
+test "printer controls, safety, SSE stream, camera urls, and webhook validation endpoints" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        http.Client.Stub(.empty()),
+        http.SseHub.None,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-api-")?
+        defer tmp.close() ?? ()
+        let cfg = core.AppConfig { data_dir: tmp.path().clone(), mock_printer: true }
+        let st = store.Store.open(cfg.data_dir)?
+        defer st.release()
+        let hub = printer.PrinterHub.new()
+        defer hub.release()
+
+        provide { BloodprintExchange(cfg, st, hub) } {
+            let srv = http.TestServer.new()?
+
+            // Status, AMS, profiles, camera URLs
+            assert srv.get("/api/status").status == 200
+            assert srv.get("/api/ams").status == 200
+            assert srv.get("/api/profiles").status == 200
+            let cam_res = srv.get("/api/camera/urls")
+            assert cam_res.status == 200
+            assert (cam_res.body_text()?).contains("webrtc")
+
+            // Printer commands enqueue properly
+            assert srv.call(http.TestReq.post("/api/printer/pause")).status == 200
+            assert srv.call(http.TestReq.post("/api/printer/resume")).status == 200
+            assert srv.call(http.TestReq.post("/api/printer/stop")).status == 200
+            assert srv.call(http.TestReq.post("/api/printer/light").body_json(r#"{"on":true}"#)).status == 200
+            assert srv.call(http.TestReq.post("/api/printer/speed").body_json(r#"{"level":3}"#)).status == 200
+            assert srv.call(http.TestReq.post("/api/printer/speed").body_json(r#"{"level":9}"#)).status == 400
+            assert srv.call(http.TestReq.post("/api/printer/temp").body_json(r#"{"nozzle":220,"bed":60}"#)).status == 200
+            assert srv.call(http.TestReq.post("/api/printer/temp").body_json(r#"{"nozzle":999}"#)).status == 400
+            assert srv.call(http.TestReq.post("/api/printer/ams/load").body_json(r#"{"slot":1}"#)).status == 200
+            assert srv.call(http.TestReq.post("/api/printer/ams/unload")).status == 200
+
+            let cmds = hub.drain_commands()
+            assert cmds.len() == 9
+            assert cmds[0] == core.PrinterCommand.Pause
+            assert cmds[1] == core.PrinterCommand.Resume
+            assert cmds[2] == core.PrinterCommand.Stop
+            assert cmds[3] == core.PrinterCommand.SetLight { on: true }
+            assert cmds[4] == core.PrinterCommand.SetSpeed { level: 3 }
+            assert cmds[5] == core.PrinterCommand.SetNozzleTemp { temp: 220 }
+            assert cmds[6] == core.PrinterCommand.SetBedTemp { temp: 60 }
+            assert cmds[7] == core.PrinterCommand.AmsLoad { slot: 1 }
+            assert cmds[8] == core.PrinterCommand.AmsUnload
+
+            // Safety endpoints
+            assert srv.get("/api/safety").status == 200
+            let pc = srv.call(http.TestReq.post("/api/safety/plate-clear").body_json(r#"{"clear":true,"note":"cleaned"}"#))
+            assert pc.status == 200
+            assert (pc.body_text()?).contains("\"plate_clear\":true")
+            let ma = srv.call(http.TestReq.post("/api/safety/manual-approval").body_json(r#"{"required":true}"#))
+            assert ma.status == 200
+            assert (ma.body_text()?).contains("\"require_manual_approval\":true")
+
+            // SSE stream endpoint returns text/event-stream
+            let sse = srv.get("/api/events/stream?after=0")
+            assert sse.status == 200
+            let sse_ct = sse.content_type() ?? ""
+            assert sse_ct.contains("text/event-stream")
+
+            // Webhook validation + secret redaction
+            let bad_wh = srv.call(http.TestReq.post("/api/webhooks").body_json(r#"{"url":"ftp://bad"}"#))
+            assert bad_wh.status == 400
+            let ok_wh = srv.call(http.TestReq.post("/api/webhooks").body_json(r#"{"url":"https://example.com/hook","secret":"my-secret"}"#))
+            assert ok_wh.status == 201
+            let wh_body = ok_wh.body_text()?
+            assert !wh_body.contains("my-secret")
+
+            // Missing job returns 404 on prepare/start/get
+            assert srv.get("/api/jobs/missing").status == 404
+            assert srv.call(http.TestReq.post("/api/jobs/missing/prepare")).status == 404
+            assert srv.call(http.TestReq.post("/api/jobs/missing/start").body_json(r#"{"confirm_token":"abc"}"#)).status == 404
+        }
+    }
+}
