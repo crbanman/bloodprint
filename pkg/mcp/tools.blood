@@ -699,6 +699,7 @@ priv fn handle_tool_get_events(
 
 priv fn handle_tool_set_plate_clear(
     st: store.Store,
+    hub: printer.PrinterHub,
     call: mcp.Tool.Call,
 ) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let args = call.decode<SetPlateClearArgs>() catch {
@@ -719,6 +720,9 @@ priv fn handle_tool_set_plate_clear(
         store.StoreError { message } => {
             return mcp.Tool.Result.error("Failed to update build plate state: $message")
         }
+    }
+    if args.clear {
+        hub.clear_cooldown()
     }
     let _ = try {
         let _ev = st.append_event(
@@ -1167,7 +1171,7 @@ pub fn dispatch_tool_call(
         "get_job_preview" => handle_tool_get_job_preview(cfg, st, call)
         "delete_job" => handle_tool_delete_job(cfg, st, call)
         "get_events" => handle_tool_get_events(st, call)
-        "set_plate_clear" => handle_tool_set_plate_clear(st, call)
+        "set_plate_clear" => handle_tool_set_plate_clear(st, hub, call)
         "set_manual_approval" => handle_tool_set_manual_approval(st, call)
         "slice_model" => handle_tool_slice_model(cfg, st, call)
         "prepare_print" => handle_tool_prepare_print(cfg, st, hub, call)

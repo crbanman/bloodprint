@@ -568,6 +568,7 @@ pub fn merge_report_json(
     if !was_running_like && now_running_like {
         state.cooldown_active = false
         state.ready_to_remove = false
+        state.cooldown_dismissed = false
         let label = if state.subtask_name.is_empty() { state.gcode_file.clone() } else { state.subtask_name.clone() }
         events.push(core.PrintEvent {
             seq: 0
@@ -608,6 +609,7 @@ pub fn merge_report_json(
     if state.gcode_state == "FINISH" && prev_gcode_state != "FINISH" {
         let target_c = safe_removal_temp_for(state)
         state.cooldown_target_c = target_c
+        state.cooldown_dismissed = false
         events.push(core.PrintEvent {
             seq: 0
             kind: "print.finished"
@@ -631,8 +633,8 @@ pub fn merge_report_json(
         }
     }
 
-    // Track ongoing bed cooldown after FINISH (including across daemon restarts)
-    if state.gcode_state == "FINISH" && state.bed_target_temp <= 0.1 {
+    // Track ongoing bed cooldown after FINISH (including across daemon restarts), unless dismissed
+    if state.gcode_state == "FINISH" && state.bed_target_temp <= 0.1 && !state.cooldown_dismissed {
         if !state.cooldown_active && !state.ready_to_remove && state.bed_temp > state.cooldown_target_c {
             state.cooldown_target_c = safe_removal_temp_for(state)
             state.cooldown_active = true

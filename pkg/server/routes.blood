@@ -973,6 +973,9 @@ pub fn handle_api_request_with_bridge(
             }
             try {
                 let updated = st.set_plate_clear(body.clear, note, ts)?
+                if body.clear {
+                    hub.clear_cooldown()
+                }
                 let _ = try {
                     let _ev = st.append_event("safety.updated", "Plate clear=${updated.plate_clear}", std.json.encode(updated), ts)?
                     true

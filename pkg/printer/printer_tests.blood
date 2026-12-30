@@ -361,6 +361,20 @@ test "cooldown_and_ready_to_remove_event" {
 
     let ev4 = merge_report_json(mut st, "{\"print\":{\"bed_temper\":32.0}}", 4000)
     assert(ev4.len() == 0)
+
+    // Dismissing cooldown (e.g. user removed magnetic sheet to cool on counter) prevents re-arming until next print
+    let st2 = core.PrinterState {
+        gcode_state: "FINISH"
+        bed_temp: 45.0
+        bed_target_temp: 0.0
+        cooldown_active: false
+        ready_to_remove: false
+        cooldown_dismissed: true
+    }
+    let ev5 = merge_report_json(mut st2, "{\"print\":{\"gcode_state\":\"FINISH\",\"bed_temper\":40.0,\"bed_target_temper\":0.0}}", 5000)
+    assert(!st2.cooldown_active)
+    assert(!st2.ready_to_remove)
+    assert(ev5.len() == 0)
 }
 
 test "printer_hub_commands_and_reports" {

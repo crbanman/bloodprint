@@ -40,6 +40,14 @@ pub fn PrinterHub.state(h: PrinterHub) -> core.PrinterState {
     std.sync.Shared.with_mutex(h.inner, { inner => inner.state.clone() })
 }
 
+pub fn PrinterHub.clear_cooldown(h: PrinterHub) {
+    std.sync.Shared.with_mutex(h.inner, { mut inner =>
+        inner.state.cooldown_active = false
+        inner.state.ready_to_remove = false
+        inner.state.cooldown_dismissed = true
+    })
+}
+
 pub fn PrinterHub.send_command(h: PrinterHub, move cmd: core.PrinterCommand) fails { PrinterError } {
     std.sync.Shared.with_mutex(h.inner, { mut inner =>
         inner.pending_cmds.push(move cmd)

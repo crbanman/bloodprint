@@ -98,6 +98,7 @@ pub struct PrinterState {
     pub cooldown_active: bool = false
     pub cooldown_target_c: f64 = 35.0
     pub ready_to_remove: bool = false
+    pub cooldown_dismissed: bool = false
     pub last_updated_ms: u64 = 0
 }
 
