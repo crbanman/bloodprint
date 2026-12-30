@@ -320,10 +320,10 @@ test "state_merge_incremental_ams_hms_and_events" {
     assert(ev10.len() == 1)
     assert(ev10[0].kind == "ams.changed")
 
-    // 10. Finish -> emits print.finished once; clear HMS with []
+    // 10. Finish -> emits print.finished (and print.ready_to_remove when bed is already cool); clear HMS with []
     let ev11 = merge_report_json(mut st, "{\"print\":{\"gcode_state\":\"FINISH\",\"mc_percent\":100,\"hms\":[]}}", 11000)
     assert(st.hms_alerts.len() == 0)
-    assert(ev11.len() == 1)
+    assert(ev11.len() >= 1)
     assert(ev11[0].kind == "print.finished")
 
     let ev11_dup = merge_report_json(mut st, "{\"print\":{\"gcode_state\":\"FINISH\"}}", 11500)
@@ -333,6 +333,33 @@ test "state_merge_incremental_ams_hms_and_events" {
     let ev12 = merge_report_json(mut st, "{\"print\":{\"gcode_state\":\"FAILED\"}}", 12000)
     assert(ev12.len() == 1)
     assert(ev12[0].kind == "print.failed")
+}
+
+test "cooldown_and_ready_to_remove_event" {
+    let st = core.PrinterState {
+        gcode_state: "RUNNING"
+        bed_temp: 55.0
+        bed_target_temp: 55.0
+    }
+    let ev1 = merge_report_json(mut st, "{\"print\":{\"gcode_state\":\"FINISH\",\"bed_temper\":52.0,\"bed_target_temper\":0.0}}", 1000)
+    assert(st.cooldown_active)
+    assert(!st.ready_to_remove)
+    assert(ev1.len() == 1)
+    assert(ev1[0].kind == "print.finished")
+
+    let ev2 = merge_report_json(mut st, "{\"print\":{\"bed_temper\":42.0}}", 2000)
+    assert(st.cooldown_active)
+    assert(!st.ready_to_remove)
+    assert(ev2.len() == 0)
+
+    let ev3 = merge_report_json(mut st, "{\"print\":{\"bed_temper\":34.5}}", 3000)
+    assert(!st.cooldown_active)
+    assert(st.ready_to_remove)
+    assert(ev3.len() == 1)
+    assert(ev3[0].kind == "print.ready_to_remove")
+
+    let ev4 = merge_report_json(mut st, "{\"print\":{\"bed_temper\":32.0}}", 4000)
+    assert(ev4.len() == 0)
 }
 
 test "printer_hub_commands_and_reports" {

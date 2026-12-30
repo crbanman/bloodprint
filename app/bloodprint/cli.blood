@@ -262,6 +262,11 @@ pub fn format_status_text(st: StatusPayload) -> str {
         out.push_str("Job:      $job_label (${p.progress_pct}%, layer ${p.layer_num}/${p.total_layer_num}, ~${p.remaining_min}m left)\n")
     }
     out.push_str("Temps:    nozzle=${p.nozzle_temp}/${p.nozzle_target_temp}C | bed=${p.bed_temp}/${p.bed_target_temp}C | chamber=${p.chamber_temp}C\n")
+    if p.cooldown_active {
+        out.push_str("Cooldown: cooling bed (${p.bed_temp}C -> ${p.cooldown_target_c}C) — wait to remove\n")
+    } else if p.ready_to_remove {
+        out.push_str("Cooldown: READY TO REMOVE (bed ${p.bed_temp}C <= ${p.cooldown_target_c}C)\n")
+    }
     out.push_str("Fans:     cooling=${p.cooling_fan_pct}% | aux=${p.aux_fan_pct}% | chamber=${p.chamber_fan_pct}%\n")
     let light_str = if p.chamber_light_on { "on" } else { "off" }
     out.push_str("Controls: speed=${speed_label(p.speed_level)} | light=$light_str | active_tray=${p.ams_active_tray}\n")

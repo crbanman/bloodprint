@@ -95,6 +95,9 @@ pub struct PrinterState {
     pub ams_units: Vec<AmsUnit> = []
     pub external_spool: Option<AmsTray> = .None
     pub hms_alerts: Vec<HmsAlert> = []
+    pub cooldown_active: bool = false
+    pub cooldown_target_c: f64 = 35.0
+    pub ready_to_remove: bool = false
     pub last_updated_ms: u64 = 0
 }
 

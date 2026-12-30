@@ -392,6 +392,18 @@ fn make_ams_payload(state: core.PrinterState) -> str {
     out.into_str_lossy()
 }
 
+priv fn safe_removal_temp_for(state: core.PrinterState) -> f64 {
+    if state.ams_active_tray >= 0 {
+        if core.find_ams_tray(state, state.ams_active_tray.to_u64()) is .Some(t) {
+            let mat = std.text.ascii_lower_str(t.tray_type)
+            if mat.contains("abs") || mat.contains("asa") || mat.contains("pc") || mat.contains("pa") {
+                return 40.0
+            }
+        }
+    }
+    35.0
+}
+
 pub fn merge_report_json(
     mut state: core.PrinterState,
     json: str,
@@ -554,6 +566,8 @@ pub fn merge_report_json(
     let now_running_like = state.gcode_state == "RUNNING" || state.gcode_state == "PREPARE"
 
     if !was_running_like && now_running_like {
+        state.cooldown_active = false
+        state.ready_to_remove = false
         let label = if state.subtask_name.is_empty() { state.gcode_file.clone() } else { state.subtask_name.clone() }
         events.push(core.PrintEvent {
             seq: 0
@@ -592,6 +606,8 @@ pub fn merge_report_json(
     }
 
     if state.gcode_state == "FINISH" && prev_gcode_state != "FINISH" {
+        let target_c = safe_removal_temp_for(state)
+        state.cooldown_target_c = target_c
         events.push(core.PrintEvent {
             seq: 0
             kind: "print.finished"
@@ -599,6 +615,39 @@ pub fn merge_report_json(
             summary: if state.subtask_name.is_empty() { "Print finished" } else { "Print finished: ${state.subtask_name}" }
             payload_json: make_state_payload(state)
         })
+        if state.bed_target_temp <= 0.1 && state.bed_temp > target_c {
+            state.cooldown_active = true
+            state.ready_to_remove = false
+        } else if state.bed_target_temp <= 0.1 && state.bed_temp > 0.0 && state.bed_temp <= target_c {
+            state.cooldown_active = false
+            state.ready_to_remove = true
+            events.push(core.PrintEvent {
+                seq: 0
+                kind: "print.ready_to_remove"
+                ts_ms: now_ms
+                summary: "Bed cooled to ${state.bed_temp}C (<= ${target_c}C) — safe to remove print"
+                payload_json: make_state_payload(state)
+            })
+        }
+    }
+
+    // Track ongoing bed cooldown after FINISH (including across daemon restarts)
+    if state.gcode_state == "FINISH" && state.bed_target_temp <= 0.1 {
+        if !state.cooldown_active && !state.ready_to_remove && state.bed_temp > state.cooldown_target_c {
+            state.cooldown_target_c = safe_removal_temp_for(state)
+            state.cooldown_active = true
+        }
+        if state.cooldown_active && state.bed_temp > 0.0 && state.bed_temp <= state.cooldown_target_c {
+            state.cooldown_active = false
+            state.ready_to_remove = true
+            events.push(core.PrintEvent {
+                seq: 0
+                kind: "print.ready_to_remove"
+                ts_ms: now_ms
+                summary: "Bed cooled to ${state.bed_temp}C (<= ${state.cooldown_target_c}C) — safe to remove print"
+                payload_json: make_state_payload(state)
+            })
+        }
     }
 
     if state.gcode_state == "FAILED" && prev_gcode_state != "FAILED" {
