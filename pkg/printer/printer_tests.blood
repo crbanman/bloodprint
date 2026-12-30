@@ -1,0 +1,555 @@
+namespace printer
+
+test "mqtt_encode_connect_subscribe_ping_disconnect" {
+    let conn = encode_connect("bloodprint-1", "bblp", "12345678", 60)
+    assert(conn.len() > 14)
+    assert(conn[0] == 16) // CONNECT 0x10
+    // Variable header starts at index 2 (remaining len fits in 1 byte)
+    assert(conn[2] == 0)
+    assert(conn[3] == 4)
+    assert(conn[4] == 'M')
+    assert(conn[5] == 'Q')
+    assert(conn[6] == 'T')
+    assert(conn[7] == 'T')
+    assert(conn[8] == 4) // Protocol level 3.1.1
+    assert(conn[9] == 194) // Flags: 0x80 | 0x40 | 0x02 = 0xC2 = 194
+    assert(conn[10] == 0)
+    assert(conn[11] == 60)
+
+    // Without username/password -> clean session only (0x02)
+    let anon = encode_connect("cid", "", "", 30)
+    assert(anon[0] == 16)
+    assert(anon[9] == 2)
+
+    // SUBSCRIBE
+    let sub = encode_subscribe(7, "device/00M09A/report")
+    assert(sub[0] == 130) // 0x82
+    assert(sub[2] == 0)
+    assert(sub[3] == 7) // packet_id = 7
+    assert(sub[sub.len() - 1] == 0) // QoS 0
+
+    // PINGREQ & DISCONNECT
+    let ping = encode_pingreq()
+    assert(ping.len() == 2)
+    assert(ping[0] == 192)
+    assert(ping[1] == 0)
+
+    let disc = encode_disconnect()
+    assert(disc.len() == 2)
+    assert(disc[0] == 224)
+    assert(disc[1] == 0)
+}
+
+test "mqtt_decoder_fragmented_and_multibyte_length" {
+    // Build a stream of: CONNACK + SUBACK + large PUBLISH (>300 bytes) + QoS1 PUBLISH + PINGRESP
+    let stream = std.bytes.Bytes.new()
+
+    // CONNACK: 0x20, 0x02, session_present=1, return_code=0
+    stream.push_byte(32)
+    stream.push_byte(2)
+    stream.push_byte(1)
+    stream.push_byte(0)
+
+    // SUBACK: 0x90, 0x03, packet_id=0x0001, return_code=0x00
+    stream.push_byte(144)
+    stream.push_byte(3)
+    stream.push_byte(0)
+    stream.push_byte(1)
+    stream.push_byte(0)
+
+    // Large QoS 0 PUBLISH (> 300 bytes -> 2-byte remaining length)
+    let big_payload = std.bytes.Bytes.with_capacity(400)
+    for _ in 0..40 {
+        big_payload.push_str("0123456789")
+    }
+    let big_str = big_payload.to_str()?
+    let pub_pkt = encode_publish("device/SER123/report", std.bytes.of_str(big_str))
+    // Verify 2-byte remaining length was used: byte 1 has MSB set
+    assert((pub_pkt[1] & 128) != 0)
+    assert((pub_pkt[2] & 128) == 0)
+    stream.push_bytes(pub_pkt)
+
+    // QoS 1 PUBLISH (flags = 0x02 -> 0x32) with 2-byte packet_id that must be skipped
+    let q1_topic = "device/SER123/report"
+    let q1_body = "{\"print\":{}}"
+    let q1_rem = 2 + q1_topic.len() + 2 + q1_body.len()
+    stream.push_byte(50) // 0x32
+    stream.push_byte(q1_rem.to_u8())
+    stream.push_u16_be(q1_topic.len().to_u16())
+    stream.push_str(q1_topic)
+    stream.push_u16_be(42) // packet_id
+    stream.push_str(q1_body)
+
+    // PINGRESP: 0xD0, 0x00
+    stream.push_byte(208)
+    stream.push_byte(0)
+
+    // Feed 1 byte at a time to test arbitrary TCP fragmentation!
+    let raw = std.bytes.Bytes.into_vec(move stream)
+    let dec = MqttDecoder.new()
+    let got: Vec<MqttPacket> = []
+
+    for i in 0..raw.len() {
+        let one: Vec<u8> = [raw[i]]
+        dec.push(one)
+        let pkts = dec.drain_packets() catch { PrinterError { .. } => [] }
+        for p in pkts {
+            got.push(p.clone())
+        }
+    }
+
+    assert(dec.buffered_len() == 0)
+    assert(got.len() == 5)
+
+    assert(got[0] == MqttPacket.ConnAck { session_present: true, return_code: 0 })
+    assert(got[1] == MqttPacket.SubAck { packet_id: 1, return_codes: [0] })
+    if got[2] is .Publish { topic, payload } {
+        assert(topic == "device/SER123/report")
+        assert(payload.len() == 400)
+        let s = std.text.from_utf8_slice(payload)?
+        assert(s == big_str)
+    } else {
+        assert(false)
+    }
+    if got[3] is .Publish { topic, payload } {
+        assert(topic == "device/SER123/report")
+        let s = std.text.from_utf8_slice(payload)?
+        assert(s == q1_body)
+    } else {
+        assert(false)
+    }
+    assert(got[4] == MqttPacket.PingResp)
+}
+
+test "mqtt_multibyte_3byte_remaining_length_and_malformed" {
+    // 17000 bytes requires 3-byte remaining length (17000 >= 16384)
+    let huge = std.bytes.Bytes.zeroed(17000)
+    let pkt = encode_publish("t", huge.view_of())
+    assert((pkt[1] & 128) != 0)
+    assert((pkt[2] & 128) != 0)
+    assert((pkt[3] & 128) == 0)
+
+    let dec = MqttDecoder.new()
+    dec.push(pkt)
+    let opt = dec.next_packet() catch { PrinterError { .. } => .None }
+    if opt is .Some(p) {
+        if p is .Publish { topic, payload } {
+            assert(topic == "t")
+            assert(payload.len() == 17000)
+        } else {
+            assert(false)
+        }
+    } else {
+        assert(false)
+    }
+
+    // Malformed 5-byte remaining length must fail with PrinterError
+    let bad_dec = MqttDecoder.new()
+    let bad_bytes: Vec<u8> = [48, 128, 128, 128, 128, 1]
+    bad_dec.push(bad_bytes)
+    let res = try bad_dec.next_packet()
+    assert(res.is_err())
+}
+
+test "bambu_encode_all_commands" {
+    // PushAll
+    let pushall = encode_command(1, core.PrinterCommand.PushAll)
+    assert(pushall == "{\"pushing\":{\"sequence_id\":\"1\",\"command\":\"pushall\"}}")
+
+    // Pause / Resume / Stop
+    assert(encode_command(2, core.PrinterCommand.Pause) == "{\"print\":{\"sequence_id\":\"2\",\"command\":\"pause\",\"param\":\"\"}}")
+    assert(encode_command(3, core.PrinterCommand.Resume) == "{\"print\":{\"sequence_id\":\"3\",\"command\":\"resume\",\"param\":\"\"}}")
+    assert(encode_command(4, core.PrinterCommand.Stop) == "{\"print\":{\"sequence_id\":\"4\",\"command\":\"stop\",\"param\":\"\"}}")
+
+    // SetLight
+    let light_on = encode_command(5, core.PrinterCommand.SetLight { on: true })
+    assert(light_on == "{\"system\":{\"sequence_id\":\"5\",\"command\":\"ledctrl\",\"led_node\":\"chamber_light\",\"led_mode\":\"on\",\"led_on_time\":500,\"led_off_time\":500,\"loop_times\":0,\"interval_time\":0}}")
+    let light_off = encode_command(6, core.PrinterCommand.SetLight { on: false })
+    assert(light_off.contains("\"led_mode\":\"off\""))
+
+    // SetSpeed
+    assert(encode_command(7, core.PrinterCommand.SetSpeed { level: 3 }) == "{\"print\":{\"sequence_id\":\"7\",\"command\":\"print_speed\",\"param\":\"3\"}}")
+
+    // Temps
+    let noz = encode_command(8, core.PrinterCommand.SetNozzleTemp { temp: 220 })
+    assert(noz == "{\"print\":{\"sequence_id\":\"8\",\"command\":\"gcode_line\",\"param\":\"M104 S220\\n\"}}")
+    let bed = encode_command(9, core.PrinterCommand.SetBedTemp { temp: 60 })
+    assert(bed == "{\"print\":{\"sequence_id\":\"9\",\"command\":\"gcode_line\",\"param\":\"M140 S60\\n\"}}")
+
+    // SendGcode
+    let gc = encode_command(10, core.PrinterCommand.SendGcode { lines: ["G28", "M104 S200"] })
+    let gc_cur = std.json.Cursor.new(gc)
+    let gc_param = gc_cur.field("print")?.field("param")?.as_str()?
+    assert(gc_param == "G28\nM104 S200\n")
+
+    // StartPrint
+    let sp = encode_command(11, core.PrinterCommand.StartPrint {
+        remote_filename: "benchy.3mf"
+        subtask_name: "Benchy \"Test\""
+        plate_index: 2
+        ams_mapping: [1, -1, -1, -1]
+        use_ams: true
+        bed_leveling: true
+        flow_cali: false
+        timelapse: true
+    })
+    let sp_cur = std.json.Cursor.new(sp)
+    let pr = sp_cur.field("print")?
+    assert(pr.field("command")?.as_str()? == "project_file")
+    assert(pr.field("param")?.as_str()? == "Metadata/plate_2.gcode")
+    assert(pr.field("subtask_name")?.as_str()? == "Benchy \"Test\"")
+    assert(pr.field("url")?.as_str()? == "ftp:///benchy.3mf")
+    assert(pr.field("bed_type")?.as_str()? == "auto")
+    assert(pr.field("bed_levelling")?.as_bool()? == true)
+    assert(pr.field("timelapse")?.as_bool()? == true)
+    assert(pr.field("flow_cali")?.as_bool()? == false)
+    assert(pr.field("vibration_cali")?.as_bool()? == false)
+    assert(pr.field("layer_inspect")?.as_bool()? == false)
+    assert(pr.field("use_ams")?.as_bool()? == true)
+    assert(sp.contains("\"ams_mapping\":[1,-1,-1,-1]"))
+
+    // AMS Load / Unload
+    let load = encode_command(12, core.PrinterCommand.AmsLoad { slot: 2 })
+    assert(load == "{\"print\":{\"sequence_id\":\"12\",\"command\":\"ams_change_filament\",\"target\":2,\"curr_temp\":220,\"tar_temp\":220}}")
+    let unload = encode_command(13, core.PrinterCommand.AmsUnload)
+    assert(unload == "{\"print\":{\"sequence_id\":\"13\",\"command\":\"unload_filament\"}}")
+}
+
+test "state_merge_incremental_ams_hms_and_events" {
+    let st = core.PrinterState {}
+
+    // 1. Initial full push_status report (IDLE + AMS + vt_tray + lights + fans)
+    let r1 = "{\"print\":{\"gcode_state\":\"IDLE\",\"subtask_name\":\"\",\"gcode_file\":\"\",\"mc_percent\":0,\"mc_remaining_time\":0,\"layer_num\":0,\"total_layer_num\":0,\"nozzle_temper\":27.5,\"nozzle_target_temper\":0,\"bed_temper\":25.0,\"bed_target_temper\":0,\"chamber_temper\":26.2,\"cooling_fan_speed\":\"15\",\"big_fan1_speed\":\"8\",\"big_fan2_speed\":\"0\",\"spd_lvl\":2,\"wifi_signal\":\"-51dBm\",\"lights_report\":[{\"node\":\"chamber_light\",\"mode\":\"on\"}],\"ams\":{\"tray_now\":\"1\",\"ams\":[{\"id\":\"0\",\"humidity\":\"3\",\"temp\":\"24.8\",\"tray\":[{\"id\":\"0\",\"tray_type\":\"PLA\",\"tray_sub_brands\":\"Bambu PLA Basic\",\"tray_color\":\"FFFFFFFF\",\"remain\":80,\"nozzle_temp_min\":\"190\",\"nozzle_temp_max\":\"230\"},{\"id\":\"1\",\"tray_type\":\"PETG\",\"tray_sub_brands\":\"Bambu PETG HF\",\"tray_color\":\"000000FF\",\"remain\":55,\"nozzle_temp_min\":\"230\",\"nozzle_temp_max\":\"260\"},{\"id\":\"2\"}]}]},\"vt_tray\":{\"id\":\"254\",\"tray_type\":\"TPU\",\"tray_sub_brands\":\"TPU 95A\",\"tray_color\":\"FF0000FF\",\"remain\":40,\"nozzle_temp_min\":\"220\",\"nozzle_temp_max\":\"240\"},\"hms\":[]}}"
+    let ev1 = merge_report_json(mut st, r1, 1000)
+
+    assert(st.gcode_state == "IDLE")
+    assert(st.nozzle_temp == 27.5)
+    assert(st.bed_temp == 25.0)
+    assert(st.chamber_temp == 26.2)
+    assert(st.cooling_fan_pct == 100)
+    assert(st.aux_fan_pct == 53)
+    assert(st.chamber_fan_pct == 0)
+    assert(st.speed_level == 2)
+    assert(st.wifi_signal == "-51dBm")
+    assert(st.chamber_light_on)
+    assert(st.ams_active_tray == 1)
+    assert(st.ams_units.len() == 1)
+    assert(st.ams_units[0].humidity == 3)
+    assert(st.ams_units[0].trays.len() == 3)
+    assert(st.ams_units[0].trays[0].present)
+    assert(st.ams_units[0].trays[0].tray_type == "PLA")
+    assert(st.ams_units[0].trays[1].slot_index == 1)
+    assert(!st.ams_units[0].trays[2].present)
+    assert(st.external_spool is .Some(_))
+    if st.external_spool is .Some(ext) {
+        assert(ext.slot_index == 254)
+        assert(ext.tray_type == "TPU")
+        assert(ext.present)
+    }
+    assert(st.last_updated_ms == 1000)
+    // Should emit ams.changed on initial AMS discovery
+    assert(ev1.len() == 1)
+    assert(ev1[0].kind == "ams.changed")
+
+    // 2. Partial delta: start print (PREPARE) -> emits print.started, keeps AMS/fans/light
+    let r2 = "{\"print\":{\"gcode_state\":\"PREPARE\",\"subtask_name\":\"Benchy\",\"gcode_file\":\"benchy.3mf\",\"nozzle_target_temper\":220,\"total_layer_num\":200}}"
+    let ev2 = merge_report_json(mut st, r2, 2000)
+    assert(st.gcode_state == "PREPARE")
+    assert(st.subtask_name == "Benchy")
+    assert(st.nozzle_target_temp == 220.0)
+    assert(st.nozzle_temp == 27.5) // preserved!
+    assert(st.chamber_light_on) // preserved!
+    assert(st.ams_units.len() == 1) // preserved!
+    assert(ev2.len() == 1)
+    assert(ev2[0].kind == "print.started")
+
+    // 3. Transition PREPARE -> RUNNING at 0% layer 0: must NOT duplicate print.started
+    let r3 = "{\"print\":{\"gcode_state\":\"RUNNING\",\"nozzle_temper\":220.0}}"
+    let ev3 = merge_report_json(mut st, r3, 3000)
+    assert(ev3.len() == 0)
+
+    // 4. Progress within same 5% bucket (0 -> 3%) and same layer (0) -> NO progress event
+    let r4 = "{\"print\":{\"mc_percent\":3}}"
+    let ev4 = merge_report_json(mut st, r4, 4000)
+    assert(st.progress_pct == 3)
+    assert(ev4.len() == 0)
+
+    // 5. Cross 5% bucket (3 -> 5%) -> emits print.progress
+    let r5 = "{\"print\":{\"mc_percent\":5,\"mc_remaining_time\":42}}"
+    let ev5 = merge_report_json(mut st, r5, 5000)
+    assert(ev5.len() == 1)
+    assert(ev5[0].kind == "print.progress")
+    assert(st.remaining_min == 42)
+
+    // 6. Layer change within same 5% bucket (5 -> 6%, layer 0 -> 1) -> emits print.progress
+    let r6 = "{\"print\":{\"mc_percent\":6,\"layer_num\":1}}"
+    let ev6 = merge_report_json(mut st, r6, 6000)
+    assert(ev6.len() == 1)
+    assert(ev6[0].kind == "print.progress")
+
+    // 7. HMS alert appears -> emits hms.alert once; repeated same HMS -> NOT duplicated
+    let r7 = "{\"print\":{\"hms\":[{\"attr\":117448704,\"code\":131076}]}}"
+    let ev7 = merge_report_json(mut st, r7, 7000)
+    assert(st.hms_alerts.len() == 1)
+    assert(st.hms_alerts[0].code_str == "0700_2000_0002_0004")
+    assert(ev7.len() == 1)
+    assert(ev7[0].kind == "hms.alert")
+
+    let ev7_dup = merge_report_json(mut st, r7, 7500)
+    assert(ev7_dup.len() == 0)
+
+    // 8. Pause -> emits print.paused; Resume -> does NOT re-emit print.started
+    let ev8 = merge_report_json(mut st, "{\"print\":{\"gcode_state\":\"PAUSE\"}}", 8000)
+    assert(ev8.len() == 1)
+    assert(ev8[0].kind == "print.paused")
+
+    let ev9 = merge_report_json(mut st, "{\"print\":{\"gcode_state\":\"RUNNING\"}}", 9000)
+    assert(ev9.len() == 0)
+
+    // 9. AMS tray_now delta -> emits ams.changed without losing ams_units
+    let ev10 = merge_report_json(mut st, "{\"print\":{\"ams\":{\"tray_now\":\"0\"}}}", 10000)
+    assert(st.ams_active_tray == 0)
+    assert(st.ams_units.len() == 1)
+    assert(ev10.len() == 1)
+    assert(ev10[0].kind == "ams.changed")
+
+    // 10. Finish -> emits print.finished once; clear HMS with []
+    let ev11 = merge_report_json(mut st, "{\"print\":{\"gcode_state\":\"FINISH\",\"mc_percent\":100,\"hms\":[]}}", 11000)
+    assert(st.hms_alerts.len() == 0)
+    assert(ev11.len() == 1)
+    assert(ev11[0].kind == "print.finished")
+
+    let ev11_dup = merge_report_json(mut st, "{\"print\":{\"gcode_state\":\"FINISH\"}}", 11500)
+    assert(ev11_dup.len() == 0)
+
+    // 11. Failed transition
+    let ev12 = merge_report_json(mut st, "{\"print\":{\"gcode_state\":\"FAILED\"}}", 12000)
+    assert(ev12.len() == 1)
+    assert(ev12[0].kind == "print.failed")
+}
+
+test "printer_hub_commands_and_reports" {
+    let hub = PrinterHub.new()
+    defer {
+        hub.release()
+    }
+
+    hub.send_command(core.PrinterCommand.PushAll) catch { PrinterError { .. } => assert(false) }
+    hub.send_command(core.PrinterCommand.SetLight { on: true }) catch { PrinterError { .. } => assert(false) }
+    hub.send_command(core.PrinterCommand.SetSpeed { level: 3 }) catch { PrinterError { .. } => assert(false) }
+
+    let cmds = hub.drain_commands()
+    assert(cmds.len() == 3)
+    assert(cmds[0] == core.PrinterCommand.PushAll)
+    assert(cmds[1] == core.PrinterCommand.SetLight { on: true })
+    assert(cmds[2] == core.PrinterCommand.SetSpeed { level: 3 })
+
+    // Second drain is empty
+    assert(hub.drain_commands().len() == 0)
+
+    // set_connected emits event with seq=1, repeat does not emit
+    let c1 = hub.set_connected(true, 100)
+    assert(c1 is .Some(_))
+    if c1 is .Some(ev) {
+        assert(ev.kind == "printer.connected")
+        assert(ev.seq == 1)
+    }
+    assert(hub.set_connected(true, 150) is .None)
+
+    // apply_report_json updates hub state and stamps sequential seq
+    let evs = hub.apply_report_json(
+        "{\"print\":{\"gcode_state\":\"RUNNING\",\"subtask_name\":\"Gear\",\"mc_percent\":10,\"layer_num\":5,\"total_layer_num\":50}}",
+        200,
+    )
+    assert(evs.len() >= 1)
+    assert(evs[0].seq == 2)
+    let st = hub.state()
+    assert(st.connected)
+    assert(st.gcode_state == "RUNNING")
+    assert(st.subtask_name == "Gear")
+    assert(st.progress_pct == 10)
+    assert(st.layer_num == 5)
+}
+
+test "ftps_validates_missing_file_and_redacts_secret" {
+    let cfg = core.PrinterConfig {
+        host: "192.168.1.99"
+        serial: "00M09A000000001"
+        access_code: "SUPERSECRET99"
+    }
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let res = try upload_3mf_ftps(cfg, "/nonexistent/model.3mf", "model.3mf")
+        assert(res.is_err())
+        if res is .Err(e) {
+            assert(e.message.contains("not found"))
+            assert(!e.message.contains("SUPERSECRET99"))
+        }
+    }
+
+    assert(redact_secret("curl error bblp:SUPERSECRET99@host", "SUPERSECRET99") == "curl error bblp:***@host")
+}
+
+test "tls_ffi_compiles_and_reports_empty_host_error" {
+    provide { TlsSys, std.sys.Clock.Live } {
+        let h: u64 = provide { std.mem.Arena } {
+            let empty = std.ffi.CStr.from_str("") catch { std.Malformed { .. } => {
+                assert(false)
+                return
+            } }
+            TlsSys.connect(empty, 8883, 100, 0)
+        }
+        assert(h == 0)
+        let err = tls_last_error_str()
+        assert(err == "empty host")
+
+        // Also check test_connection validates config without leaking secrets
+        let bad_cfg = core.PrinterConfig {
+            host: ""
+            serial: "00M09A123"
+            access_code: "SECRET88"
+        }
+        let r1 = try test_connection(bad_cfg)
+        assert(r1.is_err())
+        if r1 is .Err(e) {
+            assert(e.message.contains("host"))
+            assert(!e.message.contains("SECRET88"))
+        }
+
+        // Connection to closed localhost port returns clean TLS error without leaking secret
+        let closed_cfg = core.PrinterConfig {
+            host: "127.0.0.1"
+            serial: "00M09A123"
+            access_code: "SECRET88"
+            mqtt_port: 1
+        }
+        let r2 = try test_connection(closed_cfg)
+        assert(r2.is_err())
+        if r2 is .Err(e) {
+            assert(e.message.contains("TLS connect"))
+            assert(!e.message.contains("SECRET88"))
+        }
+    }
+}
+
+fn wait_for_event_kind(
+    ch: std.sync.Channel<core.PrintEvent>,
+    want: str,
+    mut collected: Vec<core.PrintEvent>,
+) -> bool {
+    for _ in 0..32 {
+        match ch.recv_timeout(3_000_000_000) {
+            .Ok(ev) => {
+                let matched = ev.kind == want
+                collected.push(move ev)
+                if matched {
+                    return true
+                }
+            }
+            .Err(_) => return false
+        }
+    }
+    false
+}
+
+test "run_mock_loop_handles_commands_and_cancels_cleanly" {
+    let hub = PrinterHub.new()
+    defer {
+        hub.release()
+    }
+    let ch = std.sync.Channel.unbounded<core.PrintEvent>()
+    let hub_ch = std.sync.Channel.new<PrinterHub>(1)
+    match hub_ch.try_send(hub.share()) {
+        .Ok(()) => ()
+        .Err(.Full { item }) => item.release()
+        .Err(.Closed { item }) => item.release()
+    }
+    let cancel_src = std.tasks.CancelSource.new()
+    let seen: Vec<core.PrintEvent> = []
+
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        scope {
+            let tok = cancel_src.token()
+            let t = fork {
+                match try hub_ch.recv() {
+                    .Ok(h_worker) => {
+                        let sink_worker = ch.sink()
+                        run_mock_loop(h_worker, sink_worker, tok)
+                        h_worker.release()
+                        sink_worker.release()
+                    }
+                    .Err(_) => ()
+                }
+            }
+
+            // Wait for initial connection + AMS population via channel events
+            assert(wait_for_event_kind(ch, "ams.changed", mut seen))
+            let s0 = hub.state()
+            assert(s0.connected)
+            assert(s0.gcode_state == "IDLE")
+            assert(s0.ams_units.len() == 1)
+            assert(s0.ams_units[0].trays.len() == 4)
+
+            // Issue commands: light off, speed 4, start print
+            hub.send_command(core.PrinterCommand.SetLight { on: false }) catch { PrinterError { .. } => assert(false) }
+            hub.send_command(core.PrinterCommand.SetSpeed { level: 4 }) catch { PrinterError { .. } => assert(false) }
+            hub.send_command(core.PrinterCommand.StartPrint {
+                remote_filename: "part.3mf"
+                subtask_name: "TestPart"
+                plate_index: 1
+                ams_mapping: [2]
+                use_ams: true
+                bed_leveling: true
+                flow_cali: false
+                timelapse: false
+            }) catch { PrinterError { .. } => assert(false) }
+
+            // Wait for print.started event
+            assert(wait_for_event_kind(ch, "print.started", mut seen))
+            let s1 = hub.state()
+            assert(!s1.chamber_light_on)
+            assert(s1.speed_level == 4)
+            assert(s1.ams_active_tray == 2)
+            assert(s1.subtask_name == "TestPart")
+            assert(s1.gcode_state == "PREPARE" || s1.gcode_state == "RUNNING")
+
+            // Pause then Stop
+            hub.send_command(core.PrinterCommand.Pause) catch { PrinterError { .. } => assert(false) }
+            assert(wait_for_event_kind(ch, "print.paused", mut seen))
+            assert(hub.state().gcode_state == "PAUSE")
+
+            hub.send_command(core.PrinterCommand.Stop) catch { PrinterError { .. } => assert(false) }
+            assert(wait_for_event_kind(ch, "print.failed", mut seen))
+            assert(hub.state().gcode_state == "FAILED")
+
+            // Cancel and join cleanly
+            cancel_src.cancel()
+            t.join_ok()
+        }
+    }
+
+    assert(!hub.state().connected)
+    cancel_src.close()
+    hub_ch.close_drain({ move h => h.release() })
+
+    let tail = ch.into_vec()
+    for ev in tail {
+        seen.push(ev.clone())
+    }
+    let saw_connected = false
+    let saw_started = false
+    let saw_paused = false
+    let saw_failed = false
+    let saw_disconnected = false
+    for ev in seen {
+        if ev.kind == "printer.connected" { saw_connected = true }
+        if ev.kind == "print.started" { saw_started = true }
+        if ev.kind == "print.paused" { saw_paused = true }
+        if ev.kind == "print.failed" { saw_failed = true }
+        if ev.kind == "printer.disconnected" { saw_disconnected = true }
+    }
+    assert(saw_connected)
+    assert(saw_started)
+    assert(saw_paused)
+    assert(saw_failed)
+    assert(saw_disconnected)
+}

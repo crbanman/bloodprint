@@ -1,0 +1,112 @@
+namespace printer
+
+fn redact_secret(text: str, secret: str) -> str {
+    if secret.is_empty() {
+        text.clone()
+    } else {
+        text.replace(secret, "***")
+    }
+}
+
+fn strip_leading_slashes(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == '/' {
+        i += 1
+    }
+    if i == 0 {
+        s.clone()
+    } else {
+        s[i..s.len()].clone()
+    }
+}
+
+pub fn upload_3mf_ftps(
+    cfg: core.PrinterConfig,
+    local_path: str,
+    remote_filename: str,
+) needs { std.sys.Process, std.sys.Fs } fails { PrinterError } {
+    if cfg.host.trim().is_empty() {
+        fail PrinterError { message: "printer host is not configured" }
+    }
+    if cfg.access_code.trim().is_empty() {
+        fail PrinterError { message: "printer access code is not configured" }
+    }
+    if local_path.trim().is_empty() {
+        fail PrinterError { message: "local 3MF path is empty" }
+    }
+    let clean_remote = strip_leading_slashes(remote_filename.trim())
+    if clean_remote.is_empty() {
+        fail PrinterError { message: "remote filename is empty" }
+    }
+
+    let exists = std.sys.Fs.exists(local_path) catch {
+        std.sys.IoError { path, .. } => {
+            fail PrinterError {
+                message: redact_secret("failed to inspect local 3MF file: $path", cfg.access_code)
+            }
+        }
+    }
+    if !exists {
+        fail PrinterError { message: "local 3MF file not found: $local_path" }
+    }
+
+    let url = "ftps://${cfg.host}:${cfg.ftps_port}/$clean_remote"
+    let user_arg = "bblp:${cfg.access_code}"
+    let cmd = std.sys.Command {
+        program: "curl"
+        args: [
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--ftp-ssl",
+            "--ssl-reqd",
+            "--insecure",
+            "--connect-timeout",
+            "15",
+            "--user",
+            user_arg,
+            "-T",
+            local_path.clone(),
+            url,
+        ]
+        cwd: ""
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        timeout_ns: 300_000_000_000
+    }
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { path, .. } => {
+            fail PrinterError {
+                message: redact_secret("failed to execute curl for FTPS upload: $path", cfg.access_code)
+            }
+        }
+    }
+
+    if out.timed_out {
+        fail PrinterError { message: "FTPS upload timed out for $clean_remote" }
+    }
+
+    match out.status {
+        .Code { code } => {
+            if code == 0 {
+                return ()
+            }
+            let detail = redact_secret(out.stderr.trim(), cfg.access_code)
+            if detail.is_empty() {
+                fail PrinterError { message: "FTPS upload failed (curl exit $code)" }
+            }
+            fail PrinterError { message: "FTPS upload failed (curl exit $code): $detail" }
+        }
+        .Signal { number } => {
+            fail PrinterError { message: "FTPS upload interrupted by signal $number" }
+        }
+        .Unknown => {
+            let detail = redact_secret(out.stderr.trim(), cfg.access_code)
+            if detail.is_empty() {
+                fail PrinterError { message: "FTPS upload failed with unknown exit status" }
+            }
+            fail PrinterError { message: "FTPS upload failed: $detail" }
+        }
+    }
+}

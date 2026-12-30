@@ -1,0 +1,608 @@
+namespace printer
+
+fn cur_as_str(c: std.json.Cursor) -> Option<str> {
+    let k = c.kind() catch { std.json.Bad { .. } => return .None }
+    if k != .Str {
+        return .None
+    }
+    let s = c.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(s)
+}
+
+fn cur_as_u64_flex(c: std.json.Cursor) -> Option<u64> {
+    let k = c.kind() catch { std.json.Bad { .. } => return .None }
+    if k == .Number {
+        let v = try c.as_u64()
+        if v is .Ok(n) {
+            return .Some(n)
+        }
+        let f = c.as_f64() catch { std.json.Bad { .. } => return .None }
+        if f < 0.0 {
+            return .Some(0)
+        }
+        return .Some(f.to_u64())
+    }
+    if k == .Str {
+        let s = c.as_str() catch { std.json.Bad { .. } => return .None }
+        let trimmed = s.trim()
+        if trimmed.is_empty() {
+            return .None
+        }
+        let n = std.num.parse_u64(trimmed) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        return .Some(n)
+    }
+    .None
+}
+
+fn cur_as_i64_flex(c: std.json.Cursor) -> Option<i64> {
+    let k = c.kind() catch { std.json.Bad { .. } => return .None }
+    if k == .Number {
+        let v = try c.as_i64()
+        if v is .Ok(n) {
+            return .Some(n)
+        }
+        let f = c.as_f64() catch { std.json.Bad { .. } => return .None }
+        return .Some(f.to_i64())
+    }
+    if k == .Str {
+        let s = c.as_str() catch { std.json.Bad { .. } => return .None }
+        let trimmed = s.trim()
+        if trimmed.is_empty() {
+            return .None
+        }
+        let n = std.num.parse_i64(trimmed) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        return .Some(n)
+    }
+    .None
+}
+
+fn cur_as_f64_flex(c: std.json.Cursor) -> Option<f64> {
+    let k = c.kind() catch { std.json.Bad { .. } => return .None }
+    if k == .Number {
+        let f = c.as_f64() catch { std.json.Bad { .. } => return .None }
+        return .Some(f)
+    }
+    if k == .Str {
+        let s = c.as_str() catch { std.json.Bad { .. } => return .None }
+        let trimmed = s.trim()
+        if trimmed.is_empty() {
+            return .None
+        }
+        let f = std.num.parse_f64(trimmed) catch {
+            std.Malformed { .. } => return .None
+        }
+        return .Some(f)
+    }
+    .None
+}
+
+fn fan_speed_to_pct(raw: u64) -> u64 {
+    if raw >= 15 {
+        100
+    } else {
+        (raw * 100 + 7) / 15
+    }
+}
+
+fn parse_tray(c: std.json.Cursor, ams_id: u64, is_external: bool) -> core.AmsTray {
+    let k = c.kind() catch { std.json.Bad { .. } => return core.AmsTray {} }
+    if k != .Object {
+        return core.AmsTray {}
+    }
+
+    let tray_id: u64 = if is_external { 254 } else { 0 }
+    let tray_type = ""
+    let sub_brands = ""
+    let color_hex = ""
+    let remain_pct: i64 = -1
+    let nozzle_temp_min: u64 = 0
+    let nozzle_temp_max: u64 = 0
+
+    let obj = c
+    while true {
+        let opt_f = obj.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = opt_f else {
+            break
+        }
+        if f.key_eq("id") {
+            if !is_external {
+                if cur_as_u64_flex(f.value) is .Some(v) {
+                    tray_id = v
+                }
+            }
+        } else if f.key_eq("tray_type") {
+            if cur_as_str(f.value) is .Some(s) {
+                tray_type = s
+            }
+        } else if f.key_eq("tray_sub_brands") {
+            if cur_as_str(f.value) is .Some(s) {
+                sub_brands = s
+            }
+        } else if f.key_eq("tray_color") {
+            if cur_as_str(f.value) is .Some(s) {
+                color_hex = s
+            }
+        } else if f.key_eq("remain") {
+            if cur_as_i64_flex(f.value) is .Some(v) {
+                remain_pct = v
+            }
+        } else if f.key_eq("nozzle_temp_min") {
+            if cur_as_u64_flex(f.value) is .Some(v) {
+                nozzle_temp_min = v
+            }
+        } else if f.key_eq("nozzle_temp_max") {
+            if cur_as_u64_flex(f.value) is .Some(v) {
+                nozzle_temp_max = v
+            }
+        }
+    }
+
+    let slot_index = if is_external { 254 } else { ams_id * 4 + tray_id }
+    let present = !tray_type.trim().is_empty()
+    core.AmsTray {
+        ams_id: if is_external { 254 } else { ams_id }
+        tray_id: tray_id
+        slot_index: slot_index
+        tray_type: tray_type
+        sub_brands: sub_brands
+        color_hex: color_hex
+        remain_pct: remain_pct
+        nozzle_temp_min: nozzle_temp_min
+        nozzle_temp_max: nozzle_temp_max
+        present: present
+    }
+}
+
+fn parse_ams_unit(c: std.json.Cursor) -> core.AmsUnit {
+    let k = c.kind() catch { std.json.Bad { .. } => return core.AmsUnit {} }
+    if k != .Object {
+        return core.AmsUnit {}
+    }
+
+    let id: u64 = 0
+    let humidity: u64 = 0
+    let temp_c: f64 = 0.0
+    let tray_arr_opt: Option<std.json.Cursor> = .None
+
+    let obj = c
+    while true {
+        let opt_f = obj.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = opt_f else {
+            break
+        }
+        if f.key_eq("id") {
+            if cur_as_u64_flex(f.value) is .Some(v) {
+                id = v
+            }
+        } else if f.key_eq("humidity") {
+            if cur_as_u64_flex(f.value) is .Some(v) {
+                humidity = v
+            }
+        } else if f.key_eq("temp") {
+            if cur_as_f64_flex(f.value) is .Some(v) {
+                temp_c = v
+            }
+        } else if f.key_eq("tray") {
+            tray_arr_opt = .Some(f.value)
+        }
+    }
+
+    let trays: Vec<core.AmsTray> = []
+    if tray_arr_opt is .Some(arr_c) {
+        let ak = arr_c.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }
+        if ak == .Array {
+            let arr = arr_c
+            while true {
+                let opt_e = arr.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(e) = opt_e else {
+                    break
+                }
+                trays.push(parse_tray(e, id, false))
+            }
+        }
+    }
+
+    core.AmsUnit {
+        id: id
+        humidity: humidity
+        temp_c: temp_c
+        trays: trays
+    }
+}
+
+fn parse_ams_section(mut state: core.PrinterState, c: std.json.Cursor) {
+    let k = c.kind() catch { std.json.Bad { .. } => return }
+    if k != .Object {
+        return
+    }
+
+    let obj = c
+    while true {
+        let opt_f = obj.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = opt_f else {
+            break
+        }
+        if f.key_eq("tray_now") {
+            if cur_as_i64_flex(f.value) is .Some(v) {
+                if v == 255 {
+                    state.ams_active_tray = -1
+                } else {
+                    state.ams_active_tray = v
+                }
+            }
+        } else if f.key_eq("ams") {
+            let ak = f.value.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }
+            if ak == .Array {
+                let units: Vec<core.AmsUnit> = []
+                let arr = f.value
+                while true {
+                    let opt_e = arr.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(e) = opt_e else {
+                        break
+                    }
+                    units.push(parse_ams_unit(e))
+                }
+                state.ams_units = units
+            }
+        }
+    }
+}
+
+fn parse_lights_report(mut state: core.PrinterState, c: std.json.Cursor) {
+    let k = c.kind() catch { std.json.Bad { .. } => return }
+    if k != .Array {
+        return
+    }
+    let arr = c
+    while true {
+        let opt_e = arr.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(e) = opt_e else {
+            break
+        }
+        let ek = e.kind() catch { std.json.Bad { .. } => continue }
+        if ek != .Object {
+            continue
+        }
+        let node = ""
+        let mode = ""
+        let obj = e
+        while true {
+            let opt_f = obj.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = opt_f else {
+                break
+            }
+            if f.key_eq("node") {
+                if cur_as_str(f.value) is .Some(s) {
+                    node = s
+                }
+            } else if f.key_eq("mode") {
+                if cur_as_str(f.value) is .Some(s) {
+                    mode = s
+                }
+            }
+        }
+        if node == "chamber_light" {
+            state.chamber_light_on = mode == "on"
+        }
+    }
+}
+
+fn parse_hms_array(c: std.json.Cursor) -> Option<Vec<core.HmsAlert>> {
+    let k = c.kind() catch { std.json.Bad { .. } => return .None }
+    if k != .Array {
+        return .None
+    }
+    let alerts: Vec<core.HmsAlert> = []
+    let arr = c
+    while true {
+        let opt_e = arr.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(e) = opt_e else {
+            break
+        }
+        let ek = e.kind() catch { std.json.Bad { .. } => continue }
+        if ek != .Object {
+            continue
+        }
+        let attr: u64 = 0
+        let code: u64 = 0
+        let has_attr = false
+        let has_code = false
+        let obj = e
+        while true {
+            let opt_f = obj.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = opt_f else {
+                break
+            }
+            if f.key_eq("attr") {
+                if cur_as_u64_flex(f.value) is .Some(v) {
+                    attr = v
+                    has_attr = true
+                }
+            } else if f.key_eq("code") {
+                if cur_as_u64_flex(f.value) is .Some(v) {
+                    code = v
+                    has_code = true
+                }
+            }
+        }
+        if has_attr && has_code {
+            alerts.push(core.decode_hms(attr, code))
+        }
+    }
+    .Some(alerts)
+}
+
+fn ams_signature(state: core.PrinterState) -> str {
+    let b = std.bytes.Bytes.with_capacity(128)
+    b.push_i64(state.ams_active_tray)
+    b.push_byte('|')
+    for u in state.ams_units {
+        b.push_u64(u.id)
+        b.push_byte(':')
+        for t in u.trays {
+            b.push_u64(t.slot_index)
+            b.push_byte('=')
+            b.push_str(t.tray_type)
+            b.push_byte('/')
+            b.push_str(t.color_hex)
+            b.push_byte(',')
+        }
+        b.push_byte(';')
+    }
+    if state.external_spool is .Some(ext) {
+        b.push_str("ext=")
+        b.push_str(ext.tray_type)
+        b.push_byte('/')
+        b.push_str(ext.color_hex)
+    }
+    b.into_str_lossy()
+}
+
+fn make_state_payload(state: core.PrinterState) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"gcode_state\":")
+    std.json.push_str(mut out, state.gcode_state)
+    out.push_str(",\"subtask_name\":")
+    std.json.push_str(mut out, state.subtask_name)
+    out.push_str(",\"progress_pct\":")
+    out.push_u64(state.progress_pct)
+    out.push_str(",\"layer_num\":")
+    out.push_u64(state.layer_num)
+    out.push_str(",\"total_layer_num\":")
+    out.push_u64(state.total_layer_num)
+    out.push_str(",\"remaining_min\":")
+    out.push_u64(state.remaining_min)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+fn make_ams_payload(state: core.PrinterState) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str("{\"ams_active_tray\":")
+    out.push_i64(state.ams_active_tray)
+    out.push_str(",\"unit_count\":")
+    out.push_u64(state.ams_units.len())
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+pub fn merge_report_json(
+    mut state: core.PrinterState,
+    json: str,
+    now_ms: u64,
+) -> Vec<core.PrintEvent> {
+    let events: Vec<core.PrintEvent> = []
+    let root = std.json.Cursor.new(json)
+    let rk = root.kind() catch { std.json.Bad { .. } => return events }
+    if rk != .Object {
+        return events
+    }
+
+    let opt_print = root.opt_field("print") catch { std.json.Bad { .. } => return events }
+    let .Some(print_cur) = opt_print else {
+        state.last_updated_ms = now_ms
+        return events
+    }
+    let pk = print_cur.kind() catch { std.json.Bad { .. } => return events }
+    if pk != .Object {
+        state.last_updated_ms = now_ms
+        return events
+    }
+
+    // Snapshot previous state for transition detection
+    let prev_gcode_state = state.gcode_state.clone()
+    let prev_progress_pct = state.progress_pct
+    let prev_layer_num = state.layer_num
+    let prev_ams_sig = ams_signature(state)
+    let prev_hms_codes: Vec<str> = Vec.with_capacity(state.hms_alerts.len())
+    for a in state.hms_alerts {
+        prev_hms_codes.push(a.code_str.clone())
+    }
+
+    let has_hms_field = false
+
+    let obj = print_cur
+    while true {
+        let opt_f = obj.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = opt_f else {
+            break
+        }
+        if f.key_eq("gcode_state") {
+            if cur_as_str(f.value) is .Some(s) {
+                state.gcode_state = s
+            }
+        } else if f.key_eq("subtask_name") {
+            if cur_as_str(f.value) is .Some(s) {
+                state.subtask_name = s
+            }
+        } else if f.key_eq("gcode_file") {
+            if cur_as_str(f.value) is .Some(s) {
+                state.gcode_file = s
+            }
+        } else if f.key_eq("mc_percent") {
+            if cur_as_u64_flex(f.value) is .Some(v) {
+                state.progress_pct = v
+            }
+        } else if f.key_eq("mc_remaining_time") {
+            if cur_as_u64_flex(f.value) is .Some(v) {
+                state.remaining_min = v
+            }
+        } else if f.key_eq("layer_num") {
+            if cur_as_u64_flex(f.value) is .Some(v) {
+                state.layer_num = v
+            }
+        } else if f.key_eq("total_layer_num") {
+            if cur_as_u64_flex(f.value) is .Some(v) {
+                state.total_layer_num = v
+            }
+        } else if f.key_eq("nozzle_temper") {
+            if cur_as_f64_flex(f.value) is .Some(v) {
+                state.nozzle_temp = v
+            }
+        } else if f.key_eq("nozzle_target_temper") {
+            if cur_as_f64_flex(f.value) is .Some(v) {
+                state.nozzle_target_temp = v
+            }
+        } else if f.key_eq("bed_temper") {
+            if cur_as_f64_flex(f.value) is .Some(v) {
+                state.bed_temp = v
+            }
+        } else if f.key_eq("bed_target_temper") {
+            if cur_as_f64_flex(f.value) is .Some(v) {
+                state.bed_target_temp = v
+            }
+        } else if f.key_eq("chamber_temper") {
+            if cur_as_f64_flex(f.value) is .Some(v) {
+                state.chamber_temp = v
+            }
+        } else if f.key_eq("cooling_fan_speed") {
+            if cur_as_u64_flex(f.value) is .Some(v) {
+                state.cooling_fan_pct = fan_speed_to_pct(v)
+            }
+        } else if f.key_eq("big_fan1_speed") {
+            if cur_as_u64_flex(f.value) is .Some(v) {
+                state.aux_fan_pct = fan_speed_to_pct(v)
+            }
+        } else if f.key_eq("big_fan2_speed") {
+            if cur_as_u64_flex(f.value) is .Some(v) {
+                state.chamber_fan_pct = fan_speed_to_pct(v)
+            }
+        } else if f.key_eq("spd_lvl") {
+            if cur_as_u64_flex(f.value) is .Some(v) {
+                state.speed_level = v
+            }
+        } else if f.key_eq("wifi_signal") {
+            if cur_as_str(f.value) is .Some(s) {
+                state.wifi_signal = s
+            }
+        } else if f.key_eq("lights_report") {
+            parse_lights_report(mut state, f.value)
+        } else if f.key_eq("ams") {
+            parse_ams_section(mut state, f.value)
+        } else if f.key_eq("vt_tray") {
+            let vk = f.value.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }
+            if vk == .Object {
+                state.external_spool = .Some(parse_tray(f.value, 254, true))
+            }
+        } else if f.key_eq("hms") {
+            if parse_hms_array(f.value) is .Some(alerts) {
+                state.hms_alerts = alerts
+                has_hms_field = true
+            }
+        }
+    }
+
+    state.last_updated_ms = now_ms
+
+    // Emit semantic transition events
+    let was_running_like = prev_gcode_state == "RUNNING" || prev_gcode_state == "PREPARE" || prev_gcode_state == "PAUSE"
+    let now_running_like = state.gcode_state == "RUNNING" || state.gcode_state == "PREPARE"
+
+    if !was_running_like && now_running_like {
+        let label = if state.subtask_name.is_empty() { state.gcode_file.clone() } else { state.subtask_name.clone() }
+        events.push(core.PrintEvent {
+            seq: 0
+            kind: "print.started"
+            ts_ms: now_ms
+            summary: if label.is_empty() { "Print started (${state.gcode_state})" } else { "Print started: $label" }
+            payload_json: make_state_payload(state)
+        })
+    }
+
+    if state.gcode_state == "PAUSE" && prev_gcode_state != "PAUSE" {
+        events.push(core.PrintEvent {
+            seq: 0
+            kind: "print.paused"
+            ts_ms: now_ms
+            summary: "Print paused at ${state.progress_pct}% (layer ${state.layer_num}/${state.total_layer_num})"
+            payload_json: make_state_payload(state)
+        })
+    }
+
+    if state.gcode_state == "FINISH" && prev_gcode_state != "FINISH" {
+        events.push(core.PrintEvent {
+            seq: 0
+            kind: "print.finished"
+            ts_ms: now_ms
+            summary: if state.subtask_name.is_empty() { "Print finished" } else { "Print finished: ${state.subtask_name}" }
+            payload_json: make_state_payload(state)
+        })
+    }
+
+    if state.gcode_state == "FAILED" && prev_gcode_state != "FAILED" {
+        events.push(core.PrintEvent {
+            seq: 0
+            kind: "print.failed"
+            ts_ms: now_ms
+            summary: if state.subtask_name.is_empty() { "Print failed or stopped" } else { "Print failed or stopped: ${state.subtask_name}" }
+            payload_json: make_state_payload(state)
+        })
+    }
+
+    if state.gcode_state == "RUNNING" {
+        let prev_bucket = prev_progress_pct / 5
+        let curr_bucket = state.progress_pct / 5
+        if curr_bucket != prev_bucket || state.layer_num != prev_layer_num {
+            events.push(core.PrintEvent {
+                seq: 0
+                kind: "print.progress"
+                ts_ms: now_ms
+                summary: "Print progress: ${state.progress_pct}% (layer ${state.layer_num}/${state.total_layer_num}, ${state.remaining_min}m left)"
+                payload_json: make_state_payload(state)
+            })
+        }
+    }
+
+    if has_hms_field {
+        for alert in state.hms_alerts {
+            if !prev_hms_codes.contains(alert.code_str) {
+                events.push(core.PrintEvent {
+                    seq: 0
+                    kind: "hms.alert"
+                    ts_ms: now_ms
+                    summary: "HMS ${alert.code_str} (${alert.severity}): ${alert.message}"
+                    payload_json: std.json.encode(alert)
+                })
+            }
+        }
+    }
+
+    let new_ams_sig = ams_signature(state)
+    if new_ams_sig != prev_ams_sig {
+        events.push(core.PrintEvent {
+            seq: 0
+            kind: "ams.changed"
+            ts_ms: now_ms
+            summary: "AMS updated (active tray: ${state.ams_active_tray})"
+            payload_json: make_ams_payload(state)
+        })
+    }
+
+    events
+}
