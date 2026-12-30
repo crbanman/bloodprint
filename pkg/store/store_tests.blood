@@ -1,0 +1,410 @@
+namespace store
+
+priv fn contains_bytes(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len == 0 { return true }
+    if needle.len > haystack.len { return false }
+    std.bytes.find(haystack, 0, haystack.len, needle) < haystack.len
+}
+
+test "crypto_box_seal_open_and_tamper_rejected" {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let td = std.r#test.TempDir.with_prefix("bp_store_crypto_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let key = load_or_create_master_key(td.path())?
+        assert(key.len() == 32)
+        // Reloading returns identical key bytes
+        let key2 = load_or_create_master_key(td.path())?
+        assert(key == key2)
+
+        let plain = std.bytes.of_str("super-secret-access-code-98765432")
+        let blob1 = seal_secret(key.view_of(), plain.view_of())?
+        let blob2 = seal_secret(key.view_of(), plain.view_of())?
+        // Random 12-byte nonces must yield distinct ciphertexts
+        assert(blob1 != blob2)
+        assert(!contains_bytes(blob1.view_of(), plain.view_of()))
+
+        let opened = open_secret(key.view_of(), blob1.view_of())?
+        assert(opened == plain)
+
+        // Tampering with ciphertext/tag must fail authentication
+        let tampered = blob1.clone()
+        let last = tampered.len() - 1
+        tampered[last] = tampered[last] ^ 0xFF
+        let res = try open_secret(key.view_of(), tampered.view_of())
+        assert(res.is_err())
+
+        // Short blob must fail cleanly
+        let short_res = try open_secret(key.view_of(), b"too_short")
+        assert(short_res.is_err())
+
+        // Wrong key length must fail cleanly
+        let bad_key_res = try seal_secret(b"short_key", plain.view_of())
+        assert(bad_key_res.is_err())
+    }
+}
+
+test "printer_config_encrypted_roundtrip_and_no_plaintext_in_db" {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let td = std.r#test.TempDir.with_prefix("bp_store_cfg_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let secret_code = "X1C_SECRET_ACCESS_CODE_77492018"
+        let cfg = core.PrinterConfig {
+            host: "192.168.1.42"
+            serial: "00M09A123456789"
+            access_code: secret_code.clone()
+            mqtt_port: 8883
+            ftps_port: 990
+            camera_port: 322
+            camera_stream_name: "x1c-cam"
+        }
+
+        {
+            let st = Store.open(td.path())?
+            defer Store.release(move st)
+            assert(st.load_printer_config()? is .None)
+            st.save_printer_config(cfg)?
+
+            let loaded_opt = st.load_printer_config()?
+            let .Some(loaded) = loaded_opt else {
+                assert(false)
+                return
+            }
+            assert(loaded == cfg)
+        }
+
+        // Verify raw SQLite database file bytes do NOT contain the plaintext access code
+        let db_path = std.path.join(td.path(), "bloodprint.db")
+        let raw_db = std.sys.Fs.read(db_path)?
+        assert(raw_db.len() > 0)
+        assert(!contains_bytes(raw_db.view_of(), std.bytes.of_str(secret_code).view_of()))
+
+        // Reopen on same directory and verify decryption succeeds using persisted master.key
+        let st2 = Store.open(td.path())?
+        defer Store.release(move st2)
+        let .Some(reloaded) = st2.load_printer_config()? else {
+            assert(false)
+            return
+        }
+        assert(reloaded == cfg)
+    }
+}
+
+test "safety_state_persists_across_reopen" {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let td = std.r#test.TempDir.with_prefix("bp_store_safety_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let expected = {
+            let st = Store.open(td.path())?
+            defer Store.release(move st)
+            let init = st.get_safety()?
+            assert(!init.plate_clear)
+            assert(!init.require_manual_approval)
+
+            let after_clear = st.set_plate_clear(true, "visually checked", 1_700_000_001_000)?
+            assert(after_clear.plate_clear)
+            assert(after_clear.plate_updated_ms == 1_700_000_001_000)
+            assert(after_clear.plate_note == "visually checked")
+            assert(!after_clear.require_manual_approval)
+
+            let after_approval = st.set_manual_approval(true)?
+            assert(after_approval.plate_clear)
+            assert(after_approval.plate_updated_ms == 1_700_000_001_000)
+            assert(after_approval.plate_note == "visually checked")
+            assert(after_approval.require_manual_approval)
+            after_approval
+        }
+
+        // Reopen store and confirm persistence
+        let st2 = Store.open(td.path())?
+        defer Store.release(move st2)
+        let persisted = st2.get_safety()?
+        assert(persisted == expected)
+
+        // Toggle plate clear off while keeping manual approval true
+        let cleared_off = st2.set_plate_clear(false, "print finished", 1_700_000_009_000)?
+        assert(!cleared_off.plate_clear)
+        assert(cleared_off.plate_note == "print finished")
+        assert(cleared_off.require_manual_approval)
+    }
+}
+
+test "jobs_save_get_update_and_list_ordering" {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let td = std.r#test.TempDir.with_prefix("bp_store_jobs_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let st = Store.open(td.path())?
+        defer Store.release(move st)
+
+        assert(st.get_job("missing")? is .None)
+        assert(st.list_jobs(10)?.len() == 0)
+
+        let j1 = core.PrintJob {
+            id: "job-1"
+            name: "benchy.3mf"
+            status: "sliced"
+            ams_mapping: [0, -1, -1, -1]
+            estimated_time_sec: 1800
+            filament_grams: 12.5
+            filament_type: "PLA"
+            created_ms: 1000
+            updated_ms: 1000
+        }
+        let j2 = core.PrintJob {
+            id: "job-2"
+            name: "bracket.3mf"
+            status: "printing"
+            ams_mapping: [1]
+            estimated_time_sec: 3600
+            filament_grams: 45.0
+            filament_type: "PETG"
+            created_ms: 2000
+            updated_ms: 3000
+        }
+        let j3 = core.PrintJob {
+            id: "job-3"
+            name: "enclosure.3mf"
+            status: "completed"
+            created_ms: 1500
+            updated_ms: 2000
+        }
+
+        st.save_job(j1)?
+        st.save_job(j2)?
+        st.save_job(j3)?
+
+        let ordered = st.list_jobs(10)?
+        assert(ordered.len() == 3)
+        assert(ordered[0].id == "job-2")
+        assert(ordered[1].id == "job-3")
+        assert(ordered[2].id == "job-1")
+
+        // Limit works
+        let top2 = st.list_jobs(2)?
+        assert(top2.len() == 2)
+        assert(top2[0].id == "job-2")
+        assert(top2[1].id == "job-3")
+
+        // Update job-1 via INSERT OR REPLACE to newest updated_ms
+        let j1_updated = core.PrintJob {
+            id: "job-1"
+            name: "benchy.3mf"
+            status: "printing"
+            ams_mapping: [0, -1, -1, -1]
+            estimated_time_sec: 1800
+            filament_grams: 12.5
+            filament_type: "PLA"
+            created_ms: 1000
+            updated_ms: 5000
+        }
+        st.save_job(j1_updated)?
+
+        let .Some(got) = st.get_job("job-1")? else {
+            assert(false)
+            return
+        }
+        assert(got.status == "printing")
+        assert(got.updated_ms == 5000)
+
+        let after_update = st.list_jobs(10)?
+        assert(after_update.len() == 3)
+        assert(after_update[0].id == "job-1")
+        assert(after_update[1].id == "job-2")
+        assert(after_update[2].id == "job-3")
+    }
+}
+
+test "events_append_replay_and_live_fanout_with_closed_sub_pruning" {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let td = std.r#test.TempDir.with_prefix("bp_store_events_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let e3 = {
+            let st = Store.open(td.path())?
+            defer Store.release(move st)
+            let sub_live = st.subscribe_events()
+            defer std.sync.Channel.release(move sub_live)
+
+            let e1: core.PrintEvent = core.PrintEvent {}
+            let e2: core.PrintEvent = core.PrintEvent {}
+            {
+                let sub_closed = st.subscribe_events()
+                defer std.sync.Channel.release(move sub_closed)
+
+                e1 = st.append_event("printer.connected", "Connected to X1C", "{\"ok\":true}", 1001)?
+                e2 = st.append_event("job.started", "Started benchy", "{\"job_id\":\"j1\"}", 1002)?
+                assert(e1.seq == 1)
+                assert(e2.seq == 2)
+
+                // Both subscribers received e1 and e2
+                match sub_live.try_recv() {
+                    .Ok(ev) => assert(ev == e1)
+                    .Err(_) => assert(false)
+                }
+                match sub_live.try_recv() {
+                    .Ok(ev) => assert(ev == e2)
+                    .Err(_) => assert(false)
+                }
+                match sub_closed.try_recv() {
+                    .Ok(ev) => assert(ev == e1)
+                    .Err(_) => assert(false)
+                }
+
+                // Close second subscriber; next append must prune it cleanly
+                sub_closed.close()
+            }
+
+            let ev3 = st.append_event("job.finished", "Finished benchy", "{\"job_id\":\"j1\"}", 1003)?
+            assert(ev3.seq == 3)
+            match sub_live.try_recv() {
+                .Ok(ev) => assert(ev == ev3)
+                .Err(_) => assert(false)
+            }
+            // No extra items queued
+            assert(sub_live.try_recv() is .Err(.Empty))
+
+            // Cursor replay from DB
+            let all = st.list_events_after(0, 10)?
+            assert(all.len() == 3)
+            assert(all[0] == e1)
+            assert(all[1] == e2)
+            assert(all[2] == ev3)
+
+            let after1 = st.list_events_after(1, 1)?
+            assert(after1.len() == 1)
+            assert(after1[0] == e2)
+
+            let after1_all = st.list_events_after(1, 10)?
+            assert(after1_all.len() == 2)
+            assert(after1_all[0] == e2)
+            assert(after1_all[1] == ev3)
+            ev3
+        }
+
+        // Reopen and ensure monotonic seq continues strictly above 3
+        let st2 = Store.open(td.path())?
+        defer Store.release(move st2)
+        let e4 = st2.append_event("plate.cleared", "Plate cleared", "{}", 2000)?
+        assert(e4.seq == 4)
+        let tail = st2.list_events_after(2, 10)?
+        assert(tail.len() == 2)
+        assert(tail[0] == e3)
+        assert(tail[1] == e4)
+    }
+}
+
+test "webhooks_add_list_delete_and_settings_and_token" {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let td = std.r#test.TempDir.with_prefix("bp_store_hooks_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let st = Store.open(td.path())?
+        defer Store.release(move st)
+
+        assert(st.list_webhooks()?.len() == 0)
+        assert(!st.delete_webhook("missing")?)
+
+        let w1 = core.WebhookSub {
+            id: "wh-1"
+            url: "https://example.com/hook1"
+            events: ["job.finished", "hms.alert"]
+            secret: "s1"
+            enabled: true
+            created_ms: 100
+        }
+        let w2 = core.WebhookSub {
+            id: "wh-2"
+            url: "https://example.com/hook2"
+            events: ["*"]
+            secret: "s2"
+            enabled: false
+            created_ms: 200
+        }
+
+        st.add_webhook(w1)?
+        st.add_webhook(w2)?
+
+        let hooks = st.list_webhooks()?
+        assert(hooks.len() == 2)
+        assert(hooks[0] == w1)
+        assert(hooks[1] == w2)
+
+        assert(st.delete_webhook("wh-1")?)
+        assert(!st.delete_webhook("wh-1")?)
+
+        let remaining = st.list_webhooks()?
+        assert(remaining.len() == 1)
+        assert(remaining[0] == w2)
+
+        // Extra helpers: settings & token generation
+        assert(st.get_setting("theme")? is .None)
+        st.set_setting("theme", "dark")?
+        let .Some(theme) = st.get_setting("theme")? else {
+            assert(false)
+            return
+        }
+        assert(theme == "dark")
+
+        let tok1 = Store.generate_token(16)?
+        let tok2 = Store.generate_token(16)?
+        assert(tok1.len() == 32)
+        assert(tok2.len() == 32)
+        assert(tok1 != tok2)
+    }
+}
+
+test "nested_data_dir_share_and_wrong_key_rejected" {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let td = std.r#test.TempDir.with_prefix("bp_store_edge_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let nested = std.path.join(std.path.join(td.path(), "deep"), "data")
+        let cfg = core.PrinterConfig {
+            host: "10.0.0.9"
+            serial: "SERIAL123"
+            access_code: "TOPSECRET999"
+        }
+
+        {
+            let s1 = Store.open(nested)?
+            defer Store.release(move s1)
+            let s2 = s1.share()
+            defer Store.release(move s2)
+
+            assert(s2.data_dir() == nested)
+            let ch = s1.subscribe_events()
+            defer std.sync.Channel.release(move ch)
+
+            s2.save_printer_config(cfg)?
+            let ev = s2.append_event("config.updated", "Updated config", "{}", 4242)?
+            match ch.try_recv() {
+                .Ok(got) => assert(got == ev)
+                .Err(_) => assert(false)
+            }
+        }
+
+        // Replace master.key with a different valid 32-byte key: decrypting stored config must fail
+        let key_path = std.path.join(nested, "master.key")
+        let wrong_key = std.sys.Random.bytes(32)?
+        std.sys.Fs.write(key_path, wrong_key)?
+        {
+            let s3 = Store.open(nested)?
+            defer Store.release(move s3)
+            let res = try s3.load_printer_config()
+            assert(res.is_err())
+        }
+
+        // Corrupt master.key with bad length: Store.open must fail cleanly
+        std.sys.Fs.write(key_path, std.bytes.of_str("short"))?
+        match (try Store.open(nested)) {
+            .Ok(s_bad) => {
+                Store.release(move s_bad)
+                assert(false)
+            }
+            .Err(_) => ()
+        }
+    }
+}
