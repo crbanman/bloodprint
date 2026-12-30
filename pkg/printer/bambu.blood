@@ -73,6 +73,7 @@ pub fn encode_command(seq_id: u64, cmd: core.PrinterCommand) -> str {
             use_ams,
             bed_leveling,
             flow_cali,
+            layer_inspect,
             timelapse,
         } => {
             let plate_param = "Metadata/plate_$plate_index.gcode"
@@ -91,7 +92,9 @@ pub fn encode_command(seq_id: u64, cmd: core.PrinterCommand) -> str {
             push_bool(mut out, bed_leveling)
             out.push_str(",\"flow_cali\":")
             push_bool(mut out, flow_cali)
-            out.push_str(",\"vibration_cali\":false,\"layer_inspect\":false,\"use_ams\":")
+            out.push_str(",\"vibration_cali\":false,\"layer_inspect\":")
+            push_bool(mut out, layer_inspect)
+            out.push_str(",\"use_ams\":")
             push_bool(mut out, use_ams)
             out.push_str(",\"ams_mapping\":[")
             for i in 0..ams_mapping.len() {

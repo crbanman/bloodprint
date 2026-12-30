@@ -190,7 +190,8 @@ test "bambu_encode_all_commands" {
         ams_mapping: [1, -1, -1, -1]
         use_ams: true
         bed_leveling: true
-        flow_cali: false
+        flow_cali: true
+        layer_inspect: true
         timelapse: true
     })
     let sp_cur = std.json.Cursor.new(sp)
@@ -202,9 +203,9 @@ test "bambu_encode_all_commands" {
     assert(pr.field("bed_type")?.as_str()? == "auto")
     assert(pr.field("bed_levelling")?.as_bool()? == true)
     assert(pr.field("timelapse")?.as_bool()? == true)
-    assert(pr.field("flow_cali")?.as_bool()? == false)
+    assert(pr.field("flow_cali")?.as_bool()? == true)
     assert(pr.field("vibration_cali")?.as_bool()? == false)
-    assert(pr.field("layer_inspect")?.as_bool()? == false)
+    assert(pr.field("layer_inspect")?.as_bool()? == true)
     assert(pr.field("use_ams")?.as_bool()? == true)
     assert(sp.contains("\"ams_mapping\":[1,-1,-1,-1]"))
 
@@ -533,7 +534,8 @@ test "run_mock_loop_handles_commands_and_cancels_cleanly" {
                 ams_mapping: [2]
                 use_ams: true
                 bed_leveling: true
-                flow_cali: false
+                flow_cali: true
+                layer_inspect: true
                 timelapse: false
             }) catch { PrinterError { .. } => assert(false) }
 

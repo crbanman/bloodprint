@@ -68,7 +68,8 @@ priv struct CliSliceReq {
 priv struct CliPrepareReq {
     pub preferred_slot: Option<u64> = .None
     pub bed_leveling: bool = true
-    pub flow_cali: bool = false
+    pub flow_cali: bool = true
+    pub layer_inspect: bool = true
     pub timelapse: bool = false
 }
 
@@ -1012,7 +1013,8 @@ pub struct PrepareCliArgs {
     pub job_id: str = ""
     pub preferred_slot: Option<u64> = .None
     pub bed_leveling: bool = true
-    pub flow_cali: bool = false
+    pub flow_cali: bool = true
+    pub layer_inspect: bool = true
     pub timelapse: bool = false
 }
 
@@ -1045,6 +1047,15 @@ pub fn parse_prepare_args(base_url: str, args: [str]) -> PrepareCliArgs fails { 
         } else if flag == "--flow-cali" {
             out.flow_cali = true
             i += 1
+        } else if flag == "--no-flow-cali" {
+            out.flow_cali = false
+            i += 1
+        } else if flag == "--layer-inspect" {
+            out.layer_inspect = true
+            i += 1
+        } else if flag == "--no-layer-inspect" {
+            out.layer_inspect = false
+            i += 1
         } else if flag == "--timelapse" {
             out.timelapse = true
             i += 1
@@ -1071,6 +1082,7 @@ pub fn cmd_prepare(base_url: str, args: [str]) needs { http.Client, std.sys.Stdi
             preferred_slot: parsed.preferred_slot
             bed_leveling: parsed.bed_leveling
             flow_cali: parsed.flow_cali
+            layer_inspect: parsed.layer_inspect
             timelapse: parsed.timelapse
         })
         .with_timeout(cli_http_timeout(15_000))

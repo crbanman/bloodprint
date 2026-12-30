@@ -149,7 +149,8 @@ pub struct PrintJob {
     pub filament_type: str = "PLA"
     pub confirm_token: str = ""
     pub bed_leveling: bool = true
-    pub flow_cali: bool = false
+    pub flow_cali: bool = true
+    pub layer_inspect: bool = true
     pub timelapse: bool = false
     pub created_ms: u64 = 0
     pub updated_ms: u64 = 0
@@ -212,6 +213,7 @@ pub enum PrinterCommand {
         use_ams: bool
         bed_leveling: bool
         flow_cali: bool
+        layer_inspect: bool
         timelapse: bool
     }
     AmsLoad { slot: u64 }

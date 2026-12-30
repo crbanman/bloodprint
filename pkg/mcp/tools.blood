@@ -141,6 +141,7 @@ priv struct PreparePrintArgs {
     pub ams_slot: Option<u64> = .None
     pub bed_leveling: Option<bool> = .None
     pub flow_cali: Option<bool> = .None
+    pub layer_inspect: Option<bool> = .None
     pub timelapse: Option<bool> = .None
 }
 
@@ -321,7 +322,7 @@ pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
         make_tool(
             "prepare_print",
             "Step 1 of 2-step print start confirmation. Matches AMS filament, checks build plate safety and approval blockers, mints a single-use confirm_token, and returns PreparePrintSummary JSON (plus plate thumbnail image if available on disk).",
-            r#"{"type":"object","properties":{"job_id":{"type":"string","description":"ID of the sliced print job to prepare."},"ams_slot":{"type":"integer","minimum":0,"maximum":254,"description":"Optional preferred AMS slot index (0-15) or 254 for external spool."},"bed_leveling":{"type":"boolean","default":true,"description":"Enable automatic bed leveling before printing."},"flow_cali":{"type":"boolean","default":false,"description":"Enable flow dynamics calibration."},"timelapse":{"type":"boolean","default":false,"description":"Enable timelapse recording."}},"required":["job_id"],"additionalProperties":false}"#,
+            r#"{"type":"object","properties":{"job_id":{"type":"string","description":"ID of the sliced print job to prepare."},"ams_slot":{"type":"integer","minimum":0,"maximum":254,"description":"Optional preferred AMS slot index (0-15) or 254 for external spool."},"bed_leveling":{"type":"boolean","default":true,"description":"Enable automatic bed leveling before printing."},"flow_cali":{"type":"boolean","default":true,"description":"Enable Micro LiDAR flow dynamics calibration (default true)."},"layer_inspect":{"type":"boolean","default":true,"description":"Enable Micro LiDAR first-layer inspection (default true)."},"timelapse":{"type":"boolean","default":false,"description":"Enable timelapse recording."}},"required":["job_id"],"additionalProperties":false}"#,
             false,
             false,
             false,
@@ -846,7 +847,8 @@ priv fn handle_tool_slice_model(
         filament_type: res.filament_type.clone()
         confirm_token: ""
         bed_leveling: true
-        flow_cali: false
+        flow_cali: true
+        layer_inspect: true
         timelapse: false
         created_ms: ts
         updated_ms: ts
@@ -881,10 +883,11 @@ priv fn handle_tool_prepare_print(
         return mcp.Tool.Result.error("job_id is required")
     }
     let bed_leveling = args.bed_leveling ?? true
-    let flow_cali = args.flow_cali ?? false
+    let flow_cali = args.flow_cali ?? true
+    let layer_inspect = args.layer_inspect ?? true
     let timelapse = args.timelapse ?? false
 
-    let summary = server.prepare_job(
+    let summary = server.prepare_job_with_inspect(
         cfg,
         st,
         hub,
@@ -892,6 +895,7 @@ priv fn handle_tool_prepare_print(
         args.ams_slot,
         bed_leveling,
         flow_cali,
+        layer_inspect,
         timelapse,
     ) catch {
         server.ServerError { message } => return mcp.Tool.Result.error(message)

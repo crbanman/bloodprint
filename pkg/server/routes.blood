@@ -134,8 +134,10 @@ priv struct SliceRequest {
 @derive(std.Json, Copy)
 priv struct PrepareJobRequest {
     pub preferred_slot: Option<u64> = .None
+    pub ams_slot: Option<u64> = .None
     pub bed_leveling: bool = true
-    pub flow_cali: bool = false
+    pub flow_cali: bool = true
+    pub layer_inspect: bool = true
     pub timelapse: bool = false
 }
 
@@ -684,7 +686,8 @@ priv fn handle_slice(
         filament_type: res.filament_type.clone()
         confirm_token: ""
         bed_leveling: true
-        flow_cali: false
+        flow_cali: true
+        layer_inspect: true
         timelapse: false
         created_ms: ts
         updated_ms: ts
@@ -1141,14 +1144,16 @@ pub fn handle_api_request_with_bridge(
                 }
             }
             try {
-                let summary = prepare_job(
+                let chosen_slot = if body.ams_slot.is_some() { body.ams_slot } else { body.preferred_slot }
+                let summary = prepare_job_with_inspect(
                     cfg,
                     st,
                     hub,
                     id,
-                    body.preferred_slot,
+                    chosen_slot,
                     body.bed_leveling,
                     body.flow_cali,
+                    body.layer_inspect,
                     body.timelapse,
                 )?
                 http.Response.json(200, summary)

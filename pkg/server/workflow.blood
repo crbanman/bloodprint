@@ -106,6 +106,7 @@ priv fn prepare_job_core(
     preferred_slot: Option<u64>,
     bed_leveling: bool,
     flow_cali: bool,
+    layer_inspect: bool,
     timelapse: bool,
 ) -> (core.PrintJob, core.PreparePrintSummary) needs { std.sys.Clock, std.sys.Random } fails { ServerError } {
     let ams_match = core.match_ams_slot(job.filament_type, preferred_slot, state)
@@ -146,6 +147,7 @@ priv fn prepare_job_core(
         confirm_token: token.clone()
         bed_leveling: bed_leveling
         flow_cali: flow_cali
+        layer_inspect: layer_inspect
         timelapse: timelapse
         created_ms: job.created_ms
         updated_ms: ts
@@ -174,7 +176,7 @@ priv fn prepare_job_core(
 
 /// Step 1 of print start: inspect live AMS + safety state, mint a single-use confirm token,
 /// persist job state, append a `job.updated` event, and return a `PreparePrintSummary`.
-pub fn prepare_job(
+pub fn prepare_job_with_inspect(
     cfg: core.AppConfig,
     st: store.Store,
     hub: printer.PrinterHub,
@@ -182,6 +184,7 @@ pub fn prepare_job(
     preferred_slot: Option<u64>,
     bed_leveling: bool,
     flow_cali: bool,
+    layer_inspect: bool,
     timelapse: bool,
 ) -> core.PreparePrintSummary needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ServerError } {
     let maybe_job = try {
@@ -208,6 +211,7 @@ pub fn prepare_job(
         preferred_slot,
         bed_leveling,
         flow_cali,
+        layer_inspect,
         timelapse,
     )?
 
@@ -226,6 +230,19 @@ pub fn prepare_job(
     }
 
     summary
+}
+
+pub fn prepare_job(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    job_id: str,
+    preferred_slot: Option<u64>,
+    bed_leveling: bool,
+    flow_cali: bool,
+    timelapse: bool,
+) -> core.PreparePrintSummary needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ServerError } {
+    prepare_job_with_inspect(cfg, st, hub, job_id, preferred_slot, bed_leveling, flow_cali, true, timelapse)?
 }
 
 /// Alias matching the helper name referenced by downstream packages.
@@ -290,6 +307,7 @@ priv fn confirm_start_job_core(
         use_ams: use_ams
         bed_leveling: job.bed_leveling
         flow_cali: job.flow_cali
+        layer_inspect: job.layer_inspect
         timelapse: job.timelapse
     }
     try {
@@ -314,6 +332,7 @@ priv fn confirm_start_job_core(
         confirm_token: ""
         bed_leveling: job.bed_leveling
         flow_cali: job.flow_cali
+        layer_inspect: job.layer_inspect
         timelapse: job.timelapse
         created_ms: job.created_ms
         updated_ms: ts
