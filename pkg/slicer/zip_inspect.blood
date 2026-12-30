@@ -1,0 +1,381 @@
+namespace slicer
+
+priv struct ParsedMeta {
+    estimated_time_sec: u64 = 0
+    filament_grams: f64 = 0.0
+    layer_count: u64 = 0
+    filament_type: str = ""
+}
+
+/// Parse an OrcaSlicer / Bambu Studio duration string such as "1h 23m 45s",
+/// "1d 2h 3m 4s", "45m 12s", "30s", or a plain integer second count "5025".
+pub fn parse_duration_sec(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let direct = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+    if direct > 0 || s == "0" {
+        // Confirm all characters are digits before returning direct value
+        let all_digits = true
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if b < '0' || b > '9' {
+                all_digits = false
+            }
+        }
+        if all_digits {
+            return .Some(direct)
+        }
+    }
+
+    let total: u64 = 0
+    let matched = false
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        // Skip non-digits
+        while i < n && (s.byte(i) < '0' || s.byte(i) > '9') {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let num_start = i
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            i += 1
+        }
+        let num_str = s[num_start..i].clone()
+        let val = std.num.parse_u64(num_str) catch {
+            std.Malformed { .. } => continue
+            std.Overflow { .. } => continue
+        }
+        // Skip spaces between number and unit
+        while i < n && s.byte(i) == ' ' {
+            i += 1
+        }
+        if i < n {
+            let u = std.text.ascii_lower(s.byte(i))
+            if u == 'd' {
+                total += val * 86400
+                matched = true
+                i += 1
+            } else if u == 'h' {
+                total += val * 3600
+                matched = true
+                i += 1
+            } else if u == 'm' {
+                total += val * 60
+                matched = true
+                i += 1
+            } else if u == 's' {
+                total += val
+                matched = true
+                i += 1
+            }
+        }
+    }
+    if matched {
+        .Some(total)
+    } else {
+        .None
+    }
+}
+
+priv fn extract_xml_attr(tag: str, attr_name: str) -> Option<str> {
+    let needle_dq = "$attr_name=\""
+    let needle_sq = "$attr_name='"
+    let pos_dq = tag.find(needle_dq) catch { NotFound {} => std.u64.MAX }
+    if pos_dq != std.u64.MAX {
+        // Ensure attribute name is preceded by whitespace or '<' so e.g. "type" doesn't match "subtype"
+        let ok_boundary = pos_dq == 0 || tag.byte(pos_dq - 1) == ' ' || tag.byte(pos_dq - 1) == '\t' || tag.byte(pos_dq - 1) == '\n' || tag.byte(pos_dq - 1) == '\r'
+        if ok_boundary {
+            let val_start = pos_dq + needle_dq.len()
+            let val_end = tag.find_from("\"", val_start) catch { NotFound {} => std.u64.MAX }
+            if val_end != std.u64.MAX {
+                return .Some(tag[val_start..val_end].clone())
+            }
+        }
+    }
+    let pos_sq = tag.find(needle_sq) catch { NotFound {} => std.u64.MAX }
+    if pos_sq != std.u64.MAX {
+        let ok_boundary = pos_sq == 0 || tag.byte(pos_sq - 1) == ' ' || tag.byte(pos_sq - 1) == '\t' || tag.byte(pos_sq - 1) == '\n' || tag.byte(pos_sq - 1) == '\r'
+        if ok_boundary {
+            let val_start = pos_sq + needle_sq.len()
+            let val_end = tag.find_from("'", val_start) catch { NotFound {} => std.u64.MAX }
+            if val_end != std.u64.MAX {
+                return .Some(tag[val_start..val_end].clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_slice_info_xml(xml: str, mut meta: ParsedMeta) {
+    let used_g_fallback: f64 = 0.0
+    let pos: u64 = 0
+    let n = xml.len()
+    while pos < n {
+        let lt = xml.find_from("<", pos) catch { NotFound {} => break }
+        let gt = xml.find_from(">", lt + 1) catch { NotFound {} => break }
+        let tag = xml[(lt + 1)..gt].clone()
+        pos = gt + 1
+
+        let trimmed = tag.trim()
+        if trimmed.starts_with("metadata ") || trimmed.starts_with("metadata\t") {
+            let key = extract_xml_attr(trimmed, "key") ?? ""
+            let val = extract_xml_attr(trimmed, "value") ?? ""
+            let vtrim = val.trim()
+            if key == "prediction" {
+                let sec_u = std.num.parse_u64(vtrim) catch {
+                    std.Malformed { .. } => 0
+                    std.Overflow { .. } => 0
+                }
+                if sec_u > 0 {
+                    meta.estimated_time_sec += sec_u
+                } else {
+                    let sec_f = std.num.parse_f64(vtrim) catch { std.Malformed { .. } => 0.0 }
+                    if sec_f > 0.0 {
+                        meta.estimated_time_sec += sec_f.to_u64()
+                    }
+                }
+            } else if key == "weight" {
+                let g = std.num.parse_f64(vtrim) catch { std.Malformed { .. } => 0.0 }
+                if g > 0.0 {
+                    meta.filament_grams += g
+                }
+            } else if key == "layer_count" || key == "total_layer_number" {
+                let layers = std.num.parse_u64(vtrim) catch {
+                    std.Malformed { .. } => 0
+                    std.Overflow { .. } => 0
+                }
+                if layers > 0 && meta.layer_count == 0 {
+                    meta.layer_count = layers
+                }
+            }
+        } else if trimmed.starts_with("filament ") || trimmed.starts_with("filament\t") {
+            if meta.filament_type.is_empty() {
+                if extract_xml_attr(trimmed, "type") is .Some(ft) {
+                    let ftrim = ft.trim()
+                    if !ftrim.is_empty() {
+                        meta.filament_type = ftrim
+                    }
+                }
+            }
+            if extract_xml_attr(trimmed, "used_g") is .Some(ug) {
+                let g = std.num.parse_f64(ug.trim()) catch { std.Malformed { .. } => 0.0 }
+                if g > 0.0 {
+                    used_g_fallback += g
+                }
+            }
+        }
+    }
+    if meta.filament_grams <= 0.0 && used_g_fallback > 0.0 {
+        meta.filament_grams = used_g_fallback
+    }
+}
+
+priv fn parse_csv_f64_sum(raw: str) -> f64 {
+    let total: f64 = 0.0
+    for part in raw.split(",") {
+        let p = part.trim()
+        // Strip optional trailing "g"
+        let clean = if p.ends_with("g") || p.ends_with("G") {
+            p[0..(p.len() - 1)].trim()
+        } else {
+            p
+        }
+        let v = std.num.parse_f64(clean) catch { std.Malformed { .. } => 0.0 }
+        if v > 0.0 {
+            total += v
+        }
+    }
+    total
+}
+
+priv fn value_after_delim(line: str) -> Option<str> {
+    let eq = line.find("=") catch { NotFound {} => std.u64.MAX }
+    let col = line.find(":") catch { NotFound {} => std.u64.MAX }
+    let idx = if eq != std.u64.MAX && col != std.u64.MAX {
+        if eq < col { eq } else { col }
+    } else if eq != std.u64.MAX {
+        eq
+    } else {
+        col
+    }
+    if idx == std.u64.MAX {
+        return .None
+    }
+    .Some(line[(idx + 1)..line.len()].trim())
+}
+
+priv fn first_filament_token(raw: str) -> str {
+    for semi_part in raw.split(";") {
+        for comma_part in semi_part.split(",") {
+            let t = comma_part.trim()
+            if !t.is_empty() {
+                return t
+            }
+        }
+    }
+    ""
+}
+
+priv fn parse_gcode_comments(gcode_text: str, mut meta: ParsedMeta) {
+    for line in gcode_text.lines() {
+        let t = line.trim()
+        if !t.starts_with(";") {
+            continue
+        }
+        let body = t[1..t.len()].trim()
+        if body.is_empty() {
+            continue
+        }
+        let lower = std.text.ascii_lower_str(body)
+        if meta.estimated_time_sec == 0 && (lower.starts_with("estimated printing time (normal mode)") || lower.starts_with("estimated printing time")) {
+            if value_after_delim(body) is .Some(v) {
+                if parse_duration_sec(v) is .Some(sec) {
+                    meta.estimated_time_sec = sec
+                }
+            }
+        } else if meta.filament_grams <= 0.0 && (lower.starts_with("total filament weight [g]") || lower.starts_with("filament used [g]")) {
+            if value_after_delim(body) is .Some(v) {
+                let g = parse_csv_f64_sum(v)
+                if g > 0.0 {
+                    meta.filament_grams = g
+                }
+            }
+        } else if meta.layer_count == 0 && (lower.starts_with("total layer number") || lower.starts_with("total layers count")) {
+            if value_after_delim(body) is .Some(v) {
+                let layers = std.num.parse_u64(v) catch {
+                    std.Malformed { .. } => 0
+                    std.Overflow { .. } => 0
+                }
+                if layers > 0 {
+                    meta.layer_count = layers
+                }
+            }
+        } else if meta.filament_type.is_empty() && lower.starts_with("filament_type") {
+            if value_after_delim(body) is .Some(v) {
+                let tok = first_filament_token(v)
+                if !tok.is_empty() {
+                    meta.filament_type = tok
+                }
+            }
+        }
+    }
+}
+
+priv fn decode_gcode_comment_window(bytes: [u8]) -> str {
+    let max_full: u64 = 262_144
+    if bytes.len() <= max_full {
+        return std.text.from_utf8_lossy(bytes)
+    }
+    let window: u64 = 131_072
+    let head = std.text.from_utf8_lossy(bytes[0..window])
+    let tail = std.text.from_utf8_lossy(bytes[(bytes.len() - window)..bytes.len()])
+    "$head\n$tail"
+}
+
+pub fn inspect_3mf(
+    path: str,
+    thumbnail_out_dir: str,
+) -> core.SliceResult needs { std.sys.Fs } fails { SlicerError } {
+    let raw = std.sys.Fs.read(path) catch {
+        err => fail io_err("failed to read 3mf archive", err)
+    }
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(raw.view_of(), opts) catch {
+        err => fail SlicerError { message: "failed to parse 3mf zip archive ($path): ${std.text.show(err)}" }
+    }
+
+    let thumb_entry = ""
+    let gcode_entry = ""
+    let has_slice_info = false
+    let gcode_plates: u64 = 0
+
+    for entry in archive.entries() {
+        let ep = entry.path
+        let lower = std.text.ascii_lower_str(ep)
+        if ep == "Metadata/slice_info.config" {
+            has_slice_info = true
+        }
+        if ep == "Metadata/plate_1.png" {
+            thumb_entry = ep.clone()
+        } else if thumb_entry.is_empty() && ep.starts_with("Metadata/plate_") && lower.ends_with(".png") {
+            thumb_entry = ep.clone()
+        }
+        if ep.starts_with("Metadata/plate_") && lower.ends_with(".gcode") {
+            gcode_plates += 1
+            if ep == "Metadata/plate_1.gcode" || gcode_entry.is_empty() {
+                gcode_entry = ep.clone()
+            }
+        }
+    }
+
+    let stem = file_stem(path)
+    let thumbnail_path = ""
+    if !thumb_entry.is_empty() {
+        let png_bytes = archive.bytes(thumb_entry, opts) catch {
+            err => fail SlicerError { message: "failed to extract thumbnail $thumb_entry: ${std.text.show(err)}" }
+        }
+        if !thumbnail_out_dir.is_empty() {
+            std.sys.Fs.make_dir_all(thumbnail_out_dir) catch {
+                err => fail io_err("failed to create thumbnail directory", err)
+            }
+        }
+        let out_png = if thumbnail_out_dir.is_empty() {
+            "$stem.png"
+        } else {
+            std.path.join(thumbnail_out_dir, "$stem.png")
+        }
+        std.sys.Fs.write(out_png, png_bytes) catch {
+            err => fail io_err("failed to write thumbnail", err)
+        }
+        thumbnail_path = out_png
+    }
+
+    let meta = ParsedMeta {}
+
+    if has_slice_info {
+        let info_res = try archive.bytes("Metadata/slice_info.config", opts)
+        if info_res is .Ok(info_bytes) {
+            if !info_bytes.is_empty() {
+                let xml = std.text.from_utf8_lossy(info_bytes.view_of())
+                parse_slice_info_xml(xml, mut meta)
+            }
+        }
+    }
+
+    if !gcode_entry.is_empty() {
+        let gcode_res = try archive.bytes(gcode_entry, opts)
+        if gcode_res is .Ok(gcode_bytes) {
+            if !gcode_bytes.is_empty() {
+                let text = decode_gcode_comment_window(gcode_bytes.view_of())
+                parse_gcode_comments(text, mut meta)
+            }
+        }
+    }
+
+    let filament_type = if meta.filament_type.is_empty() {
+        "PLA"
+    } else {
+        meta.filament_type
+    }
+    let plate_count = if gcode_plates > 0 { gcode_plates } else { 1 }
+
+    core.SliceResult {
+        id: stem
+        input_path: path.clone()
+        output_3mf_path: path.clone()
+        thumbnail_path: thumbnail_path
+        estimated_time_sec: meta.estimated_time_sec
+        filament_grams: meta.filament_grams
+        layer_count: meta.layer_count
+        filament_type: filament_type
+        plate_count: plate_count
+    }
+}

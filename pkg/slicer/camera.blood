@@ -1,0 +1,69 @@
+namespace slicer
+
+pub fn camera_urls(go2rtc_url: str, stream_name: str) -> CameraUrls {
+    let base = trim_trailing_slashes(go2rtc_url)
+    CameraUrls {
+        webrtc_url: "$base/api/webrtc?src=$stream_name"
+        mse_url: "$base/api/ws?src=$stream_name"
+        snapshot_url: "$base/api/frame.jpeg?src=$stream_name"
+        stream_name: stream_name.clone()
+    }
+}
+
+pub fn fetch_camera_snapshot(
+    go2rtc_url: str,
+    stream_name: str,
+) -> Vec<u8> needs { http.Client } fails { SlicerError } {
+    if go2rtc_url.trim().is_empty() {
+        fail SlicerError { message: "go2rtc_url cannot be empty" }
+    }
+    if stream_name.trim().is_empty() {
+        fail SlicerError { message: "stream_name cannot be empty" }
+    }
+    let urls = camera_urls(go2rtc_url, stream_name)
+    let req = http.ClientRequest.get(urls.snapshot_url)
+    let resp = http.Client.execute(req) catch {
+        err => fail SlicerError { message: "camera snapshot request failed: ${err.describe()}" }
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail SlicerError { message: "camera snapshot failed with HTTP status ${resp.status}" }
+    }
+    if resp.body.is_empty() {
+        fail SlicerError { message: "camera snapshot returned empty body" }
+    }
+    resp.body
+}
+
+pub fn sync_go2rtc_config(
+    config_path: str,
+    printer_cfg: core.PrinterConfig,
+) needs { std.sys.Fs } fails { SlicerError } {
+    if config_path.trim().is_empty() {
+        fail SlicerError { message: "go2rtc config_path cannot be empty" }
+    }
+    if printer_cfg.host.trim().is_empty() {
+        fail SlicerError { message: "printer host is required to generate go2rtc config" }
+    }
+    let stream_name = if printer_cfg.camera_stream_name.trim().is_empty() {
+        "x1c"
+    } else {
+        printer_cfg.camera_stream_name.trim()
+    }
+    let port = if printer_cfg.camera_port == 0 { 322 } else { printer_cfg.camera_port }
+    let rtsps_url = "rtsps://bblp:${printer_cfg.access_code}@${printer_cfg.host}:${port}/streaming/live/1#insecure"
+
+    let yaml = "# Managed by bloodprint\napi:\n  listen: \"127.0.0.1:1984\"\n\nwebrtc:\n  listen: \":8555\"\n\nstreams:\n  $stream_name:\n    - \"$rtsps_url\"\n"
+
+    let parent_res = try std.path.parent(config_path)
+    if parent_res is .Ok(parent_dir) {
+        if !parent_dir.is_empty() && parent_dir != "." && parent_dir != "/" {
+            std.sys.Fs.make_dir_all(parent_dir) catch {
+                err => fail io_err("failed to create go2rtc config parent directory", err)
+            }
+        }
+    }
+
+    std.sys.write_text(config_path, yaml) catch {
+        err => fail io_err("failed to write go2rtc config", err)
+    }
+}

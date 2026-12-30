@@ -20,45 +20,28 @@ pub struct CameraUrls {
     pub stream_name: str = ""
 }
 
-pub fn slice_model(
-    _cfg: core.AppConfig,
-    _input_path: str,
-    _output_dir: str,
-    _opts: core.SliceOptions,
-) -> core.SliceResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { SlicerError } {
-    fail SlicerError { message: "slicer not yet implemented" }
+priv fn io_err(context: str, err: std.sys.IoError) -> SlicerError {
+    let path_part = if err.path.is_empty() { "" } else { " (${err.path})" }
+    SlicerError { message: "$context$path_part: ${std.text.show(err.kind)}" }
 }
 
-pub fn inspect_3mf(
-    _path: str,
-    _thumbnail_out_dir: str,
-) -> core.SliceResult needs { std.sys.Fs } fails { SlicerError } {
-    fail SlicerError { message: "3mf inspector not yet implemented" }
-}
-
-pub fn list_profiles(_cfg: core.AppConfig) -> ProfileList needs { std.sys.Fs } {
-    ProfileList {}
-}
-
-pub fn camera_urls(go2rtc_url: str, stream_name: str) -> CameraUrls {
-    CameraUrls {
-        webrtc_url: "$go2rtc_url/api/webrtc?src=$stream_name"
-        mse_url: "$go2rtc_url/api/ws?src=$stream_name"
-        snapshot_url: "$go2rtc_url/api/frame.jpeg?src=$stream_name"
-        stream_name: stream_name.clone()
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
     }
+    s[0..end].clone()
 }
 
-pub fn fetch_camera_snapshot(
-    _go2rtc_url: str,
-    _stream_name: str,
-) -> Vec<u8> needs { http.Client } fails { SlicerError } {
-    fail SlicerError { message: "camera snapshot not yet implemented" }
-}
-
-pub fn sync_go2rtc_config(
-    _config_path: str,
-    _printer_cfg: core.PrinterConfig,
-) needs { std.sys.Fs } fails { SlicerError } {
-    ()
+priv fn file_stem(path: str) -> str {
+    let name = std.path.file_name(path) catch { NotFound {} => path.clone() }
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".gcode.3mf") && name.len() > 10 {
+        return name[0..(name.len() - 10)].clone()
+    }
+    let split = std.text.rsplit_once(name, ".") catch { NotFound {} => return name }
+    if split.before.is_empty() {
+        return name
+    }
+    split.before
 }

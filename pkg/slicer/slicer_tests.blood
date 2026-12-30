@@ -1,0 +1,382 @@
+namespace slicer
+
+priv fn build_synthetic_3mf(
+    png_bytes: [u8],
+    slice_info_xml: Option<str>,
+    gcode_text: str,
+    extra_plate_gcode: Option<str>,
+) -> Vec<u8> fails { zip.Error } {
+    let arch = zip.Archive.new()
+    arch.put("Metadata/plate_1.png", png_bytes, .Stored)?
+    if slice_info_xml is .Some(xml) {
+        arch.put("Metadata/slice_info.config", std.bytes.of_str(xml).view_of(), .Deflated)?
+    }
+    arch.put("Metadata/plate_1.gcode", std.bytes.of_str(gcode_text).view_of(), .Deflated)?
+    if extra_plate_gcode is .Some(g2) {
+        arch.put("Metadata/plate_2.gcode", std.bytes.of_str(g2).view_of(), .Deflated)?
+    }
+    arch.to_bytes()
+}
+
+test "parse_duration_sec_formats" {
+    assert(parse_duration_sec("1h 23m 45s") == .Some(5025))
+    assert(parse_duration_sec("1d 2h 3m 4s") == .Some(93784))
+    assert(parse_duration_sec("45m 12s") == .Some(2712))
+    assert(parse_duration_sec("30s") == .Some(30))
+    assert(parse_duration_sec("5025") == .Some(5025))
+    assert(parse_duration_sec("") == .None)
+}
+
+test "inspect_3mf_extracts_thumbnail_and_parses_metadata" {
+    provide { std.sys.MemFs } {
+        let fake_png: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D]
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n  <plate>\n    <metadata key=\"index\" value=\"1\"/>\n    <metadata key=\"prediction\" value=\"5025\"/>\n    <metadata key=\"weight\" value=\"42.5\"/>\n    <filament id=\"1\" type=\"PETG\" color=\"#FF0000\" used_m=\"14.2\" used_g=\"42.5\"/>\n  </plate>\n</config>\n"
+        let gcode = "; HEADER_BLOCK_START\n; estimated printing time (normal mode) = 1h 23m 45s\n; total filament weight [g] : 42.5\n; total layer number: 150\n; filament_type = PETG\nG28\n"
+
+        let archive_bytes = build_synthetic_3mf(
+            fake_png.view_of(),
+            .Some(xml),
+            gcode,
+            .Some("; plate 2\nG28\n"),
+        )?
+
+        std.sys.Fs.make_dir_all("/work/in")?
+        let path = "/work/in/benchy.gcode.3mf"
+        std.sys.Fs.write(path, archive_bytes)?
+
+        let res = inspect_3mf(path, "/work/thumbs")?
+        assert(res.id == "benchy")
+        assert(res.output_3mf_path == path)
+        assert(res.thumbnail_path == "/work/thumbs/benchy.png")
+        assert(res.estimated_time_sec == 5025)
+        assert(res.filament_grams > 42.49 && res.filament_grams < 42.51)
+        assert(res.layer_count == 150)
+        assert(res.filament_type == "PETG")
+        assert(res.plate_count == 2)
+
+        let extracted = std.sys.Fs.read("/work/thumbs/benchy.png")?
+        assert(extracted == fake_png)
+    }
+}
+
+test "inspect_3mf_falls_back_to_gcode_header_comments" {
+    provide { std.sys.MemFs } {
+        let fake_png: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0x01, 0x02]
+        let gcode = "; estimated printing time (normal mode) = 2h 10m 5s\n; total filament weight [g] : 18.75\n; total layer number: 94\n; filament_type = ABS;PLA\nG0 X10 Y10\n"
+        let archive_bytes = build_synthetic_3mf(fake_png.view_of(), .None, gcode, .None)?
+
+        std.sys.Fs.make_dir_all("/tmp3mf")?
+        let path = "/tmp3mf/bracket.gcode.3mf"
+        std.sys.Fs.write(path, archive_bytes)?
+
+        let res = inspect_3mf(path, "/tmp3mf/out")?
+        assert(res.estimated_time_sec == 7805)
+        assert(res.filament_grams > 18.74 && res.filament_grams < 18.76)
+        assert(res.layer_count == 94)
+        assert(res.filament_type == "ABS")
+        assert(res.plate_count == 1)
+        assert(res.thumbnail_path == "/tmp3mf/out/bracket.png")
+    }
+}
+
+test "slice_model_passthrough_for_presliced_gcode_3mf" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let fake_png: Vec<u8> = [0x89, 0x50, 0x4E, 0x47]
+        let gcode = "; estimated printing time (normal mode) = 15m 30s\n; total filament weight [g] : 12.0\n; total layer number: 60\n; filament_type = PLA\n"
+        let archive_bytes = build_synthetic_3mf(fake_png.view_of(), .None, gcode, .None)?
+
+        std.sys.Fs.make_dir_all("/uploads")?
+        std.sys.Fs.write("/uploads/cube.gcode.3mf", archive_bytes)?
+
+        let cfg = core.AppConfig {}
+        let opts = core.SliceOptions {}
+        let res = slice_model(cfg, "/uploads/cube.gcode.3mf", "/slices", opts)?
+        assert(res.input_path == "/uploads/cube.gcode.3mf")
+        assert(res.output_3mf_path == "/slices/cube.gcode.3mf")
+        assert(res.estimated_time_sec == 930)
+        assert(res.layer_count == 60)
+        assert(res.filament_type == "PLA")
+        assert(std.sys.Fs.exists("/slices/cube.gcode.3mf")?)
+        assert(std.sys.Fs.exists("/slices/cube.png")?)
+    }
+}
+
+test "build_process_override_json_only_when_needed" {
+    let plain = core.SliceOptions {}
+    assert(build_process_override_json("ov1", plain) == .None)
+
+    let custom = core.SliceOptions {
+        process_profile: "0.20mm Standard @BBL X1C"
+        layer_height: .Some(0.16)
+        infill_pct: .Some(25)
+        supports: true
+        brim: true
+    }
+    let .Some(json_str) = build_process_override_json("ov2", custom) else {
+        assert(false)
+        return
+    }
+    let val = std.json.Value.parse(json_str)?
+    assert(val.get("inherits")?.as_str() == .Some("0.20mm Standard @BBL X1C"))
+    assert(val.get("layer_height")?.as_str() == .Some("0.16"))
+    assert(val.get("sparse_infill_density")?.as_str() == .Some("25%"))
+    assert(val.get("enable_support")?.as_str() == .Some("1"))
+    assert(val.get("brim_type")?.as_str() == .Some("outer_only"))
+}
+
+test "camera_urls_formats_endpoints" {
+    let urls = camera_urls("http://127.0.0.1:1984/", "x1c")
+    assert(urls.webrtc_url == "http://127.0.0.1:1984/api/webrtc?src=x1c")
+    assert(urls.mse_url == "http://127.0.0.1:1984/api/ws?src=x1c")
+    assert(urls.snapshot_url == "http://127.0.0.1:1984/api/frame.jpeg?src=x1c")
+    assert(urls.stream_name == "x1c")
+}
+
+test "fetch_camera_snapshot_with_stub_client" {
+    let jpeg_bytes: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46]
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get)
+                matcher: .Target { target: "/api/frame.jpeg?src=x1c" }
+                reply: .Ok {
+                    status: 200
+                    body: jpeg_bytes.clone()
+                }
+            }
+            http.StubRoute {
+                method: .Some(.Get)
+                matcher: .Target { target: "/api/frame.jpeg?src=empty" }
+                reply: .Ok {
+                    status: 200
+                    body: []
+                }
+            }
+            http.StubRoute {
+                method: .Some(.Get)
+                matcher: .Target { target: "/api/frame.jpeg?src=offline" }
+                reply: .Ok {
+                    status: 502
+                    body: std.bytes.of_str("bad gateway")
+                }
+            }
+        ]
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let got = fetch_camera_snapshot("http://127.0.0.1:1984", "x1c")?
+        assert(got == jpeg_bytes)
+
+        let empty_failed = try {
+            let _ = fetch_camera_snapshot("http://127.0.0.1:1984", "empty")?
+            false
+        } catch {
+            SlicerError { .. } => true
+        }
+        assert(empty_failed)
+
+        let err_failed = try {
+            let _ = fetch_camera_snapshot("http://127.0.0.1:1984", "offline")?
+            false
+        } catch {
+            SlicerError { .. } => true
+        }
+        assert(err_failed)
+    }
+}
+
+test "sync_go2rtc_config_writes_rtsps_and_listeners" {
+    provide { std.sys.MemFs } {
+        let pcfg = core.PrinterConfig {
+            host: "192.168.1.42"
+            serial: "00M09A123456789"
+            access_code: "87654321"
+            camera_port: 322
+            camera_stream_name: "x1c"
+        }
+        let cfg_path = "/data/go2rtc/go2rtc.yaml"
+        sync_go2rtc_config(cfg_path, pcfg)?
+
+        let text = std.sys.Fs.read_text(cfg_path)?
+        assert(text.contains("127.0.0.1:1984"))
+        assert(text.contains("webrtc:"))
+        assert(text.contains("x1c:"))
+        assert(text.contains("rtsps://bblp:87654321@192.168.1.42:322/streaming/live/1#insecure"))
+    }
+}
+
+test "list_profiles_fallback_defaults_and_datadir_scan" {
+    provide { std.sys.MemFs } {
+        // Fallback defaults when datadir does not exist
+        let cfg_empty = core.AppConfig {
+            slicer_datadir: "/nonexistent/profiles"
+        }
+        let defaults = list_profiles(cfg_empty)
+        assert(defaults.printers.contains("Bambu Lab X1 Carbon 0.4 nozzle"))
+        assert(defaults.processes.contains("0.20mm Standard @BBL X1C"))
+        assert(defaults.processes.contains("0.16mm Optimal @BBL X1C"))
+        assert(defaults.processes.contains("0.24mm Draft @BBL X1C"))
+        assert(defaults.filaments.contains("Bambu PLA Basic @BBL X1C"))
+        assert(defaults.filaments.contains("Bambu PETG HF @BBL X1C"))
+        assert(defaults.filaments.contains("Bambu ABS @BBL X1C"))
+        assert(defaults.filaments.contains("Bambu TPU 95A @BBL X1C"))
+
+        // Custom JSON profiles discovered from datadir
+        std.sys.Fs.make_dir_all("/profiles/user/default/process")?
+        std.sys.Fs.make_dir_all("/profiles/filament")?
+        std.sys.write_text(
+            "/profiles/user/default/process/custom_strong.json",
+            "{\"name\": \"0.20mm Strong @BBL X1C\", \"type\": \"process\"}",
+        )?
+        std.sys.write_text(
+            "/profiles/filament/my_petg.json",
+            "{\"name\": \"Prusament PETG @BBL X1C\", \"type\": \"filament\"}",
+        )?
+
+        let cfg_custom = core.AppConfig {
+            slicer_datadir: "/profiles"
+        }
+        let found = list_profiles(cfg_custom)
+        // Machine dir was empty so printer still falls back to X1C default
+        assert(found.printers.contains("Bambu Lab X1 Carbon 0.4 nozzle"))
+        assert(found.processes == ["0.20mm Strong @BBL X1C"])
+        assert(found.filaments == ["Prusament PETG @BBL X1C"])
+    }
+}
+
+priv layer FakeOrcaProcess(
+    expected_program: str,
+    required_arg: str,
+    work_dir: str,
+    archive_bytes: Vec<u8>,
+    stats_json: str,
+): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != expected_program {
+            return std.sys.Output {
+                status: .Code { code: 1 }
+                stdout: ""
+                stderr: "unexpected program: ${cmd.program}"
+            }
+        }
+        let saw_required = false
+        let export_3mf = ""
+        let export_stats = ""
+        for i in 0..cmd.args.len() {
+            let a = cmd.args[i]
+            if a == required_arg {
+                saw_required = true
+            }
+            if a == "--export-3mf" && i + 1 < cmd.args.len() {
+                export_3mf = cmd.args[i + 1].clone()
+            }
+            if a == "--export-statistics" && i + 1 < cmd.args.len() {
+                export_stats = cmd.args[i + 1].clone()
+            }
+        }
+        if !saw_required || export_3mf.is_empty() {
+            return std.sys.Output {
+                status: .Code { code: 2 }
+                stdout: ""
+                stderr: "missing expected slicer flags"
+            }
+        }
+        // Map /work/<name> back to work_dir when invoked in docker mode
+        let host_3mf = if export_3mf.starts_with("/work/") {
+            let rel = export_3mf[6..export_3mf.len()].clone()
+            std.path.join(work_dir, rel)
+        } else {
+            export_3mf
+        }
+        std.sys.Fs.write(host_3mf, archive_bytes)?
+        if !export_stats.is_empty() && !stats_json.is_empty() {
+            let host_stats = if export_stats.starts_with("/work/") {
+                let rel = export_stats[6..export_stats.len()].clone()
+                std.path.join(work_dir, rel)
+            } else {
+                export_stats
+            }
+            std.sys.write_text(host_stats, stats_json)?
+        }
+        std.sys.Output {
+            status: .Code { code: 0 }
+            stdout: "sliced ok"
+            stderr: ""
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/fake/bloodprint" }
+    fn pid() -> u32 { 42 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+test "slice_model_docker_and_native_modes_with_stats_merge" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/models")?
+        std.sys.write_text("/models/part.stl", "solid part\nendsolid part\n")?
+
+        let fake_png: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0xAA, 0xBB]
+        // Minimal archive without slice_info/gcode metrics so stats.json merge is exercised
+        let minimal_archive = build_synthetic_3mf(fake_png.view_of(), .None, "; minimal\nG28\n", .None)?
+        let stats_json = "{\"estimated_time_sec\": 3600, \"filament_grams\": 55.25, \"layer_count\": 180, \"filament_type\": \"PETG\"}"
+
+        let docker_cfg = core.AppConfig {
+            slicer_mode: "docker"
+            slicer_image: "bloodprint-orcaslicer:latest"
+            slicer_datadir: "/orca-profiles"
+        }
+        let opts = core.SliceOptions {
+            layer_height: .Some(0.16)
+            infill_pct: .Some(20)
+            supports: true
+        }
+
+        provide { FakeOrcaProcess("docker", "--slice", "/out-docker", minimal_archive.clone(), stats_json) } {
+            let res = slice_model(docker_cfg, "/models/part.stl", "/out-docker", opts)?
+            assert(res.estimated_time_sec == 3600)
+            assert(res.filament_grams > 55.24 && res.filament_grams < 55.26)
+            assert(res.layer_count == 180)
+            assert(res.filament_type == "PETG")
+            assert(res.thumbnail_path == "/out-docker/part.png")
+            assert(std.sys.Fs.exists("/out-docker/part.process.json")?)
+        }
+
+        let native_cfg = core.AppConfig {
+            slicer_mode: "native"
+            slicer_bin: "orca-slicer"
+            slicer_datadir: "/orca-profiles"
+        }
+        provide { FakeOrcaProcess("xvfb-run", "orca-slicer", "/out-native", minimal_archive, stats_json) } {
+            let res = slice_model(native_cfg, "/models/part.stl", "/out-native", core.SliceOptions {})?
+            assert(res.estimated_time_sec == 3600)
+            assert(res.layer_count == 180)
+            assert(res.thumbnail_path == "/out-native/part.png")
+        }
+    }
+}
+
+test "slice_model_validation_errors" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/models")?
+        std.sys.write_text("/models/bad.obj", "v 0 0 0\n")?
+
+        let cfg = core.AppConfig {}
+        let bad_ext = try {
+            let _ = slice_model(cfg, "/models/bad.obj", "/out", core.SliceOptions {})?
+            false
+        } catch {
+            SlicerError { .. } => true
+        }
+        assert(bad_ext)
+
+        let missing = try {
+            let _ = slice_model(cfg, "/models/missing.stl", "/out", core.SliceOptions {})?
+            false
+        } catch {
+            SlicerError { .. } => true
+        }
+        assert(missing)
+    }
+}

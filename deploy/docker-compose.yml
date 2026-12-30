@@ -1,0 +1,12 @@
+services:
+  go2rtc:
+    image: alexxit/go2rtc:latest
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ../data/go2rtc:/config
+
+  orcaslicer:
+    build: ./orcaslicer
+    image: bloodprint-orcaslicer:latest
+    profiles: ["slicer"]

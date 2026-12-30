@@ -1,0 +1,521 @@
+namespace slicer
+
+/// Build an OrcaSlicer process override JSON when any process-level override option is set.
+/// Returns `.None` when no overrides are requested.
+pub fn build_process_override_json(name: str, opts: core.SliceOptions) -> Option<str> {
+    let has_override = opts.layer_height.is_some()
+        || opts.infill_pct.is_some()
+        || opts.supports
+        || opts.brim
+    if !has_override {
+        return .None
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "process")
+    w.field_str("name", name)
+    w.field_str("from", "User")
+    if !opts.process_profile.is_empty() {
+        w.field_str("inherits", opts.process_profile)
+    }
+    if opts.layer_height is .Some(lh) {
+        w.field_str("layer_height", std.json.Value.from_f64(lh).encode())
+    }
+    if opts.infill_pct is .Some(pct) {
+        w.field_str("sparse_infill_density", "${pct}%")
+    }
+    if opts.supports {
+        w.field_str("enable_support", "1")
+    }
+    if opts.brim {
+        w.field_str("brim_type", "outer_only")
+    }
+    w.end_object()
+    .Some(w.finish())
+}
+
+priv fn validate_model_extension(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    lower.ends_with(".stl") || lower.ends_with(".3mf") || lower.ends_with(".step")
+}
+
+priv fn profile_name_from_json(path: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return file_stem(path)
+        std.Malformed { .. } => return file_stem(path)
+    }
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return file_stem(path)
+    }
+    if val.get_view("name") is .Some(nv) {
+        if nv.as_str() is .Some(s) {
+            let trimmed = s.trim()
+            if !trimmed.is_empty() {
+                return trimmed
+            }
+        }
+    }
+    file_stem(path)
+}
+
+priv fn scan_profile_dir(dir: str, mut seen: Set<str>, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return
+    }
+    for entry in entries {
+        let full = std.path.join(dir, entry.name)
+        match entry.kind {
+            .Dir => {
+                scan_profile_dir(full, mut seen, mut out)
+            }
+            .File => {
+                let lower = std.text.ascii_lower_str(entry.name)
+                if lower.ends_with(".json") {
+                    let pname = profile_name_from_json(full)
+                    if !pname.is_empty() && !seen.contains(pname) {
+                        seen.insert(pname.clone())
+                        out.push(pname)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn collect_category_profiles(datadir: str, category: str) -> Vec<str> needs { std.sys.Fs } {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    if datadir.is_empty() {
+        return out
+    }
+    let roots = [
+        std.path.join(datadir, category)
+        std.path.join(datadir, "user/default/$category")
+        std.path.join(datadir, "system/BBL/$category")
+    ]
+    for r in roots {
+        scan_profile_dir(r, mut seen, mut out)
+    }
+
+    // Also scan user/<id>/<category> and system/<vendor>/<category>
+    let sub_parents = [
+        std.path.join(datadir, "user")
+        std.path.join(datadir, "system")
+    ]
+    for parent in sub_parents {
+        let kids = std.sys.Fs.list(parent) catch {
+            std.sys.IoError { .. } => []
+        }
+        for kid in kids {
+            if kid.kind == .Dir {
+                let cat_dir = std.path.join(std.path.join(parent, kid.name), category)
+                scan_profile_dir(cat_dir, mut seen, mut out)
+            }
+        }
+    }
+
+    out.sort()
+    out
+}
+
+priv fn find_profile_in_dir(dir: str, want_name: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    for entry in entries {
+        let full = std.path.join(dir, entry.name)
+        match entry.kind {
+            .Dir => {
+                if find_profile_in_dir(full, want_name) is .Some(found) {
+                    return .Some(found)
+                }
+            }
+            .File => {
+                let lower = std.text.ascii_lower_str(entry.name)
+                if lower.ends_with(".json") {
+                    if file_stem(entry.name) == want_name || profile_name_from_json(full) == want_name {
+                        return .Some(full)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv fn find_profile_json(datadir: str, category: str, profile_name: str) -> Option<str> needs { std.sys.Fs } {
+    if datadir.is_empty() || profile_name.is_empty() {
+        return .None
+    }
+    let roots = [
+        std.path.join(datadir, category)
+        std.path.join(datadir, "user/default/$category")
+        std.path.join(datadir, "system/BBL/$category")
+    ]
+    for r in roots {
+        if find_profile_in_dir(r, profile_name) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+priv fn container_profile_path(abs_datadir: str, found_path: str) -> str needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(found_path) catch {
+        std.sys.IoError { .. } => found_path.clone()
+    }
+    let prefix = trim_trailing_slashes(abs_datadir)
+    if resolved.starts_with(prefix) && resolved.len() > prefix.len() {
+        let suffix = resolved[prefix.len()..resolved.len()].clone()
+        return "/profiles$suffix"
+    }
+    found_path.clone()
+}
+
+priv fn json_num_as_u64(v: view std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(u) {
+        return .Some(u)
+    }
+    if v.as_f64() is .Some(f) {
+        if f >= 0.0 {
+            return .Some(f.to_u64())
+        }
+    }
+    if v.as_str() is .Some(s) {
+        if parse_duration_sec(s) is .Some(sec) {
+            return .Some(sec)
+        }
+    }
+    .None
+}
+
+priv fn json_num_as_f64(v: view std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(f) {
+        return .Some(f)
+    }
+    if v.as_u64() is .Some(u) {
+        return .Some(u.to_f64())
+    }
+    if v.as_str() is .Some(s) {
+        let parsed = std.num.parse_f64(s.trim()) catch { std.Malformed { .. } => return .None }
+        return .Some(parsed)
+    }
+    .None
+}
+
+priv fn merge_stats_json(mut res: core.SliceResult, stats_text: str) {
+    let val = std.json.Value.parse(stats_text) catch {
+        std.json.Bad { .. } => return
+    }
+    if res.estimated_time_sec == 0 {
+        let time_keys = ["estimated_time_sec", "total_time_sec", "prediction", "time", "estimated_time"]
+        for k in time_keys {
+            if val.get_view(k) is .Some(v) {
+                if json_num_as_u64(v) is .Some(sec) {
+                    if sec > 0 {
+                        res.estimated_time_sec = sec
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if res.filament_grams <= 0.0 {
+        let weight_keys = ["filament_grams", "total_filament_weight", "filament_used_g", "weight", "used_g"]
+        for k in weight_keys {
+            if val.get_view(k) is .Some(v) {
+                if json_num_as_f64(v) is .Some(g) {
+                    if g > 0.0 {
+                        res.filament_grams = g
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if res.layer_count == 0 {
+        let layer_keys = ["layer_count", "total_layers", "total_layer_number", "layers"]
+        for k in layer_keys {
+            if val.get_view(k) is .Some(v) {
+                if json_num_as_u64(v) is .Some(lc) {
+                    if lc > 0 {
+                        res.layer_count = lc
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let mat_keys = ["filament_type", "material"]
+    for k in mat_keys {
+        if val.get_view(k) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                let tok = first_filament_token(s)
+                if !tok.is_empty() && (res.filament_type.is_empty() || res.filament_type == "PLA") {
+                    res.filament_type = tok
+                    break
+                }
+            }
+        }
+    }
+}
+
+pub fn slice_model(
+    cfg: core.AppConfig,
+    input_path: str,
+    output_dir: str,
+    opts: core.SliceOptions,
+) -> core.SliceResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { SlicerError } {
+    if input_path.is_empty() {
+        fail SlicerError { message: "input_path cannot be empty" }
+    }
+    if !validate_model_extension(input_path) {
+        fail SlicerError { message: "unsupported model extension for '$input_path' (expected .stl, .3mf, or .step)" }
+    }
+    let exists = std.sys.Fs.exists(input_path) catch {
+        err => fail io_err("failed to check input_path", err)
+    }
+    if !exists {
+        fail SlicerError { message: "input model not found: $input_path" }
+    }
+
+    if !output_dir.is_empty() {
+        std.sys.Fs.make_dir_all(output_dir) catch {
+            err => fail io_err("failed to create output_dir", err)
+        }
+    }
+
+    let base_stem = file_stem(input_path)
+    let lower_input = std.text.ascii_lower_str(input_path)
+
+    // Pre-sliced .gcode.3mf files bypass OrcaSlicer and go straight to inspection.
+    if lower_input.ends_with(".gcode.3mf") {
+        let target_3mf = if output_dir.is_empty() {
+            input_path.clone()
+        } else {
+            let fname = std.path.file_name(input_path) catch { NotFound {} => "$base_stem.gcode.3mf" }
+            let dest = std.path.join(output_dir, fname)
+            let same = (std.sys.Fs.resolve(input_path) catch { std.sys.IoError { .. } => input_path.clone() })
+                == (std.sys.Fs.resolve(dest) catch { std.sys.IoError { .. } => dest.clone() })
+            if !same {
+                let bytes = std.sys.Fs.read(input_path) catch {
+                    err => fail io_err("failed to read pre-sliced 3mf", err)
+                }
+                std.sys.Fs.write(dest, bytes) catch {
+                    err => fail io_err("failed to copy pre-sliced 3mf into output_dir", err)
+                }
+            }
+            dest
+        }
+        let res = inspect_3mf(target_3mf, output_dir)?
+        res.input_path = input_path.clone()
+        res.output_3mf_path = target_3mf
+        return res
+    }
+
+    let wall_ns = std.sys.Clock.wall().ns
+    let ts_ms: u64 = if wall_ns > 0 { (wall_ns / 1_000_000).to_u64() } else { 0 }
+    let slice_id = if ts_ms > 0 { "${base_stem}_${ts_ms}" } else { base_stem.clone() }
+
+    let out_3mf_name = "$slice_id.gcode.3mf"
+    let stats_name = "$slice_id.stats.json"
+    let override_name = "$slice_id.process.json"
+
+    let out_3mf_path = if output_dir.is_empty() { out_3mf_name.clone() } else { std.path.join(output_dir, out_3mf_name) }
+    let stats_path = if output_dir.is_empty() { stats_name.clone() } else { std.path.join(output_dir, stats_name) }
+    let override_path = if output_dir.is_empty() { override_name.clone() } else { std.path.join(output_dir, override_name) }
+
+    let has_override = false
+    if build_process_override_json("bloodprint_override_$slice_id", opts) is .Some(override_json) {
+        std.sys.write_text(override_path, override_json) catch {
+            err => fail io_err("failed to write process override JSON", err)
+        }
+        has_override = true
+    }
+
+    if !cfg.slicer_datadir.is_empty() {
+        std.sys.Fs.make_dir_all(cfg.slicer_datadir) catch {
+            err => fail io_err("failed to create slicer_datadir", err)
+        }
+    }
+
+    let abs_work = std.sys.Fs.resolve(if output_dir.is_empty() { "." } else { output_dir }) catch {
+        err => fail io_err("failed to resolve output_dir", err)
+    }
+    let abs_datadir = std.sys.Fs.resolve(if cfg.slicer_datadir.is_empty() { "." } else { cfg.slicer_datadir }) catch {
+        err => fail io_err("failed to resolve slicer_datadir", err)
+    }
+    let abs_input = std.sys.Fs.resolve(input_path) catch {
+        err => fail io_err("failed to resolve input_path", err)
+    }
+
+    let machine_json = find_profile_json(cfg.slicer_datadir, "machine", opts.printer_profile)
+    let process_json: Option<str> = if has_override {
+        .Some(override_path.clone())
+    } else {
+        find_profile_json(cfg.slicer_datadir, "process", opts.process_profile)
+    }
+    let filament_json = find_profile_json(cfg.slicer_datadir, "filament", opts.filament_profile)
+
+    let cmd = if cfg.slicer_mode == "docker" {
+        let abs_input_dir = std.path.parent(abs_input) catch { NotFound {} => abs_work.clone() }
+        let input_basename = std.path.file_name(abs_input) catch { NotFound {} => "model.stl" }
+        let args: Vec<str> = [
+            "run"
+            "--rm"
+            "-v"
+            "$abs_work:/work"
+            "-v"
+            "$abs_datadir:/profiles"
+            "-v"
+            "$abs_input_dir:/input:ro"
+            cfg.slicer_image.clone()
+            "--datadir"
+            "/profiles"
+        ]
+
+        let settings_parts: Vec<str> = []
+        if machine_json is .Some(mp) {
+            settings_parts.push(container_profile_path(abs_datadir, mp))
+        }
+        if has_override {
+            settings_parts.push("/work/$override_name")
+        } else if process_json is .Some(pp) {
+            settings_parts.push(container_profile_path(abs_datadir, pp))
+        }
+        if !settings_parts.is_empty() {
+            args.push("--load-settings")
+            args.push(std.text.join(settings_parts, ";"))
+        }
+        if filament_json is .Some(fp) {
+            args.push("--load-filaments")
+            args.push(container_profile_path(abs_datadir, fp))
+        }
+
+        args.push("--arrange")
+        args.push("1")
+        args.push("--slice")
+        args.push("0")
+        args.push("--export-3mf")
+        args.push("/work/$out_3mf_name")
+        args.push("--export-statistics")
+        args.push("/work/$stats_name")
+        args.push("/input/$input_basename")
+
+        let c = std.sys.command("docker")
+        c.args = args
+        c
+    } else if cfg.slicer_mode == "native" {
+        let args: Vec<str> = [
+            "-a"
+            cfg.slicer_bin.clone()
+            "--datadir"
+            abs_datadir.clone()
+        ]
+
+        let settings_parts: Vec<str> = []
+        if machine_json is .Some(mp) {
+            settings_parts.push(std.sys.Fs.resolve(mp) catch { std.sys.IoError { .. } => mp })
+        }
+        if process_json is .Some(pp) {
+            settings_parts.push(std.sys.Fs.resolve(pp) catch { std.sys.IoError { .. } => pp })
+        }
+        if !settings_parts.is_empty() {
+            args.push("--load-settings")
+            args.push(std.text.join(settings_parts, ";"))
+        }
+        if filament_json is .Some(fp) {
+            args.push("--load-filaments")
+            args.push(std.sys.Fs.resolve(fp) catch { std.sys.IoError { .. } => fp })
+        }
+
+        args.push("--arrange")
+        args.push("1")
+        args.push("--slice")
+        args.push("0")
+        args.push("--export-3mf")
+        args.push(std.path.join(abs_work, out_3mf_name))
+        args.push("--export-statistics")
+        args.push(std.path.join(abs_work, stats_name))
+        args.push(abs_input)
+
+        let c = std.sys.command("xvfb-run")
+        c.args = args
+        c
+    } else {
+        fail SlicerError { message: "unsupported slicer_mode '${cfg.slicer_mode}' (expected 'docker' or 'native')" }
+    }
+
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, path } => fail SlicerError {
+            message: "failed to invoke OrcaSlicer (${cfg.slicer_mode}, $path): ${std.text.show(kind)}"
+        }
+        std.sys.Nonzero { output } => {
+            let detail = if !output.stderr.trim().is_empty() {
+                output.stderr.trim()
+            } else {
+                output.stdout.trim()
+            }
+            fail SlicerError {
+                message: "OrcaSlicer exited with non-zero status: $detail"
+            }
+        }
+    }
+
+    let produced = std.sys.Fs.exists(out_3mf_path) catch {
+        err => fail io_err("failed to verify sliced 3mf output", err)
+    }
+    if !produced {
+        fail SlicerError { message: "OrcaSlicer succeeded but did not produce expected output: $out_3mf_path" }
+    }
+
+    let res = inspect_3mf(out_3mf_path, output_dir)?
+    res.id = slice_id
+    res.input_path = input_path.clone()
+    res.output_3mf_path = out_3mf_path
+
+    let stats_exists = std.sys.Fs.exists(stats_path) catch { std.sys.IoError { .. } => false }
+    if stats_exists {
+        let stats_opt: Option<str> = try std.sys.Fs.read_text(stats_path)
+        if stats_opt is .Some(stats_text) {
+            if !stats_text.is_empty() {
+                merge_stats_json(mut res, stats_text)
+            }
+        }
+    }
+
+    res
+}
+
+pub fn list_profiles(cfg: core.AppConfig) -> ProfileList needs { std.sys.Fs } {
+    let printers = collect_category_profiles(cfg.slicer_datadir, "machine")
+    let processes = collect_category_profiles(cfg.slicer_datadir, "process")
+    let filaments = collect_category_profiles(cfg.slicer_datadir, "filament")
+
+    if printers.is_empty() {
+        printers = ["Bambu Lab X1 Carbon 0.4 nozzle"]
+    }
+    if processes.is_empty() {
+        processes = [
+            "0.20mm Standard @BBL X1C"
+            "0.16mm Optimal @BBL X1C"
+            "0.24mm Draft @BBL X1C"
+        ]
+    }
+    if filaments.is_empty() {
+        filaments = [
+            "Bambu PLA Basic @BBL X1C"
+            "Bambu PETG HF @BBL X1C"
+            "Bambu ABS @BBL X1C"
+            "Bambu TPU 95A @BBL X1C"
+        ]
+    }
+
+    ProfileList {
+        printers: printers
+        processes: processes
+        filaments: filaments
+    }
+}
