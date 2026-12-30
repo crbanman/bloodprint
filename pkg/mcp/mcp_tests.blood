@@ -1,0 +1,686 @@
+namespace mcp_server
+
+priv layer TestMcpExchange(bridge: McpBridge): http.Exchange needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Process,
+    crypto.Crypto,
+    http.Client,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        McpBridge.register_routes(mut b)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        bridge.handle_http(meta, mut req)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        bridge.on_disconnect((meta.conn_id.gen.to_u64() << 32) | meta.conn_id.slot.to_u64())
+    }
+}
+
+priv fn make_test_session() -> mcp.Session fails { mcp.Error } {
+    let catalog = build_catalog()?
+    mcp.Session.new(build_session_config(), move catalog)?
+}
+
+priv fn init_legacy_session(mut session: mcp.Session) {
+    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test-client","version":"1.0"}}}"#
+    let _ = session.feed(init_req)
+    let _ = session.take_outbound()
+    let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    let _ = session.take_outbound()
+}
+
+priv fn feed_and_dispatch(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    mut session: mcp.Session,
+    raw_json: str,
+) -> str needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Process,
+    crypto.Crypto,
+    http.Client,
+} {
+    if session.feed(raw_json) is .Some(ev) {
+        handle_session_event(cfg, st, hub, mut session, move ev)
+    }
+    let frames = session.take_outbound()
+    if frames.is_empty() {
+        return ""
+    }
+    frames[frames.len() - 1].bytes.to_str() ?? ""
+}
+
+priv fn seed_ams_state(hub: printer.PrinterHub) {
+    let report = r#"{"print":{"gcode_state":"IDLE","nozzle_temper":27.5,"bed_temper":24.0,"ams":{"tray_now":"0","ams":[{"id":"0","humidity":"2","temp":"25.0","tray":[{"id":"0","tray_type":"PLA","tray_sub_brands":"Bambu PLA Basic","tray_color":"FFFFFFFF","remain":85,"nozzle_temp_min":"190","nozzle_temp_max":"230"}]}]},"vt_tray":{"id":"254","tray_type":"","tray_sub_brands":"","tray_color":"00000000","remain":-1,"nozzle_temp_min":"0","nozzle_temp_max":"0"}}}"#
+    let _ = hub.set_connected(true, 1700000000000)
+    let _ = hub.apply_report_json(report, 1700000000001)
+}
+
+test "catalog registers all 13 tools and 4 resources via tools/list and resources/list" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        http.Client.Stub(.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-mcp-cat-")?
+        defer tmp.close() ?? ()
+        let cfg = core.AppConfig { data_dir: tmp.path().clone(), mock_printer: true }
+        let st = store.Store.open(cfg.data_dir)?
+        defer st.release()
+        let hub = printer.PrinterHub.new()
+        defer hub.release()
+
+        let session = make_test_session()?
+        init_legacy_session(mut session)
+
+        let tools_reply = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        )
+        assert tools_reply.contains("\"get_status\"")
+        assert tools_reply.contains("\"get_ams\"")
+        assert tools_reply.contains("\"get_camera_snapshot\"")
+        assert tools_reply.contains("\"list_profiles\"")
+        assert tools_reply.contains("\"list_jobs\"")
+        assert tools_reply.contains("\"get_events\"")
+        assert tools_reply.contains("\"set_plate_clear\"")
+        assert tools_reply.contains("\"set_manual_approval\"")
+        assert tools_reply.contains("\"slice_model\"")
+        assert tools_reply.contains("\"prepare_print\"")
+        assert tools_reply.contains("\"confirm_start_print\"")
+        assert tools_reply.contains("\"printer_control\"")
+        assert tools_reply.contains("\"manage_webhooks\"")
+
+        let res_reply = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#,
+        )
+        assert res_reply.contains("\"printer://status\"")
+        assert res_reply.contains("\"printer://ams\"")
+        assert res_reply.contains("\"printer://safety\"")
+        assert res_reply.contains("\"printer://events/recent\"")
+    }
+}
+
+test "resources/read serves status, ams, safety, and recent events without leaking access_code" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        http.Client.Stub(.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-mcp-res-")?
+        defer tmp.close() ?? ()
+        let cfg = core.AppConfig { data_dir: tmp.path().clone(), mock_printer: true }
+        let st = store.Store.open(cfg.data_dir)?
+        defer st.release()
+        let hub = printer.PrinterHub.new()
+        defer hub.release()
+
+        let secret_code = "NEVER_LEAK_CODE_98765"
+        st.save_printer_config(core.PrinterConfig {
+            host: "192.168.1.99"
+            serial: "00M09A000000001"
+            access_code: secret_code.clone()
+            camera_stream_name: "x1c"
+        })?
+        seed_ams_state(hub)
+        let _ = st.set_plate_clear(true, "Verified clear", 1700000000100)?
+        let _ = st.append_event("printer.connected", "Connected", "{}", 1700000000200)?
+
+        let session = make_test_session()?
+        init_legacy_session(mut session)
+
+        let status_r = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":"printer://status"}}"#,
+        )
+        assert status_r.contains("printer://status")
+        assert status_r.contains("192.168.1.99")
+        assert !status_r.contains(secret_code)
+        assert !status_r.contains("access_code")
+
+        let ams_r = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"printer://ams"}}"#,
+        )
+        assert ams_r.contains("printer://ams")
+        assert ams_r.contains("Bambu PLA Basic")
+
+        let safety_r = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":12,"method":"resources/read","params":{"uri":"printer://safety"}}"#,
+        )
+        assert safety_r.contains("printer://safety")
+        assert safety_r.contains("Verified clear")
+
+        let events_r = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":13,"method":"resources/read","params":{"uri":"printer://events/recent"}}"#,
+        )
+        assert events_r.contains("printer://events/recent")
+        assert events_r.contains("printer.connected")
+
+        let missing_r = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":14,"method":"resources/read","params":{"uri":"printer://nope"}}"#,
+        )
+        assert missing_r.contains("-32002")
+    }
+}
+
+test "tools/call get_status, get_ams, set_plate_clear, printer_control, and manage_webhooks" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        http.Client.Stub(.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-mcp-tools-")?
+        defer tmp.close() ?? ()
+        let cfg = core.AppConfig { data_dir: tmp.path().clone(), mock_printer: true }
+        let st = store.Store.open(cfg.data_dir)?
+        defer st.release()
+        let hub = printer.PrinterHub.new()
+        defer hub.release()
+
+        seed_ams_state(hub)
+        st.save_printer_config(core.PrinterConfig {
+            host: "10.0.0.55"
+            serial: "00M09A111111111"
+            access_code: "SECRET_AC_1234"
+        })?
+
+        let session = make_test_session()?
+        init_legacy_session(mut session)
+
+        // get_status
+        let status_r = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"get_status","arguments":{}}}"#,
+        )
+        assert status_r.contains("10.0.0.55")
+        assert !status_r.contains("SECRET_AC_1234")
+        assert status_r.contains("frame.jpeg")
+
+        // get_ams
+        let ams_r = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"get_ams","arguments":{}}}"#,
+        )
+        assert ams_r.contains("Bambu PLA Basic")
+        assert ams_r.contains("FFFFFFFF")
+
+        // set_plate_clear records safety.plate_changed event
+        let plate_r = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"set_plate_clear","arguments":{"clear":true,"note":"Camera checked"}}}"#,
+        )
+        assert plate_r.contains("Camera checked")
+        let evs = st.list_events_after(0, 20)?
+        let saw_plate_changed = false
+        for ev in evs {
+            if ev.kind == "safety.plate_changed" {
+                saw_plate_changed = true
+            }
+        }
+        assert saw_plate_changed
+
+        // printer_control sends commands to hub
+        let ctrl_pause = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"printer_control","arguments":{"action":"pause"}}}"#,
+        )
+        assert ctrl_pause.contains("\"ok\":true")
+        let ctrl_light = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"printer_control","arguments":{"action":"light_on"}}}"#,
+        )
+        assert ctrl_light.contains("\"ok\":true")
+        let ctrl_temp = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"printer_control","arguments":{"action":"set_temp","nozzle":220,"bed":60}}}"#,
+        )
+        assert ctrl_temp.contains("\"ok\":true")
+
+        let drained = hub.drain_commands()
+        assert drained.len() == 4
+        assert drained[0] == core.PrinterCommand.Pause
+        assert drained[1] == core.PrinterCommand.SetLight { on: true }
+        assert drained[2] == core.PrinterCommand.SetNozzleTemp { temp: 220 }
+        assert drained[3] == core.PrinterCommand.SetBedTemp { temp: 60 }
+
+        // manage_webhooks add + list redacts secret
+        let wh_add = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"manage_webhooks","arguments":{"action":"add","url":"https://example.ts.net/hook","events":["print.finished"],"secret":"WH_TOP_SECRET"}}}"#,
+        )
+        assert wh_add.contains("https://example.ts.net/hook")
+        assert !wh_add.contains("WH_TOP_SECRET")
+
+        let wh_list = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"manage_webhooks","arguments":{"action":"list"}}}"#,
+        )
+        assert wh_list.contains("https://example.ts.net/hook")
+        assert !wh_list.contains("WH_TOP_SECRET")
+    }
+}
+
+test "tools/call prepare_print -> confirm_start_print enforces safety gates and attaches thumbnail" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        http.Client.Stub(.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-mcp-start-")?
+        defer tmp.close() ?? ()
+        let cfg = core.AppConfig { data_dir: tmp.path().clone(), mock_printer: true }
+        let st = store.Store.open(cfg.data_dir)?
+        defer st.release()
+        let hub = printer.PrinterHub.new()
+        defer hub.release()
+
+        seed_ams_state(hub)
+
+        // Create a tiny fake PNG thumbnail on disk to verify image block attachment in prepare_print.
+        let thumb_path = "${cfg.data_dir}/thumb.png"
+        let fake_png: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+        std.sys.Fs.write(thumb_path, fake_png)?
+
+        let job = core.PrintJob {
+            id: "job-mcp-1"
+            name: "calibration_cube.3mf"
+            status: "sliced"
+            source_path: "${cfg.data_dir}/cube.stl"
+            sliced_3mf_path: "${cfg.data_dir}/cube.3mf"
+            thumbnail_path: thumb_path.clone()
+            remote_filename: "job-mcp-1.3mf"
+            estimated_time_sec: 1200
+            filament_grams: 10.5
+            filament_type: "PLA"
+        }
+        st.save_job(job)?
+
+        let session = make_test_session()?
+        init_legacy_session(mut session)
+
+        // Step 1: Plate is dirty by default -> prepare_print reports blocker + attaches thumbnail image.
+        let prep1 = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"prepare_print","arguments":{"job_id":"job-mcp-1"}}}"#,
+        )
+        assert prep1.contains("\"job_id\":\"job-mcp-1\"")
+        assert prep1.contains("\"can_start_now\":false")
+        assert prep1.contains("not marked clear")
+        assert prep1.contains("\"type\":\"image\"")
+        assert prep1.contains("\"mimeType\":\"image/png\"")
+        let expected_png_b64 = std.enc.base64_str(fake_png.view_of(), std.enc.Base64.Standard)
+        assert prep1.contains(expected_png_b64)
+
+        let saved_after_prep = st.get_job("job-mcp-1")?
+        let .Some(prep_job) = saved_after_prep else { assert false; return }
+        let token1 = prep_job.confirm_token.clone()
+        assert !token1.is_empty()
+
+        // Step 2a (BLOCKED): Dirty plate without force_plate_override fails.
+        let blocked_dirty = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"confirm_start_print\",\"arguments\":{\"job_id\":\"job-mcp-1\",\"confirm_token\":\"$token1\"}}}",
+        )
+        assert blocked_dirty.contains("\"isError\":true")
+        assert blocked_dirty.contains("not marked clear")
+
+        // Step 2b (BLOCKED): Clear plate, enable manual approval -> MCP cannot bypass manual approval.
+        let _ = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"set_plate_clear","arguments":{"clear":true}}}"#,
+        )
+        let _ = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"set_manual_approval","arguments":{"require_manual_approval":true}}}"#,
+        )
+        let blocked_manual = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\",\"params\":{\"name\":\"confirm_start_print\",\"arguments\":{\"job_id\":\"job-mcp-1\",\"confirm_token\":\"$token1\"}}}",
+        )
+        assert blocked_manual.contains("\"isError\":true")
+        assert blocked_manual.contains("Manual dashboard approval")
+
+        // Step 2c (BLOCKED): Wrong confirm_token rejected.
+        let _ = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"name":"set_manual_approval","arguments":{"require_manual_approval":false}}}"#,
+        )
+        let blocked_tok = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"name":"confirm_start_print","arguments":{"job_id":"job-mcp-1","confirm_token":"deadbeef"}}}"#,
+        )
+        assert blocked_tok.contains("\"isError\":true")
+        assert blocked_tok.contains("confirm_token")
+
+        // Step 2d (ALLOWED): Plate clear + manual approval disabled + valid confirm_token -> starts print!
+        let started_reply = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            "{\"jsonrpc\":\"2.0\",\"id\":37,\"method\":\"tools/call\",\"params\":{\"name\":\"confirm_start_print\",\"arguments\":{\"job_id\":\"job-mcp-1\",\"confirm_token\":\"$token1\"}}}",
+        )
+        assert !started_reply.contains("\"isError\":true")
+        assert started_reply.contains("\"status\":\"printing\"")
+        let cmds = hub.drain_commands()
+        assert cmds.len() == 1
+        assert cmds[0] is .StartPrint
+        // Plate automatically marked dirty after starting.
+        let safety_after = st.get_safety()?
+        assert !safety_after.plate_clear
+    }
+}
+
+test "tools/call get_camera_snapshot returns base64 JPEG image block via http.Client.Stub" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        http.Client.Stub(.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-mcp-cam-")?
+        defer tmp.close() ?? ()
+        let cfg = core.AppConfig {
+            data_dir: tmp.path().clone()
+            go2rtc_url: "http://127.0.0.1:1984"
+            mock_printer: true
+        }
+        let st = store.Store.open(cfg.data_dir)?
+        defer st.release()
+        let hub = printer.PrinterHub.new()
+        defer hub.release()
+
+        let fake_jpeg: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8, 0x10u8, 0x4Au8, 0x46u8, 0xFFu8, 0xD9u8]
+        let expected_b64 = std.enc.base64_str(fake_jpeg.view_of(), std.enc.Base64.Standard)
+        http.ClientStubCtrl.on_bytes(
+            .Get,
+            http.StubMatch.Exact { path: "/api/frame.jpeg" },
+            200,
+            move fake_jpeg,
+        )
+
+        let session = make_test_session()?
+        init_legacy_session(mut session)
+
+        let snap_r = feed_and_dispatch(
+            cfg,
+            st,
+            hub,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"get_camera_snapshot","arguments":{}}}"#,
+        )
+        assert !snap_r.contains("\"isError\":true")
+        assert snap_r.contains("\"type\":\"image\"")
+        assert snap_r.contains("\"mimeType\":\"image/jpeg\"")
+        assert snap_r.contains(expected_b64)
+    }
+}
+
+test "McpBridge.handle_http end-to-end initialize, tools/list, tools/call, Origin check, and push_event" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        http.Client.Stub(.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-mcp-http-")?
+        defer tmp.close() ?? ()
+        let cfg = core.AppConfig { data_dir: tmp.path().clone(), mock_printer: true }
+        let st = store.Store.open(cfg.data_dir)?
+        defer st.release()
+        let hub = printer.PrinterHub.new()
+        defer hub.release()
+
+        seed_ams_state(hub)
+
+        let bridge = McpBridge.new(cfg, st, hub)
+        defer bridge.release()
+
+        assert is_mcp_route(RT_MCP_POST)
+        assert is_mcp_route(RT_MCP_GET)
+        assert is_mcp_route(RT_MCP_DELETE)
+        assert !is_mcp_route(1)
+
+        provide { TestMcpExchange(bridge) } {
+            let srv = http.TestServer.new()?
+
+            // 1. Disallowed external Origin is rejected with 403.
+            let evil_req = http.TestReq.post("/mcp")
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("Origin", "https://evil.example.com")
+                .body_json(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"evil","version":"1.0"}}}"#)
+            let evil_res = srv.call(evil_req)
+            assert evil_res.status == 403
+
+            // 2. Tailscale *.ts.net Origin + Host is allowed for initialize -> mints Mcp-Session-Id.
+            let init_req = http.TestReq.post("/mcp")
+                .host("x1c-host.tail1234.ts.net:8420")
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("Origin", "https://agent.tail1234.ts.net")
+                .body_json(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t3-code","version":"1.0"}}}"#)
+            let init_res = srv.call(init_req)
+            assert init_res.status == 200
+            let init_body = init_res.body_text()?
+            assert init_body.contains("\"bloodprint\"")
+            let sid: str = match init_res.header("Mcp-Session-Id") {
+                .Some(v) => v.to_owned()
+                .None => ""
+            }
+            assert !sid.is_empty()
+
+            // 3. Send notifications/initialized -> 202 Accepted.
+            let ready_req = http.TestReq.post("/mcp")
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("Mcp-Session-Id", sid)
+                .body_json(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            let ready_res = srv.call(ready_req)
+            assert ready_res.status == 202
+
+            // 4. Call tools/list over HTTP.
+            let list_req = http.TestReq.post("/mcp")
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("Mcp-Session-Id", sid)
+                .body_json(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            let list_res = srv.call(list_req)
+            assert list_res.status == 200
+            let list_body = list_res.body_text()?
+            assert list_body.contains("\"get_status\"")
+            assert list_body.contains("\"confirm_start_print\"")
+
+            // 5. Call tools/call (get_ams) over HTTP.
+            let call_req = http.TestReq.post("/mcp")
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("Mcp-Session-Id", sid)
+                .body_json(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_ams","arguments":{}}}"#)
+            let call_res = srv.call(call_req)
+            assert call_res.status == 200
+            let call_body = call_res.body_text()?
+            assert call_body.contains("Bambu PLA Basic")
+
+            // 6. push_event queues resource update notifications delivered over GET /mcp SSE.
+            bridge.push_event(core.PrintEvent {
+                seq: 1
+                kind: "safety.plate_changed"
+                ts_ms: 1700000001000
+                summary: "Plate cleared"
+                payload_json: "{}"
+            })
+            let sse_req = http.TestReq.get("/mcp")
+                .header("Accept", "text/event-stream")
+                .header("Mcp-Session-Id", sid)
+            let sse_res = srv.call(sse_req)
+            assert sse_res.status == 200
+            let sse_ct = sse_res.content_type() ?? ""
+            assert sse_ct.contains("text/event-stream")
+            let sse_body = sse_res.body_text()?
+            assert sse_body.contains("notifications/resources/updated")
+            assert sse_body.contains("printer://safety")
+
+            // 7. DELETE /mcp terminates the session -> 204 No Content.
+            let del_req = http.TestReq.delete("/mcp")
+                .header("Mcp-Session-Id", sid)
+            let del_res = srv.call(del_req)
+            assert del_res.status == 204
+        }
+    }
+}
+
+test "McpBridge.handle_http supports modern 2026-07-28 server/discover, tools/call, and list_jobs/get_events" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        http.Client.Stub(.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-mcp-modern-")?
+        defer tmp.close() ?? ()
+        let cfg = core.AppConfig { data_dir: tmp.path().clone(), mock_printer: true }
+        let st = store.Store.open(cfg.data_dir)?
+        defer st.release()
+        let hub = printer.PrinterHub.new()
+        defer hub.release()
+
+        seed_ams_state(hub)
+        st.save_job(core.PrintJob {
+            id: "job-mod-1"
+            name: "benchy.3mf"
+            status: "sliced"
+            filament_type: "PLA"
+        })?
+        let _ = st.append_event("job.updated", "Sliced benchy", "{}", 1700000002000)?
+
+        let bridge = McpBridge.new(cfg, st, hub)
+        defer bridge.release()
+
+        provide { TestMcpExchange(bridge) } {
+            let srv = http.TestServer.new()?
+
+            // Stateless 2026-07-28 server/discover over Tailscale CGNAT IPv4 host.
+            let disc_req = http.TestReq.post("/mcp")
+                .host("100.100.10.5:8420")
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", "2026-07-28")
+                .body_json(r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#)
+            let disc_res = srv.call(disc_req)
+            assert disc_res.status == 200
+            let disc_body = disc_res.body_text()?
+            assert disc_body.contains("\"bloodprint\"")
+            assert disc_body.contains("\"supportedVersions\"")
+
+            // Stateless 2026-07-28 tools/call list_jobs & get_events & list_profiles.
+            let jobs_req = http.TestReq.post("/mcp")
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", "2026-07-28")
+                .body_json(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_jobs","arguments":{"limit":10},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#)
+            let jobs_res = srv.call(jobs_req)
+            assert jobs_res.status == 200
+            let jobs_body = jobs_res.body_text()?
+            assert jobs_body.contains("job-mod-1")
+
+            let ev_req = http.TestReq.post("/mcp")
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", "2026-07-28")
+                .body_json(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_events","arguments":{"after_seq":0,"limit":10},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#)
+            let ev_res = srv.call(ev_req)
+            assert ev_res.status == 200
+            let ev_body = ev_res.body_text()?
+            assert ev_body.contains("Sliced benchy")
+
+            let prof_req = http.TestReq.post("/mcp")
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", "2026-07-28")
+                .body_json(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_profiles","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#)
+            let prof_res = srv.call(prof_req)
+            assert prof_res.status == 200
+            let prof_body = prof_res.body_text()?
+            assert prof_body.contains("Bambu Lab X1 Carbon")
+        }
+    }
+}

@@ -1,0 +1,1158 @@
+namespace mcp_server
+
+pub const RESOURCE_STATUS: str = "printer://status"
+pub const RESOURCE_AMS: str = "printer://ams"
+pub const RESOURCE_SAFETY: str = "printer://safety"
+pub const RESOURCE_EVENTS_RECENT: str = "printer://events/recent"
+
+@derive(std.Json)
+priv struct StatusOutput {
+    pub printer: core.PrinterState = core.PrinterState {}
+    pub safety: core.SafetyState = core.SafetyState {}
+    pub config: core.PrinterConfigPublic = core.PrinterConfigPublic {}
+    pub camera: slicer.CameraUrls = slicer.CameraUrls {}
+    pub mock_printer: bool = false
+}
+
+@derive(std.Json)
+priv struct AmsOutput {
+    pub active_tray: i64 = -1
+    pub units: Vec<core.AmsUnit> = []
+    pub external_spool: Option<core.AmsTray> = .None
+}
+
+@derive(std.Json)
+priv struct JobsOutput {
+    pub jobs: Vec<core.PrintJob> = []
+    pub count: u64 = 0
+}
+
+@derive(std.Json)
+priv struct EventsOutput {
+    pub events: Vec<core.PrintEvent> = []
+    pub count: u64 = 0
+}
+
+@derive(std.Json)
+priv struct ActionOutput {
+    pub ok: bool = true
+    pub action: str = ""
+}
+
+@derive(std.Json)
+priv struct WebhooksListOutput {
+    pub webhooks: Vec<core.WebhookSub> = []
+    pub count: u64 = 0
+}
+
+@derive(std.Json)
+priv struct WebhookDeleteOutput {
+    pub id: str = ""
+    pub deleted: bool = false
+}
+
+@derive(std.Json)
+priv struct CameraSnapshotArgs {
+    pub stream_name: Option<str> = .None
+}
+
+@derive(std.Json, Copy)
+priv struct ListJobsArgs {
+    pub limit: Option<u64> = .None
+}
+
+@derive(std.Json, Copy)
+priv struct GetEventsArgs {
+    pub after_seq: Option<u64> = .None
+    pub limit: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct SetPlateClearArgs {
+    pub clear: bool
+    pub note: Option<str> = .None
+}
+
+@derive(std.Json, Copy)
+priv struct SetManualApprovalArgs {
+    pub require_manual_approval: bool
+}
+
+@derive(std.Json)
+priv struct SliceModelArgs {
+    pub input_path: str
+    pub printer_profile: Option<str> = .None
+    pub process_profile: Option<str> = .None
+    pub filament_profile: Option<str> = .None
+    pub layer_height: Option<f64> = .None
+    pub infill_pct: Option<u64> = .None
+    pub supports: Option<bool> = .None
+    pub brim: Option<bool> = .None
+    pub name: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct PreparePrintArgs {
+    pub job_id: str
+    pub ams_slot: Option<u64> = .None
+    pub bed_leveling: Option<bool> = .None
+    pub flow_cali: Option<bool> = .None
+    pub timelapse: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct ConfirmStartPrintArgs {
+    pub job_id: str
+    pub confirm_token: str
+    pub force_plate_override: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct PrinterControlArgs {
+    pub action: str
+    pub level: Option<u64> = .None
+    pub nozzle: Option<u64> = .None
+    pub bed: Option<u64> = .None
+    pub slot: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct ManageWebhooksArgs {
+    pub action: str
+    pub id: Option<str> = .None
+    pub url: Option<str> = .None
+    pub events: Option<Vec<str>> = .None
+    pub secret: Option<str> = .None
+}
+
+pub fn is_known_resource_uri(uri: str) -> bool {
+    uri == RESOURCE_STATUS
+        || uri == RESOURCE_AMS
+        || uri == RESOURCE_SAFETY
+        || uri == RESOURCE_EVENTS_RECENT
+}
+
+pub fn affected_resources_for_event(ev: core.PrintEvent) -> Vec<str> {
+    let out: Vec<str> = [RESOURCE_EVENTS_RECENT.clone()]
+    if ev.kind.starts_with("safety.") {
+        out.push(RESOURCE_SAFETY.clone())
+        out.push(RESOURCE_STATUS.clone())
+    } else if ev.kind.starts_with("ams.") {
+        out.push(RESOURCE_AMS.clone())
+        out.push(RESOURCE_STATUS.clone())
+    } else if ev.kind.starts_with("printer.")
+        || ev.kind.starts_with("print.")
+        || ev.kind.starts_with("hms.")
+        || ev.kind.starts_with("job.")
+    {
+        out.push(RESOURCE_STATUS.clone())
+    }
+    out
+}
+
+pub fn build_session_config() -> mcp.Session.Config {
+    let base = mcp.Session.Config.new("bloodprint", core.version())
+    mcp.Session.Config {
+        instructions: .Some(
+            "Bloodprint Bambu Lab X1C 3D printing service. Inspect live printer state with get_status, get_ams, and get_camera_snapshot. Starting a print is a strict 2-step flow: call prepare_print first to inspect AMS match, safety blockers, and thumbnail, verify the build plate is clear, then call confirm_start_print with the single-use confirm_token.",
+        ),
+        resource_changes: .Notify,
+        modern_subscriptions: true,
+        resource_subscriptions: true,
+        logging: .Enabled { initial: .Info },
+        unhandled_requests: .Forward,
+        ..base
+    }
+}
+
+priv fn make_tool(
+    name: str,
+    description: str,
+    schema_json: str,
+    read_only: bool = false,
+    destructive: bool = false,
+    idempotent: bool = false,
+) -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse(schema_json)?
+    let ann = mcp.Tool.Annotations {
+        read_only_hint: .Some(read_only),
+        destructive_hint: .Some(destructive),
+        idempotent_hint: .Some(idempotent),
+        open_world_hint: .Some(false),
+    }
+    mcp.Tool.new(name.clone(), description.clone(), move schema)
+        .with_annotations(move ann)
+}
+
+pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = [
+        make_tool(
+            "get_status",
+            "Get live Bambu Lab X1C printer telemetry, build plate safety state, public printer configuration (access_code redacted), and camera stream URLs.",
+            r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+            true,
+            false,
+            true,
+        )?,
+        make_tool(
+            "get_ams",
+            "Get loaded AMS filament units, trays, active tray index, and external spool information.",
+            r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+            true,
+            false,
+            true,
+        )?,
+        make_tool(
+            "get_camera_snapshot",
+            "Fetch a live JPEG snapshot from the X1C chamber camera via go2rtc and return it as a base64 image/jpeg content block for visual inspection of the build plate or active print.",
+            r#"{"type":"object","properties":{"stream_name":{"type":"string","description":"Optional go2rtc stream name override (defaults to configured camera_stream_name or 'x1c')."}},"additionalProperties":false}"#,
+            true,
+            false,
+            false,
+        )?,
+        make_tool(
+            "list_profiles",
+            "List available OrcaSlicer printer, process, and filament profiles.",
+            r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+            true,
+            false,
+            true,
+        )?,
+        make_tool(
+            "list_jobs",
+            "List saved print jobs ordered by most recently updated.",
+            r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":500,"default":20,"description":"Maximum number of jobs to return (default 20)."}},"additionalProperties":false}"#,
+            true,
+            false,
+            true,
+        )?,
+        make_tool(
+            "get_events",
+            "Replay recorded printer, safety, and print job events after a sequence cursor.",
+            r#"{"type":"object","properties":{"after_seq":{"type":"integer","minimum":0,"default":0,"description":"Return events with seq strictly greater than this cursor."},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":50,"description":"Maximum number of events to return (default 50)."}},"additionalProperties":false}"#,
+            true,
+            false,
+            true,
+        )?,
+        make_tool(
+            "set_plate_clear",
+            "Update build plate clearance safety state and append a safety.plate_changed event.",
+            r#"{"type":"object","properties":{"clear":{"type":"boolean","description":"True if the build plate is visually confirmed clear and ready for a new print."},"note":{"type":"string","description":"Optional note describing the plate verification or status."}},"required":["clear"],"additionalProperties":false}"#,
+            false,
+            false,
+            true,
+        )?,
+        make_tool(
+            "set_manual_approval",
+            "Toggle whether manual human dashboard approval is required before prints can start.",
+            r#"{"type":"object","properties":{"require_manual_approval":{"type":"boolean","description":"True to require human dashboard approval before starting prints."}},"required":["require_manual_approval"],"additionalProperties":false}"#,
+            false,
+            false,
+            true,
+        )?,
+        make_tool(
+            "slice_model",
+            "Slice a 3D model (.stl or .3mf) via OrcaSlicer, save a PrintJob in the store, append a job.updated event, and return the PrintJob JSON.",
+            r#"{"type":"object","properties":{"input_path":{"type":"string","description":"Path to the input .stl or .3mf model file."},"printer_profile":{"type":"string","description":"OrcaSlicer printer profile name."},"process_profile":{"type":"string","description":"OrcaSlicer process profile name."},"filament_profile":{"type":"string","description":"OrcaSlicer filament profile name."},"layer_height":{"type":"number","description":"Optional layer height override in mm."},"infill_pct":{"type":"integer","minimum":0,"maximum":100,"description":"Optional sparse infill percentage."},"supports":{"type":"boolean","description":"Enable support structures (default false)."},"brim":{"type":"boolean","description":"Enable outer brim (default false)."},"name":{"type":"string","description":"Optional friendly job name."}},"required":["input_path"],"additionalProperties":false}"#,
+            false,
+            false,
+            false,
+        )?,
+        make_tool(
+            "prepare_print",
+            "Step 1 of 2-step print start confirmation. Matches AMS filament, checks build plate safety and approval blockers, mints a single-use confirm_token, and returns PreparePrintSummary JSON (plus plate thumbnail image if available on disk).",
+            r#"{"type":"object","properties":{"job_id":{"type":"string","description":"ID of the sliced print job to prepare."},"ams_slot":{"type":"integer","minimum":0,"maximum":254,"description":"Optional preferred AMS slot index (0-15) or 254 for external spool."},"bed_leveling":{"type":"boolean","default":true,"description":"Enable automatic bed leveling before printing."},"flow_cali":{"type":"boolean","default":false,"description":"Enable flow dynamics calibration."},"timelapse":{"type":"boolean","default":false,"description":"Enable timelapse recording."}},"required":["job_id"],"additionalProperties":false}"#,
+            false,
+            false,
+            false,
+        )?,
+        make_tool(
+            "confirm_start_print",
+            "Step 2 of 2-step print start confirmation. Validates confirm_token, build plate clearance, and manual approval gate (strictly enforced for MCP agents), uploads 3MF, and starts printing.",
+            r#"{"type":"object","properties":{"job_id":{"type":"string","description":"ID of the prepared print job."},"confirm_token":{"type":"string","description":"Single-use confirmation token minted by prepare_print."},"force_plate_override":{"type":"boolean","default":false,"description":"If true, overrides the build plate clear check (default false)."}},"required":["job_id","confirm_token"],"additionalProperties":false}"#,
+            false,
+            true,
+            false,
+        )?,
+        make_tool(
+            "printer_control",
+            "Send a live control command to the printer: pause, resume, stop, light_on, light_off, set_speed, set_temp, ams_load, or ams_unload.",
+            r#"{"type":"object","properties":{"action":{"type":"string","enum":["pause","resume","stop","light_on","light_off","set_speed","set_temp","ams_load","ams_unload"],"description":"Control action to send to the printer."},"level":{"type":"integer","minimum":1,"maximum":4,"description":"Speed level for set_speed (1=silent, 2=standard, 3=sport, 4=ludicrous)."},"nozzle":{"type":"integer","minimum":0,"maximum":320,"description":"Target nozzle temperature in Celsius for set_temp."},"bed":{"type":"integer","minimum":0,"maximum":120,"description":"Target bed temperature in Celsius for set_temp."},"slot":{"type":"integer","minimum":0,"maximum":15,"description":"AMS tray slot index for ams_load."}},"required":["action"],"additionalProperties":false}"#,
+            false,
+            true,
+            false,
+        )?,
+        make_tool(
+            "manage_webhooks",
+            "List, add, or delete outbound webhook subscriptions. Webhook secrets are always redacted in responses.",
+            r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","add","delete"],"description":"Webhook management action."},"id":{"type":"string","description":"Webhook ID (required for delete)."},"url":{"type":"string","description":"Target http:// or https:// webhook URL (required for add)."},"events":{"type":"array","items":{"type":"string"},"description":"Optional event kinds filter for add (empty matches all events)."},"secret":{"type":"string","description":"Optional HMAC signing secret for add (never returned in responses)."}},"required":["action"],"additionalProperties":false}"#,
+            false,
+            false,
+            false,
+        )?,
+    ]
+
+    let resources: Vec<mcp.Resource> = [
+        mcp.Resource {
+            uri: RESOURCE_STATUS.clone(),
+            name: "printer_status",
+            title: .Some("Printer Status"),
+            description: .Some("Live printer state, safety state, public config, and camera URLs"),
+            mime_type: .Some("application/json"),
+        },
+        mcp.Resource {
+            uri: RESOURCE_AMS.clone(),
+            name: "printer_ams",
+            title: .Some("AMS Filaments"),
+            description: .Some("Loaded AMS units, active tray, and external spool"),
+            mime_type: .Some("application/json"),
+        },
+        mcp.Resource {
+            uri: RESOURCE_SAFETY.clone(),
+            name: "printer_safety",
+            title: .Some("Safety State"),
+            description: .Some("Build plate clearance and manual approval safety state"),
+            mime_type: .Some("application/json"),
+        },
+        mcp.Resource {
+            uri: RESOURCE_EVENTS_RECENT.clone(),
+            name: "recent_events",
+            title: .Some("Recent Events"),
+            description: .Some("Most recent 50 printer, safety, and print job events"),
+            mime_type: .Some("application/json"),
+        },
+    ]
+
+    mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: move tools,
+        resources: .Static { items: move resources },
+    })?
+}
+
+priv fn structured_ok<T: std.Json>(value: T) -> mcp.Tool.Result {
+    mcp.Tool.Result.structured<T>(value) catch {
+        mcp.Error { .. } => mcp.Tool.Result.text(std.json.encode<T>(value))
+    }
+}
+
+priv fn load_public_config(
+    st: store.Store,
+) -> core.PrinterConfigPublic needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto } {
+    let maybe_cfg = try {
+        st.load_printer_config()?
+    } catch {
+        store.StoreError { .. } => .None
+    }
+    match maybe_cfg {
+        .Some(c) => core.config_public(c)
+        .None => core.PrinterConfigPublic {}
+    }
+}
+
+priv fn stream_name_for(pub_cfg: core.PrinterConfigPublic) -> str {
+    if pub_cfg.camera_stream_name.trim().is_empty() {
+        "x1c"
+    } else {
+        pub_cfg.camera_stream_name.trim()
+    }
+}
+
+priv fn build_status_output(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+) -> StatusOutput needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto } {
+    let state = hub.state()
+    let safety = try {
+        st.get_safety()?
+    } catch {
+        store.StoreError { .. } => core.SafetyState {}
+    }
+    let pub_cfg = load_public_config(st)
+    let cam = slicer.camera_urls(cfg.go2rtc_url, stream_name_for(pub_cfg))
+    StatusOutput {
+        printer: state
+        safety: safety
+        config: pub_cfg
+        camera: cam
+        mock_printer: cfg.mock_printer
+    }
+}
+
+priv fn build_ams_output(hub: printer.PrinterHub) -> AmsOutput {
+    let s = hub.state()
+    AmsOutput {
+        active_tray: s.ams_active_tray
+        units: s.ams_units
+        external_spool: s.external_spool
+    }
+}
+
+priv fn redact_webhook(sub: core.WebhookSub) -> core.WebhookSub {
+    core.WebhookSub {
+        id: sub.id.clone()
+        url: sub.url.clone()
+        events: sub.events.clone()
+        secret: ""
+        enabled: sub.enabled
+        created_ms: sub.created_ms
+    }
+}
+
+priv fn fetch_recent_events(
+    st: store.Store,
+    max_count: u64,
+) -> Vec<core.PrintEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { store.StoreError } {
+    let all: Vec<core.PrintEvent> = []
+    let cursor: u64 = 0
+    let page_size: u64 = 500
+    loop {
+        let batch = st.list_events_after(cursor, page_size)?
+        let batch_len = batch.len()
+        if batch_len == 0 {
+            break
+        }
+        cursor = batch[batch_len - 1].seq
+        for ev in move batch {
+            all.push(move ev)
+        }
+        if batch_len < page_size {
+            break
+        }
+    }
+    if all.len() <= max_count {
+        return all
+    }
+    let start = all.len() - max_count
+    all.slice(start, all.len())
+}
+
+priv fn handle_tool_camera_snapshot(
+    cfg: core.AppConfig,
+    st: store.Store,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto, http.Client } {
+    let args = call.decode<CameraSnapshotArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    let stream_name = match args.stream_name {
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() {
+                stream_name_for(load_public_config(st))
+            } else {
+                trimmed
+            }
+        }
+        .None => stream_name_for(load_public_config(st))
+    }
+    let jpeg = slicer.fetch_camera_snapshot(cfg.go2rtc_url, stream_name) catch {
+        slicer.SlicerError { message } => {
+            return mcp.Tool.Result.error("Camera snapshot unavailable: $message")
+        }
+    }
+    let encoded = std.enc.base64_str(jpeg.view_of(), std.enc.Base64.Standard)
+    mcp.Tool.Result {
+        content: [
+            mcp.Content.Image {
+                data_base64: move encoded,
+                mime_type: "image/jpeg",
+            }
+        ],
+        status: .Ok,
+    }
+}
+
+priv fn handle_tool_list_jobs(
+    st: store.Store,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let args = call.decode<ListJobsArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    let limit = std.num.clamp(args.limit ?? 20, 1, 500)
+    let jobs = st.list_jobs(limit) catch {
+        store.StoreError { message } => return mcp.Tool.Result.error("Failed to list jobs: $message")
+    }
+    let count = jobs.len()
+    structured_ok(JobsOutput { jobs: move jobs, count })
+}
+
+priv fn handle_tool_get_events(
+    st: store.Store,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let args = call.decode<GetEventsArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    let after_seq = args.after_seq ?? 0
+    let limit = std.num.clamp(args.limit ?? 50, 1, 1000)
+    let events = st.list_events_after(after_seq, limit) catch {
+        store.StoreError { message } => return mcp.Tool.Result.error("Failed to read events: $message")
+    }
+    let count = events.len()
+    structured_ok(EventsOutput { events: move events, count })
+}
+
+priv fn handle_tool_set_plate_clear(
+    st: store.Store,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let args = call.decode<SetPlateClearArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    let note = match args.note {
+        .Some(n) => {
+            if n.trim().is_empty() {
+                if args.clear { "Marked clear" } else { "Marked dirty" }
+            } else {
+                n.clone()
+            }
+        }
+        .None => if args.clear { "Marked clear" } else { "Marked dirty" }
+    }
+    let ts = server.now_ms()
+    let updated = st.set_plate_clear(args.clear, note, ts) catch {
+        store.StoreError { message } => {
+            return mcp.Tool.Result.error("Failed to update build plate state: $message")
+        }
+    }
+    let _ = try {
+        let _ev = st.append_event(
+            "safety.plate_changed",
+            "Build plate clear=${updated.plate_clear}: ${updated.plate_note}",
+            std.json.encode(updated),
+            ts,
+        )?
+        true
+    } catch {
+        store.StoreError { .. } => false
+    }
+    structured_ok(updated)
+}
+
+priv fn handle_tool_set_manual_approval(
+    st: store.Store,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let args = call.decode<SetManualApprovalArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    let ts = server.now_ms()
+    let updated = st.set_manual_approval(args.require_manual_approval) catch {
+        store.StoreError { message } => {
+            return mcp.Tool.Result.error("Failed to update manual approval setting: $message")
+        }
+    }
+    let _ = try {
+        let _ev = st.append_event(
+            "safety.updated",
+            "Manual approval=${updated.require_manual_approval}",
+            std.json.encode(updated),
+            ts,
+        )?
+        true
+    } catch {
+        store.StoreError { .. } => false
+    }
+    structured_ok(updated)
+}
+
+priv fn handle_tool_slice_model(
+    cfg: core.AppConfig,
+    st: store.Store,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+    let args = call.decode<SliceModelArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    let input_path = args.input_path.trim()
+    if input_path.is_empty() {
+        return mcp.Tool.Result.error("input_path is required")
+    }
+
+    let defaults = core.SliceOptions {}
+    let opts = core.SliceOptions {
+        printer_profile: match args.printer_profile {
+            .Some(v) => if v.trim().is_empty() { defaults.printer_profile } else { v.trim() }
+            .None => defaults.printer_profile
+        },
+        process_profile: match args.process_profile {
+            .Some(v) => if v.trim().is_empty() { defaults.process_profile } else { v.trim() }
+            .None => defaults.process_profile
+        },
+        filament_profile: match args.filament_profile {
+            .Some(v) => if v.trim().is_empty() { defaults.filament_profile } else { v.trim() }
+            .None => defaults.filament_profile
+        },
+        layer_height: args.layer_height,
+        infill_pct: args.infill_pct,
+        supports: args.supports ?? false,
+        brim: args.brim ?? false,
+        plate_type: defaults.plate_type,
+    }
+
+    let out_dir = "${cfg.data_dir}/sliced"
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { .. } => {
+            return mcp.Tool.Result.error("Failed to create sliced output directory: $out_dir")
+        }
+    }
+
+    let res = slicer.slice_model(cfg, input_path, out_dir, opts) catch {
+        slicer.SlicerError { message } => {
+            return mcp.Tool.Result.error("Slicing failed: $message")
+        }
+    }
+
+    let job_id = if !res.id.is_empty() {
+        res.id.clone()
+    } else {
+        server.random_hex(8) catch {
+            server.ServerError { message } => return mcp.Tool.Result.error(message)
+        }
+    }
+
+    let job_name = match args.name {
+        .Some(n) => {
+            let trimmed = n.trim()
+            if !trimmed.is_empty() {
+                trimmed
+            } else {
+                server.sanitize_filename(input_path) catch {
+                    server.ServerError { .. } => job_id.clone()
+                }
+            }
+        }
+        .None => server.sanitize_filename(input_path) catch {
+            server.ServerError { .. } => job_id.clone()
+        }
+    }
+
+    let ts = server.now_ms()
+    let job = core.PrintJob {
+        id: job_id.clone()
+        name: job_name
+        status: "sliced"
+        source_path: input_path
+        sliced_3mf_path: res.output_3mf_path.clone()
+        thumbnail_path: res.thumbnail_path.clone()
+        remote_filename: "$job_id.3mf"
+        ams_mapping: []
+        estimated_time_sec: res.estimated_time_sec
+        filament_grams: res.filament_grams
+        filament_type: res.filament_type.clone()
+        confirm_token: ""
+        bed_leveling: true
+        flow_cali: false
+        timelapse: false
+        created_ms: ts
+        updated_ms: ts
+        error: ""
+    }
+
+    st.save_job(job) catch {
+        store.StoreError { message } => return mcp.Tool.Result.error("Failed to save job: $message")
+    }
+
+    let _ = try {
+        let _ev = st.append_event("job.updated", "Sliced job: ${job.name}", std.json.encode(job), ts)?
+        true
+    } catch {
+        store.StoreError { .. } => false
+    }
+
+    structured_ok(job)
+}
+
+priv fn handle_tool_prepare_print(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let args = call.decode<PreparePrintArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    let job_id = args.job_id.trim()
+    if job_id.is_empty() {
+        return mcp.Tool.Result.error("job_id is required")
+    }
+    let bed_leveling = args.bed_leveling ?? true
+    let flow_cali = args.flow_cali ?? false
+    let timelapse = args.timelapse ?? false
+
+    let summary = server.prepare_job(
+        cfg,
+        st,
+        hub,
+        job_id,
+        args.ams_slot,
+        bed_leveling,
+        flow_cali,
+        timelapse,
+    ) catch {
+        server.ServerError { message } => return mcp.Tool.Result.error(message)
+    }
+
+    let result = structured_ok(summary)
+
+    // Attach plate thumbnail PNG/JPEG image block if present on disk.
+    let maybe_job = try {
+        st.get_job(job_id)?
+    } catch {
+        store.StoreError { .. } => .None
+    }
+    if maybe_job is .Some(job) && !job.thumbnail_path.is_empty() {
+        let thumb_res = try std.sys.Fs.read(job.thumbnail_path)
+        if thumb_res is .Ok(bytes) && !bytes.is_empty() {
+            let mime = if job.thumbnail_path.ends_with(".jpg") || job.thumbnail_path.ends_with(".jpeg") {
+                "image/jpeg"
+            } else {
+                "image/png"
+            }
+            let b64 = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+            result.content.push(mcp.Content.Image {
+                data_base64: move b64,
+                mime_type: mime,
+            })
+        }
+    }
+
+    result
+}
+
+priv fn handle_tool_confirm_start_print(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, crypto.Crypto } {
+    let args = call.decode<ConfirmStartPrintArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    let job_id = args.job_id.trim()
+    if job_id.is_empty() {
+        return mcp.Tool.Result.error("job_id is required")
+    }
+    let force_override = args.force_plate_override ?? false
+
+    // Always pass human_approved: false so MCP callers cannot bypass manual approval gate.
+    let started = server.confirm_start_job(
+        cfg,
+        st,
+        hub,
+        job_id,
+        args.confirm_token,
+        force_override,
+        false,
+    ) catch {
+        server.ServerError { message } => return mcp.Tool.Result.error(message)
+    }
+
+    structured_ok(started)
+}
+
+priv fn handle_tool_printer_control(
+    hub: printer.PrinterHub,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result {
+    let args = call.decode<PrinterControlArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    let action = args.action.trim()
+    match action {
+        "pause" => {
+            hub.send_command(core.PrinterCommand.Pause) catch {
+                printer.PrinterError { message } => return mcp.Tool.Result.error(message)
+            }
+        }
+        "resume" => {
+            hub.send_command(core.PrinterCommand.Resume) catch {
+                printer.PrinterError { message } => return mcp.Tool.Result.error(message)
+            }
+        }
+        "stop" => {
+            hub.send_command(core.PrinterCommand.Stop) catch {
+                printer.PrinterError { message } => return mcp.Tool.Result.error(message)
+            }
+        }
+        "light_on" => {
+            hub.send_command(core.PrinterCommand.SetLight { on: true }) catch {
+                printer.PrinterError { message } => return mcp.Tool.Result.error(message)
+            }
+        }
+        "light_off" => {
+            hub.send_command(core.PrinterCommand.SetLight { on: false }) catch {
+                printer.PrinterError { message } => return mcp.Tool.Result.error(message)
+            }
+        }
+        "set_speed" => {
+            let .Some(level) = args.level else {
+                return mcp.Tool.Result.error("level (1-4) is required for set_speed")
+            }
+            if level < 1 || level > 4 {
+                return mcp.Tool.Result.error("Speed level must be between 1 and 4")
+            }
+            hub.send_command(core.PrinterCommand.SetSpeed { level }) catch {
+                printer.PrinterError { message } => return mcp.Tool.Result.error(message)
+            }
+        }
+        "set_temp" => {
+            if args.nozzle is .None && args.bed is .None {
+                return mcp.Tool.Result.error("Provide nozzle and/or bed target temperature for set_temp")
+            }
+            if args.nozzle is .Some(n) && n > 320 {
+                return mcp.Tool.Result.error("Nozzle target temperature must be <= 320C")
+            }
+            if args.bed is .Some(b) && b > 120 {
+                return mcp.Tool.Result.error("Bed target temperature must be <= 120C")
+            }
+            if args.nozzle is .Some(n) {
+                hub.send_command(core.PrinterCommand.SetNozzleTemp { temp: n }) catch {
+                    printer.PrinterError { message } => return mcp.Tool.Result.error(message)
+                }
+            }
+            if args.bed is .Some(b) {
+                hub.send_command(core.PrinterCommand.SetBedTemp { temp: b }) catch {
+                    printer.PrinterError { message } => return mcp.Tool.Result.error(message)
+                }
+            }
+        }
+        "ams_load" => {
+            let .Some(slot) = args.slot else {
+                return mcp.Tool.Result.error("slot is required for ams_load")
+            }
+            hub.send_command(core.PrinterCommand.AmsLoad { slot }) catch {
+                printer.PrinterError { message } => return mcp.Tool.Result.error(message)
+            }
+        }
+        "ams_unload" => {
+            hub.send_command(core.PrinterCommand.AmsUnload) catch {
+                printer.PrinterError { message } => return mcp.Tool.Result.error(message)
+            }
+        }
+        _ => return mcp.Tool.Result.error("Unknown printer_control action: $action")
+    }
+
+    structured_ok(ActionOutput { ok: true, action })
+}
+
+priv fn handle_tool_manage_webhooks(
+    st: store.Store,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let args = call.decode<ManageWebhooksArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    let action = args.action.trim()
+    match action {
+        "list" => {
+            let raw = st.list_webhooks() catch {
+                store.StoreError { message } => {
+                    return mcp.Tool.Result.error("Failed to list webhooks: $message")
+                }
+            }
+            let safe: Vec<core.WebhookSub> = Vec.with_capacity(raw.len())
+            for sub in raw {
+                safe.push(redact_webhook(sub))
+            }
+            let count = safe.len()
+            structured_ok(WebhooksListOutput { webhooks: move safe, count })
+        }
+        "add" => {
+            let raw_url = args.url ?? ""
+            let url = raw_url.trim()
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return mcp.Tool.Result.error("Webhook url must start with http:// or https://")
+            }
+            let id = server.random_hex(8) catch {
+                server.ServerError { message } => return mcp.Tool.Result.error(message)
+            }
+            let sub = core.WebhookSub {
+                id: id
+                url: url
+                events: args.events ?? []
+                secret: args.secret ?? ""
+                enabled: true
+                created_ms: server.now_ms()
+            }
+            st.add_webhook(sub) catch {
+                store.StoreError { message } => {
+                    return mcp.Tool.Result.error("Failed to add webhook: $message")
+                }
+            }
+            structured_ok(redact_webhook(sub))
+        }
+        "delete" => {
+            let raw_id = args.id ?? ""
+            let id = raw_id.trim()
+            if id.is_empty() {
+                return mcp.Tool.Result.error("Webhook id is required for delete")
+            }
+            let deleted = st.delete_webhook(id) catch {
+                store.StoreError { message } => {
+                    return mcp.Tool.Result.error("Failed to delete webhook: $message")
+                }
+            }
+            structured_ok(WebhookDeleteOutput { id, deleted })
+        }
+        _ => mcp.Tool.Result.error("Unknown manage_webhooks action: $action")
+    }
+}
+
+pub fn dispatch_tool_call(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Process,
+    crypto.Crypto,
+    http.Client,
+} {
+    match call.name {
+        "get_status" => structured_ok(build_status_output(cfg, st, hub))
+        "get_ams" => structured_ok(build_ams_output(hub))
+        "get_camera_snapshot" => handle_tool_camera_snapshot(cfg, st, call)
+        "list_profiles" => structured_ok(slicer.list_profiles(cfg))
+        "list_jobs" => handle_tool_list_jobs(st, call)
+        "get_events" => handle_tool_get_events(st, call)
+        "set_plate_clear" => handle_tool_set_plate_clear(st, call)
+        "set_manual_approval" => handle_tool_set_manual_approval(st, call)
+        "slice_model" => handle_tool_slice_model(cfg, st, call)
+        "prepare_print" => handle_tool_prepare_print(cfg, st, hub, call)
+        "confirm_start_print" => handle_tool_confirm_start_print(cfg, st, hub, call)
+        "printer_control" => handle_tool_printer_control(hub, call)
+        "manage_webhooks" => handle_tool_manage_webhooks(st, call)
+        _ => mcp.Tool.Result.error("Unknown tool: ${call.name}")
+    }
+}
+
+pub enum ResourceReadOutcome {
+    Contents { items: Vec<mcp.Resource.Contents> }
+    NotFound { uri: str }
+    Failed { uri: str, message: str }
+}
+
+pub enum SubscribeUriOutcome {
+    Ok { uri: str }
+    InvalidParams
+    NotFound { uri: str }
+}
+
+pub fn dispatch_read_resource(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    uri: str,
+) -> ResourceReadOutcome needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    crypto.Crypto,
+} {
+    match uri {
+        "printer://status" => {
+            let text = std.json.encode(build_status_output(cfg, st, hub))
+            .Contents {
+                items: [mcp.Resource.Contents.Text {
+                    uri: uri.clone(),
+                    mime_type: .Some("application/json"),
+                    text: move text,
+                }],
+            }
+        }
+        "printer://ams" => {
+            let text = std.json.encode(build_ams_output(hub))
+            .Contents {
+                items: [mcp.Resource.Contents.Text {
+                    uri: uri.clone(),
+                    mime_type: .Some("application/json"),
+                    text: move text,
+                }],
+            }
+        }
+        "printer://safety" => {
+            let safety = st.get_safety() catch {
+                store.StoreError { message } => {
+                    return .Failed {
+                        uri: uri.clone(),
+                        message: "Failed to read safety state: $message",
+                    }
+                }
+            }
+            let text = std.json.encode(safety)
+            .Contents {
+                items: [mcp.Resource.Contents.Text {
+                    uri: uri.clone(),
+                    mime_type: .Some("application/json"),
+                    text: move text,
+                }],
+            }
+        }
+        "printer://events/recent" => {
+            let events = fetch_recent_events(st, 50) catch {
+                store.StoreError { message } => {
+                    return .Failed {
+                        uri: uri.clone(),
+                        message: "Failed to read recent events: $message",
+                    }
+                }
+            }
+            let text = std.json.encode(events)
+            .Contents {
+                items: [mcp.Resource.Contents.Text {
+                    uri: uri.clone(),
+                    mime_type: .Some("application/json"),
+                    text: move text,
+                }],
+            }
+        }
+        _ => .NotFound { uri: uri.clone() }
+    }
+}
+
+pub fn honor_subscription_filter(req: mcp.SubscriptionFilter) -> mcp.SubscriptionFilter {
+    let honored_uris: Vec<str> = []
+    for uri in req.resource_subscriptions {
+        if is_known_resource_uri(uri) {
+            honored_uris.push(uri.clone())
+        }
+    }
+    mcp.SubscriptionFilter {
+        tools_list_changed: false,
+        prompts_list_changed: false,
+        resources_list_changed: req.resources_list_changed,
+        resource_subscriptions: move honored_uris,
+        extra: .None,
+    }
+}
+
+pub fn extract_subscribe_uri(params: Option<mcp.JsonObject>) -> SubscribeUriOutcome {
+    let .Some(obj) = params else {
+        return .InvalidParams
+    }
+    let doc = std.json.Doc.parse(obj.as_str()) catch {
+        std.json.Bad { .. } => return .InvalidParams
+    }
+    let .Some(uri_node) = doc.root().get("uri") else {
+        return .InvalidParams
+    }
+    let .Some(uri) = uri_node.as_str() else {
+        return .InvalidParams
+    }
+    if !is_known_resource_uri(uri) {
+        return .NotFound { uri }
+    }
+    .Ok { uri }
+}
+
+pub fn reply_session_method_not_found(mut session: mcp.Session, call_id: mcp.CallId) {
+    let probe = mcp.RawRequest {
+        id: call_id,
+        method: mcp.METHOD_SUBSCRIPTIONS_LISTEN,
+        params: .None,
+        meta: mcp.RequestMetadata {},
+    }
+    if (try mcp.parse_listen_request(probe)) is .Err(rpc_err) {
+        let _ = session.reply_error(call_id, move rpc_err)
+    }
+}
+
+pub fn reply_session_invalid_params(mut session: mcp.Session, call_id: mcp.CallId) {
+    let probe = mcp.RawRequest {
+        id: call_id,
+        method: mcp.METHOD_SUBSCRIPTIONS_LISTEN,
+        params: .None,
+        meta: mcp.RequestMetadata { protocol_version: .Some(mcp.Version.latest()) },
+    }
+    if (try mcp.parse_listen_request(probe)) is .Err(rpc_err) {
+        let _ = session.reply_error(call_id, move rpc_err)
+    }
+}
+
+pub fn handle_session_event(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    mut session: mcp.Session,
+    move event: mcp.Event,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Process,
+    crypto.Crypto,
+    http.Client,
+} {
+    match move event {
+        .CallTool { call } => {
+            let call_id = call.id
+            let res = dispatch_tool_call(cfg, st, hub, call)
+            let _ = session.reply_tool(call_id, move res)
+        }
+        .ReadResource { request } => {
+            match dispatch_read_resource(cfg, st, hub, request.uri) {
+                .Contents { items } => {
+                    let _ = session.reply_resource_contents(request.id, move items) catch {
+                        mcp.Error { .. } => mcp.ReplyStatus.Unknown
+                    }
+                }
+                .NotFound { uri } => {
+                    let _ = session.reply_error(request.id, mcp.resource_not_found(uri))
+                }
+                .Failed { uri, message } => {
+                    let _ = session.reply_error(request.id, mcp.resource_not_found(uri, message))
+                }
+            }
+        }
+        .Request { request } => {
+            match try mcp.parse_listen_request(request) {
+                .Ok(.Some(listen)) => {
+                    let honored = honor_subscription_filter(listen.notifications)
+                    let _ = session.ack_subscription(listen.id, honored) catch {
+                        mcp.Error { .. } => false
+                    }
+                    let _ = session.close_subscription(listen.id)
+                }
+                .Err(rpc_err) => {
+                    let _ = session.reply_error(request.id, move rpc_err)
+                }
+                .Ok(.None) => {
+                    if request.method == "resources/subscribe" || request.method == "resources/unsubscribe" {
+                        match extract_subscribe_uri(request.params) {
+                            .Ok { .. } => {
+                                if (try mcp.JsonObject.parse("{}")) is .Ok(empty_obj) {
+                                    let _ = session.reply_raw(request.id, move empty_obj)
+                                }
+                            }
+                            .InvalidParams => reply_session_invalid_params(mut session, request.id)
+                            .NotFound { uri } => {
+                                let _ = session.reply_error(request.id, mcp.resource_not_found(uri))
+                            }
+                        }
+                    } else {
+                        reply_session_method_not_found(mut session, request.id)
+                    }
+                }
+            }
+        }
+        .ListResources { request } => {
+            let _ = session.reply_resources(request.id, mcp.Page<mcp.Resource> { items: [] })
+        }
+        .ListPrompts { request } => {
+            reply_session_method_not_found(mut session, request.id)
+        }
+        .GetPrompt { request } => {
+            reply_session_method_not_found(mut session, request.id)
+        }
+        .Initialized | .Cancelled | .LogLevelChanged => ()
+    }
+}

@@ -9,18 +9,51 @@ pub const RT_MCP_POST: u32 = 900
 pub const RT_MCP_GET: u32 = 901
 pub const RT_MCP_DELETE: u32 = 902
 
+priv const MAX_QUEUED_NOTIFICATIONS_PER_SESSION: u64 = 64
+
 pub fn is_mcp_route(route_id: u32) -> bool {
     route_id == RT_MCP_POST || route_id == RT_MCP_GET || route_id == RT_MCP_DELETE
+}
+
+priv struct LegacySessionTrack {
+    pub subscribed_uris: std.BTreeSet<str>
+    pub queued_frames: std.VecDeque<Vec<u8>>
 }
 
 priv linear struct BridgeInner {
     pub cfg: core.AppConfig
     pub st: store.Store
     pub hub: printer.PrinterHub
+    pub server: Option<mcp.http.Server>
+    pub conn_streams: std.BTreeMap<u64, u64>
+    pub legacy_sessions: std.BTreeMap<str, LegacySessionTrack>
+    pub recent_notifications: Vec<(str, Vec<u8>)>
+}
+
+priv fn conn_id_key(cid: http.ConnId) -> u64 {
+    (cid.gen.to_u64() << 32) | cid.slot.to_u64()
 }
 
 pub linear struct McpBridge {
     priv inner: std.sync.Shared<std.sync.Mutex<BridgeInner>>
+}
+
+priv fn build_http_server() -> mcp.http.Server fails { mcp.http.Error } {
+    let catalog = build_catalog() catch {
+        mcp.Error { message, .. } => fail mcp.http.Error {
+            kind: .InvalidConfig,
+            message: message,
+        }
+    }
+    let server_cfg = mcp.http.Server.Config {
+        session: build_session_config(),
+        // Tailscale (*.ts.net / 100.64.0.0/10) and loopback Origin/Host policy is enforced
+        // explicitly in McpBridge.handle_http before forwarding into mcp.http.Server.
+        origin: .AllowAny,
+        require_standard_headers: .IfPresent,
+        era: .Dual,
+    }
+    mcp.http.Server.new(move server_cfg, move catalog)?
 }
 
 pub fn McpBridge.new(
@@ -28,11 +61,19 @@ pub fn McpBridge.new(
     st: store.Store,
     hub: printer.PrinterHub,
 ) -> McpBridge {
+    let srv_opt: Option<mcp.http.Server> = match try build_http_server() {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
     McpBridge {
         inner: std.sync.Shared.new_mutex(BridgeInner {
             cfg: cfg.clone()
             st: st.share()
             hub: hub.share()
+            server: move srv_opt
+            conn_streams: std.BTreeMap.new()
+            legacy_sessions: std.BTreeMap.new()
+            recent_notifications: []
         })
     }
 }
@@ -44,22 +85,205 @@ pub fn McpBridge.share(b: McpBridge) -> McpBridge {
 pub fn McpBridge.release(move b: McpBridge) {
     let McpBridge { inner } = move b
     std.sync.Shared.release_mutex_with(move inner) { move inner =>
-        let BridgeInner { cfg: _, st, hub } = move inner
+        let BridgeInner {
+            cfg: _,
+            st,
+            hub,
+            server: _,
+            conn_streams: _,
+            legacy_sessions: _,
+            recent_notifications: _,
+        } = move inner
         store.Store.release(move st)
         printer.PrinterHub.release(move hub)
     }
 }
 
 pub fn McpBridge.register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    b.add(.Post, "/mcp", RT_MCP_POST)?
-    b.add(.Get, "/mcp", RT_MCP_GET)?
-    b.add(.Delete, "/mcp", RT_MCP_DELETE)?
+    mcp.http.register_routes(mut b, "/mcp", RT_MCP_POST, RT_MCP_GET, RT_MCP_DELETE)?
+}
+
+priv fn is_tailscale_cgnat_ipv4(host: str) -> bool {
+    // Tailscale IPs live in 100.64.0.0/10 (100.64.x.x .. 100.127.x.x).
+    if !host.starts_with("100.") {
+        return false
+    }
+    let parts = host.split(".")
+    if parts.len() != 4 {
+        return false
+    }
+    let o1 = std.num.parse_u64(parts[1]) catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    let o2 = std.num.parse_u64(parts[2]) catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    let o3 = std.num.parse_u64(parts[3]) catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    o1 >= 64 && o1 <= 127 && o2 <= 255 && o3 <= 255
+}
+
+priv fn is_allowed_host_name(raw_host: str, bind_host: str) -> bool {
+    let lower = std.text.ascii_lower_str(raw_host.trim())
+    if lower.is_empty() {
+        return false
+    }
+    if lower == "localhost" || lower == "127.0.0.1" || lower == "[::1]" || lower == "::1" {
+        return true
+    }
+    if lower.ends_with(".ts.net") && lower.len() > 7 {
+        return true
+    }
+    if is_tailscale_cgnat_ipv4(lower) {
+        return true
+    }
+    let cfg_bind = std.text.ascii_lower_str(bind_host.trim())
+    if !cfg_bind.is_empty() && cfg_bind != "0.0.0.0" && cfg_bind != "*" && lower == cfg_bind {
+        return true
+    }
+    false
+}
+
+priv fn is_allowed_origin_header(origin_raw: str, bind_host: str) -> bool {
+    let trimmed = origin_raw.trim()
+    if trimmed.is_empty() || trimmed == "null" {
+        return false
+    }
+    let parsed = std.url.parse(trimmed) catch {
+        std.Malformed { .. } => return false
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        return false
+    }
+    if !parsed.userinfo.is_empty() || parsed.host.is_empty() {
+        return false
+    }
+    is_allowed_host_name(parsed.host, bind_host)
+}
+
+priv fn is_allowed_host_header(host_raw: str, bind_host: str) -> bool {
+    let trimmed = host_raw.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let parsed = std.url.parse("http://$trimmed") catch {
+        std.Malformed { .. } => return false
+    }
+    if !parsed.userinfo.is_empty() || parsed.host.is_empty() {
+        return false
+    }
+    is_allowed_host_name(parsed.host, bind_host)
+}
+
+priv fn forbidden_json_response(message: str) -> http.Response {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}}")
+    http.Response.bytes(403, std.bytes.Bytes.into_vec(move out))
+        .with_content_type("application/json")
+}
+
+priv fn encode_resource_updated_notification(uri: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":")
+    std.json.push_str(mut out, uri)
+    out.push_str("}}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ensure_legacy_session(mut inner: BridgeInner, sid: str) {
+    if !inner.legacy_sessions.contains(sid) {
+        inner.legacy_sessions.insert(
+            sid.clone(),
+            LegacySessionTrack {
+                subscribed_uris: std.BTreeSet.new(),
+                queued_frames: std.VecDeque.new<Vec<u8>>(),
+            },
+        )
+    }
+}
+
+priv fn cleanup_closed_streams(mut inner: BridgeInner, closed: [u64]) {
+    if closed.is_empty() {
+        return
+    }
+    let conn_keys = inner.conn_streams.keys_cloned()
+    for i in 0..conn_keys.len() {
+        let cid = conn_keys[i]
+        let matches_closed = match inner.conn_streams.get_view(cid) {
+            .Some(sid) => for j in 0..closed.len() {
+                if closed[j] == sid {
+                    break true
+                }
+            } else {
+                false
+            }
+            .None => false,
+        }
+        if matches_closed {
+            let _ = inner.conn_streams.remove(cid)
+        }
+    }
+}
+
+priv fn finish_and_reply(
+    b: McpBridge,
+    conn_id: u64,
+    move response: mcp.http.Response,
+    extra_sse_frames: Vec<Vec<u8>> = [],
+) -> http.Outcome {
+    let http_resp: http.Response = std.sync.Shared.with_mutex(b.inner, { mut inner =>
+        let _ = inner.conn_streams.remove(conn_id)
+        let srv_opt = std.mem.replace<Option<mcp.http.Server>>(mut inner.server, .None)
+        match move srv_opt {
+            .Some(srv) => {
+                let s = move srv
+                let out_resp = if response.body is .Sse && !extra_sse_frames.is_empty() {
+                    let mcp.http.Response { status, headers, body } = move response
+                    let initial_buf: Vec<u8> = match move body {
+                        .Sse { stream_id, initial } => {
+                            let buf = move initial
+                            let frames = s.take_stream_frames(stream_id)
+                            if !frames.finished {
+                                let _ = s.finish_stream(stream_id)
+                            }
+                            buf.append_move(move frames.bytes)
+                            for raw_json in extra_sse_frames {
+                                if (try mcp.http.format_sse_message(raw_json)) is .Ok(framed) {
+                                    buf.append_move(move framed)
+                                }
+                            }
+                            buf
+                        }
+                        _ => [],
+                    }
+                    let resp_out = http.Response.bytes(status, move initial_buf)
+                        .with_content_type("text/event-stream")
+                    for h in headers {
+                        resp_out = resp_out.with_added_header(h.name, h.value)
+                    }
+                    resp_out
+                } else {
+                    s.finish_http_response(move response)
+                }
+                inner.server = .Some(move s)
+                out_resp
+            }
+            .None => http.Response.text(500, "MCP server not initialized")
+        }
+    })
+    http.Outcome.Reply(move http_resp)
 }
 
 pub fn McpBridge.handle_http(
     b: McpBridge,
-    _meta: http.RequestMeta,
-    mut _req: http.Request,
+    meta: http.RequestMeta,
+    mut req: http.Request,
 ) -> http.Outcome needs {
     std.sys.Fs,
     std.sys.Clock,
@@ -69,27 +293,346 @@ pub fn McpBridge.handle_http(
     crypto.Crypto,
     http.Client,
 } {
-    let _ = b
-    http.Outcome.Reply(http.Response.text(501, "mcp not yet implemented"))
+    // 1. Validate Origin and Host headers against loopback + Tailscale policy before entering mcp.http.Server.
+    let (cfg, st, hub) = std.sync.Shared.with_mutex(b.inner, { inner =>
+        (inner.cfg.clone(), inner.st.share(), inner.hub.share())
+    })
+    defer store.Store.release(move st)
+    defer printer.PrinterHub.release(move hub)
+
+    if req.header("origin") is .Some(origin_val) {
+        if !is_allowed_origin_header(origin_val, cfg.bind_host) {
+            return http.Outcome.Reply(forbidden_json_response(
+                "Forbidden: Origin not permitted (loopback or Tailscale *.ts.net required)",
+            ))
+        }
+    }
+    if req.header("host") is .Some(host_val) {
+        if !is_allowed_host_header(host_val, cfg.bind_host) {
+            return http.Outcome.Reply(forbidden_json_response(
+                "Forbidden: Host not permitted (loopback or Tailscale *.ts.net required)",
+            ))
+        }
+    }
+
+    let is_get = req.method() is .Get
+    let is_delete = req.method() is .Delete
+    let conn_key = conn_id_key(meta.conn_id)
+
+    // 2. Feed request into mcp.http.Server under mutex.
+    let step_res: std.Result<mcp.http.Outcome, http.Response> = std.sync.Shared.with_mutex(b.inner, { mut inner =>
+        let srv_opt = std.mem.replace<Option<mcp.http.Server>>(mut inner.server, .None)
+        match move srv_opt {
+            .None => .Err(http.Response.text(500, "MCP server not initialized")),
+            .Some(srv) => {
+                let s = move srv
+                let out_res: std.Result<mcp.http.Outcome, str> = try {
+                    .Ok(s.handle_http(req)?)
+                } catch {
+                    mcp.http.Error { message, .. } => .Err(message),
+                    std.os.Errno { code } => .Err("OS random error (errno $code)"),
+                }
+                inner.server = .Some(move s)
+                match move out_res {
+                    .Ok(outcome) => {
+                        cleanup_closed_streams(mut inner, outcome.closed_streams.view_of())
+                        if outcome.session_id is .Some(sid) {
+                            if is_delete {
+                                let _ = inner.legacy_sessions.remove(sid)
+                            } else {
+                                ensure_legacy_session(mut inner, sid)
+                            }
+                        }
+                        if outcome.stream_id is .Some(stream_id) {
+                            inner.conn_streams.insert(conn_key, stream_id)
+                        }
+                        .Ok(move outcome)
+                    }
+                    .Err(msg) => .Err(http.Response.text(500, "MCP HTTP error: $msg"))
+                }
+            }
+        }
+    })
+
+    let outcome = match move step_res {
+        .Ok(o) => o,
+        .Err(resp) => return http.Outcome.Reply(move resp),
+    }
+
+    let mcp.http.Outcome { response, event, stream_id, session_id, .. } = move outcome
+
+    // 3. Handle legacy GET SSE poll: drain queued notifications for this session (or send SSE keepalive).
+    if is_get && response.body is .Sse {
+        let queued: Vec<Vec<u8>> = std.sync.Shared.with_mutex(b.inner, { mut inner =>
+            let frames: Vec<Vec<u8>> = []
+            if session_id is .Some(sid) {
+                if inner.legacy_sessions.remove(sid) is .Some(track) {
+                    let t = move track
+                    while !t.queued_frames.is_empty() {
+                        if t.queued_frames.pop_front() is .Some(raw) {
+                            frames.push(move raw)
+                        }
+                    }
+                    inner.legacy_sessions.insert(sid.clone(), move t)
+                }
+            }
+            frames
+        })
+        if queued.is_empty() {
+            // Ensure GET SSE returns a valid keepalive frame before closing.
+            let mcp.http.Response { status, headers, body } = move response
+            let initial_with_ka = match move body {
+                .Sse { stream_id: sid, initial } => {
+                    let buf = move initial
+                    let ka = mcp.http.format_sse_keepalive()
+                    buf.append_move(move ka)
+                    mcp.http.ResponseBody.Sse { stream_id: sid, initial: move buf }
+                }
+                other => other,
+            }
+            return finish_and_reply(
+                b,
+                conn_key,
+                mcp.http.Response { status, headers, body: move initial_with_ka },
+            )
+        }
+        return finish_and_reply(b, conn_key, move response, queued)
+    }
+
+    // 4. Dispatch application-level MCP event WITHOUT holding BridgeInner's mutex.
+    if move event is .Some(ev) && stream_id is .Some(sid) {
+        match move ev {
+            .CallTool { call } => {
+                let tool_result = dispatch_tool_call(cfg, st, hub, call)
+                std.sync.Shared.with_mutex(b.inner, { mut inner =>
+                    if std.mem.replace<Option<mcp.http.Server>>(mut inner.server, .None) is .Some(srv) {
+                        let s = move srv
+                        let _ = s.reply_tool(sid, move tool_result)
+                        inner.server = .Some(move s)
+                    }
+                })
+            }
+            .ReadResource { request } => {
+                let read_res = dispatch_read_resource(cfg, st, hub, request.uri)
+                std.sync.Shared.with_mutex(b.inner, { mut inner =>
+                    if std.mem.replace<Option<mcp.http.Server>>(mut inner.server, .None) is .Some(srv) {
+                        let s = move srv
+                        match move read_res {
+                            .Contents { items } => {
+                                let _ = s.reply_resource_contents(sid, move items) catch {
+                                    mcp.Error { .. } => mcp.ReplyStatus.Unknown
+                                }
+                            }
+                            .NotFound { uri } => {
+                                let _ = s.reply_error(sid, mcp.resource_not_found(uri))
+                            }
+                            .Failed { uri, message } => {
+                                let _ = s.reply_error(sid, mcp.resource_not_found(uri, message))
+                            }
+                        }
+                        inner.server = .Some(move s)
+                    }
+                })
+            }
+            .Request { request } => {
+                match try mcp.parse_listen_request(request) {
+                    .Ok(.Some(listen)) => {
+                        let honored = honor_subscription_filter(listen.notifications)
+                        std.sync.Shared.with_mutex(b.inner, { mut inner =>
+                            // Collect any recent buffered notifications matching this filter.
+                            let matching_uris: Vec<str> = []
+                            for entry in inner.recent_notifications {
+                                if honored.wants_resource(entry.0) {
+                                    matching_uris.push(entry.0.clone())
+                                }
+                            }
+                            if std.mem.replace<Option<mcp.http.Server>>(mut inner.server, .None) is .Some(srv) {
+                                let s = move srv
+                                let _ = s.with_session<()>(sid) { mut sess, call_id =>
+                                    let _ = sess.ack_subscription(call_id, honored.clone()) catch {
+                                        mcp.Error { .. } => false
+                                    }
+                                    for uri in matching_uris {
+                                        let _ = sess.notify_subscription_resource_updated(call_id, uri) catch {
+                                            mcp.Error { .. } => false
+                                        }
+                                    }
+                                    let _ = sess.close_subscription(call_id)
+                                }
+                                inner.server = .Some(move s)
+                            }
+                        })
+                    }
+                    .Err(rpc_err) => {
+                        std.sync.Shared.with_mutex(b.inner, { mut inner =>
+                            if std.mem.replace<Option<mcp.http.Server>>(mut inner.server, .None) is .Some(srv) {
+                                let s = move srv
+                                let _ = s.reply_error(sid, move rpc_err)
+                                inner.server = .Some(move s)
+                            }
+                        })
+                    }
+                    .Ok(.None) => {
+                        if request.method == "resources/subscribe" || request.method == "resources/unsubscribe" {
+                            let is_sub = request.method == "resources/subscribe"
+                            let uri_res = extract_subscribe_uri(request.params)
+                            std.sync.Shared.with_mutex(b.inner, { mut inner =>
+                                if uri_res is .Ok { uri } {
+                                    if session_id is .Some(lsid) {
+                                        ensure_legacy_session(mut inner, lsid)
+                                        if inner.legacy_sessions.remove(lsid) is .Some(track) {
+                                            let t = move track
+                                            if is_sub {
+                                                let _ = t.subscribed_uris.insert(uri.clone())
+                                            } else {
+                                                let _ = t.subscribed_uris.remove(uri)
+                                            }
+                                            inner.legacy_sessions.insert(lsid.clone(), move t)
+                                        }
+                                    }
+                                }
+                                if std.mem.replace<Option<mcp.http.Server>>(mut inner.server, .None) is .Some(srv) {
+                                    let s = move srv
+                                    match move uri_res {
+                                        .Ok { .. } => {
+                                            if (try mcp.JsonObject.parse("{}")) is .Ok(empty_obj) {
+                                                let _ = s.reply_raw(sid, move empty_obj)
+                                            }
+                                        }
+                                        .InvalidParams => {
+                                            let _ = s.with_session<()>(sid) { mut sess, call_id =>
+                                                reply_session_invalid_params(mut sess, call_id)
+                                            }
+                                        }
+                                        .NotFound { uri } => {
+                                            let _ = s.reply_error(sid, mcp.resource_not_found(uri))
+                                        }
+                                    }
+                                    inner.server = .Some(move s)
+                                }
+                            })
+                        } else {
+                            std.sync.Shared.with_mutex(b.inner, { mut inner =>
+                                if std.mem.replace<Option<mcp.http.Server>>(mut inner.server, .None) is .Some(srv) {
+                                    let s = move srv
+                                    let _ = s.with_session<()>(sid) { mut sess, call_id =>
+                                        reply_session_method_not_found(mut sess, call_id)
+                                    }
+                                    inner.server = .Some(move s)
+                                }
+                            })
+                        }
+                    }
+                }
+            }
+            .ListResources { .. } => {
+                std.sync.Shared.with_mutex(b.inner, { mut inner =>
+                    if std.mem.replace<Option<mcp.http.Server>>(mut inner.server, .None) is .Some(srv) {
+                        let s = move srv
+                        let _ = s.reply_resources(sid, mcp.Page<mcp.Resource> { items: [] })
+                        inner.server = .Some(move s)
+                    }
+                })
+            }
+            .ListPrompts { .. } => {
+                std.sync.Shared.with_mutex(b.inner, { mut inner =>
+                    if std.mem.replace<Option<mcp.http.Server>>(mut inner.server, .None) is .Some(srv) {
+                        let s = move srv
+                        let _ = s.with_session<()>(sid) { mut sess, call_id =>
+                            reply_session_method_not_found(mut sess, call_id)
+                        }
+                        inner.server = .Some(move s)
+                    }
+                })
+            }
+            .GetPrompt { .. } => {
+                std.sync.Shared.with_mutex(b.inner, { mut inner =>
+                    if std.mem.replace<Option<mcp.http.Server>>(mut inner.server, .None) is .Some(srv) {
+                        let s = move srv
+                        let _ = s.with_session<()>(sid) { mut sess, call_id =>
+                            reply_session_method_not_found(mut sess, call_id)
+                        }
+                        inner.server = .Some(move s)
+                    }
+                })
+            }
+            .Initialized | .Cancelled | .LogLevelChanged => ()
+        }
+    }
+
+    finish_and_reply(b, conn_key, move response)
 }
 
-pub fn McpBridge.push_event(b: McpBridge, _ev: core.PrintEvent) {
-    let _ = b
+pub fn McpBridge.push_event(b: McpBridge, ev: core.PrintEvent) {
+    let uris = affected_resources_for_event(ev)
+    std.sync.Shared.with_mutex(b.inner, { mut inner =>
+        for uri in uris {
+            let notif_bytes = encode_resource_updated_notification(uri)
+
+            // Keep bounded recent notifications for modern subscriptions/listen callers.
+            if inner.recent_notifications.len() >= MAX_QUEUED_NOTIFICATIONS_PER_SESSION {
+                let tail = inner.recent_notifications.slice(1, inner.recent_notifications.len())
+                inner.recent_notifications = move tail
+            }
+            inner.recent_notifications.push((uri.clone(), notif_bytes.clone()))
+
+            // Queue resource-updated notifications for active legacy sessions subscribed to this URI
+            // (or all active legacy sessions if they haven't filtered subscriptions).
+            let session_ids = inner.legacy_sessions.keys_cloned()
+            for i in 0..session_ids.len() {
+                let sid = session_ids[i]
+                if inner.legacy_sessions.remove(sid) is .Some(track) {
+                    let t = move track
+                    let wants = t.subscribed_uris.is_empty() || t.subscribed_uris.contains(uri)
+                    if wants {
+                        if t.queued_frames.len() >= MAX_QUEUED_NOTIFICATIONS_PER_SESSION {
+                            let _ = t.queued_frames.pop_front()
+                        }
+                        t.queued_frames.push_back(notif_bytes.clone())
+                    }
+                    inner.legacy_sessions.insert(sid.clone(), move t)
+                }
+            }
+        }
+    })
 }
 
-pub fn McpBridge.on_disconnect(b: McpBridge, _conn_id: u64) {
-    let _ = b
+pub fn McpBridge.on_disconnect(b: McpBridge, conn_id: u64) {
+    std.sync.Shared.with_mutex(b.inner, { mut inner =>
+        if inner.conn_streams.remove(conn_id) is .Some(stream_id) {
+            if std.mem.replace<Option<mcp.http.Server>>(mut inner.server, .None) is .Some(srv) {
+                let s = move srv
+                let _ = s.disconnect(stream_id)
+                inner.server = .Some(move s)
+            }
+        }
+    })
 }
 
 pub fn serve_stdio(
-    _cfg: core.AppConfig,
-    _st: store.Store,
-    _hub: printer.PrinterHub,
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
 ) needs {
     std.sys.Host,
     std.tasks.Tasks,
     crypto.Crypto,
     http.Client,
 } fails { McpError } {
-    fail McpError { message: "mcp stdio not yet implemented" }
+    let catalog = build_catalog() catch {
+        mcp.Error { message, .. } => fail McpError { message: "Failed to build MCP catalog: $message" }
+    }
+    let session = mcp.Session.new(build_session_config(), move catalog) catch {
+        mcp.Error { message, .. } => fail McpError { message: "Failed to create MCP session: $message" }
+    }
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let next_ev = runner.next(mut session) catch {
+            mcp.stdio.Error { message, .. } => fail McpError { message: "MCP stdio transport error: $message" }
+        }
+        let .Some(event) = move next_ev else {
+            break
+        }
+        handle_session_event(cfg, st, hub, mut session, move event)
+    }
 }
