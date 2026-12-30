@@ -36,8 +36,19 @@ To override the OrcaSlicer release version or AppImage URL:
 
 ```sh
 docker compose build \
-  --build-arg ORCA_VERSION=2.3.0 \
+  --build-arg ORCA_VERSION=2.5.5 \
   orcaslicer
+```
+
+OrcaSlicer `2.5.5` packages vendor profiles in `.opc` bundles inside the AppImage; populate `../data/orca-profiles/system/` once with the unpacked Bambu Lab (`BBL`) system JSON profiles from the matching OrcaSlicer tag so CLI slicing resolves all `"inherits"` chains cleanly:
+
+```sh
+mkdir -p ../data/orca-profiles/system
+git clone --depth 1 --filter=blob:none --sparse --branch v2.5.5 https://github.com/OrcaSlicer/OrcaSlicer.git /tmp/orca-bbl
+git -C /tmp/orca-bbl sparse-checkout set --no-cone /resources/profiles/BBL.json /resources/profiles/BBL/
+cp /tmp/orca-bbl/resources/profiles/BBL.json ../data/orca-profiles/system/BBL.json
+cp -r /tmp/orca-bbl/resources/profiles/BBL ../data/orca-profiles/system/BBL
+rm -rf /tmp/orca-bbl
 ```
 
 ## 3. Run `bloodprint serve`

@@ -259,8 +259,8 @@ priv layer FakeOrcaProcess(
             }
         }
         let saw_required = false
+        let saw_stats = false
         let export_3mf = ""
-        let export_stats = ""
         for i in 0..cmd.args.len() {
             let a = cmd.args[i]
             if a == required_arg {
@@ -269,8 +269,8 @@ priv layer FakeOrcaProcess(
             if a == "--export-3mf" && i + 1 < cmd.args.len() {
                 export_3mf = cmd.args[i + 1].clone()
             }
-            if a == "--export-statistics" && i + 1 < cmd.args.len() {
-                export_stats = cmd.args[i + 1].clone()
+            if a == "--export-statistics" {
+                saw_stats = true
             }
         }
         if !saw_required || export_3mf.is_empty() {
@@ -280,21 +280,14 @@ priv layer FakeOrcaProcess(
                 stderr: "missing expected slicer flags"
             }
         }
-        // Map /work/<name> back to work_dir when invoked in docker mode
-        let host_3mf = if export_3mf.starts_with("/work/") {
-            let rel = export_3mf[6..export_3mf.len()].clone()
-            std.path.join(work_dir, rel)
-        } else {
+        let host_3mf = if export_3mf.starts_with("/") {
             export_3mf
+        } else {
+            std.path.join(work_dir, export_3mf)
         }
         std.sys.Fs.write(host_3mf, archive_bytes)?
-        if !export_stats.is_empty() && !stats_json.is_empty() {
-            let host_stats = if export_stats.starts_with("/work/") {
-                let rel = export_stats[6..export_stats.len()].clone()
-                std.path.join(work_dir, rel)
-            } else {
-                export_stats
-            }
+        if saw_stats && !stats_json.is_empty() {
+            let host_stats = std.path.join(work_dir, "plate_1.statistics.json")
             std.sys.write_text(host_stats, stats_json)?
         }
         std.sys.Output {

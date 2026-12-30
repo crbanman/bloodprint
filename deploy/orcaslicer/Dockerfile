@@ -2,8 +2,8 @@ FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-ARG ORCA_VERSION=2.3.0
-ARG ORCA_APPIMAGE_URL="https://github.com/SoftFever/OrcaSlicer/releases/download/v${ORCA_VERSION}/OrcaSlicer_Linux_AppImage_Ubuntu2404_V${ORCA_VERSION}.AppImage"
+ARG ORCA_VERSION=2.5.5
+ARG ORCA_APPIMAGE_URL="https://github.com/OrcaSlicer/OrcaSlicer/releases/download/v${ORCA_VERSION}/OrcaSlicer_Linux_AppImage_Ubuntu2404_V${ORCA_VERSION}.AppImage"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -43,9 +43,10 @@ RUN mkdir -p /opt /work /profiles \
     && cd /tmp \
     && /tmp/OrcaSlicer.AppImage --appimage-extract \
     && mv /tmp/squashfs-root /opt/orcaslicer \
+    && chmod -R a+rX /opt/orcaslicer \
     && rm -f /tmp/OrcaSlicer.AppImage
 
-RUN printf '#!/bin/sh\nset -eu\nexec xvfb-run -a /opt/orcaslicer/AppRun "$@"\n' \
+RUN printf '#!/bin/sh\nset -eu\nexec /opt/orcaslicer/AppRun "$@"\n' \
     > /usr/local/bin/orca-entrypoint.sh \
     && chmod +x /usr/local/bin/orca-entrypoint.sh
 

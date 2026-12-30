@@ -205,14 +205,11 @@ priv fn json_num_as_f64(v: view std.json.Value) -> Option<f64> {
     .None
 }
 
-priv fn merge_stats_json(mut res: core.SliceResult, stats_text: str) {
-    let val = std.json.Value.parse(stats_text) catch {
-        std.json.Bad { .. } => return
-    }
+priv fn merge_stats_object(mut res: core.SliceResult, obj: view std.json.Value) {
     if res.estimated_time_sec == 0 {
         let time_keys = ["estimated_time_sec", "total_time_sec", "prediction", "time", "estimated_time"]
         for k in time_keys {
-            if val.get_view(k) is .Some(v) {
+            if obj.get_view(k) is .Some(v) {
                 if json_num_as_u64(v) is .Some(sec) {
                     if sec > 0 {
                         res.estimated_time_sec = sec
@@ -225,7 +222,7 @@ priv fn merge_stats_json(mut res: core.SliceResult, stats_text: str) {
     if res.filament_grams <= 0.0 {
         let weight_keys = ["filament_grams", "total_filament_weight", "filament_used_g", "weight", "used_g"]
         for k in weight_keys {
-            if val.get_view(k) is .Some(v) {
+            if obj.get_view(k) is .Some(v) {
                 if json_num_as_f64(v) is .Some(g) {
                     if g > 0.0 {
                         res.filament_grams = g
@@ -238,7 +235,7 @@ priv fn merge_stats_json(mut res: core.SliceResult, stats_text: str) {
     if res.layer_count == 0 {
         let layer_keys = ["layer_count", "total_layers", "total_layer_number", "layers"]
         for k in layer_keys {
-            if val.get_view(k) is .Some(v) {
+            if obj.get_view(k) is .Some(v) {
                 if json_num_as_u64(v) is .Some(lc) {
                     if lc > 0 {
                         res.layer_count = lc
@@ -250,7 +247,7 @@ priv fn merge_stats_json(mut res: core.SliceResult, stats_text: str) {
     }
     let mat_keys = ["filament_type", "material"]
     for k in mat_keys {
-        if val.get_view(k) is .Some(v) {
+        if obj.get_view(k) is .Some(v) {
             if v.as_str() is .Some(s) {
                 let tok = first_filament_token(s)
                 if !tok.is_empty() && (res.filament_type.is_empty() || res.filament_type == "PLA") {
@@ -260,6 +257,16 @@ priv fn merge_stats_json(mut res: core.SliceResult, stats_text: str) {
             }
         }
     }
+}
+
+priv fn merge_stats_json(mut res: core.SliceResult, stats_text: str) {
+    let val = std.json.Value.parse(stats_text) catch {
+        std.json.Bad { .. } => return
+    }
+    if val.get_view("summary") is .Some(summary) {
+        merge_stats_object(mut res, summary)
+    }
+    merge_stats_object(mut res, val)
 }
 
 pub fn slice_model(
@@ -398,10 +405,11 @@ pub fn slice_model(
         args.push("1")
         args.push("--slice")
         args.push("0")
+        args.push("--outputdir")
+        args.push("/work")
         args.push("--export-3mf")
-        args.push("/work/$out_3mf_name")
+        args.push(out_3mf_name.clone())
         args.push("--export-statistics")
-        args.push("/work/$stats_name")
         args.push("/input/$input_basename")
 
         let c = std.sys.command("docker")
@@ -435,10 +443,11 @@ pub fn slice_model(
         args.push("1")
         args.push("--slice")
         args.push("0")
+        args.push("--outputdir")
+        args.push(abs_work.clone())
         args.push("--export-3mf")
-        args.push(std.path.join(abs_work, out_3mf_name))
+        args.push(out_3mf_name.clone())
         args.push("--export-statistics")
-        args.push(std.path.join(abs_work, stats_name))
         args.push(abs_input)
 
         let c = std.sys.command("xvfb-run")
@@ -476,12 +485,21 @@ pub fn slice_model(
     res.input_path = input_path.clone()
     res.output_3mf_path = out_3mf_path
 
-    let stats_exists = std.sys.Fs.exists(stats_path) catch { std.sys.IoError { .. } => false }
-    if stats_exists {
-        let stats_opt: Option<str> = try std.sys.Fs.read_text(stats_path)
-        if stats_opt is .Some(stats_text) {
-            if !stats_text.is_empty() {
-                merge_stats_json(mut res, stats_text)
+    let plate_stats_path = if output_dir.is_empty() {
+        "plate_1.statistics.json"
+    } else {
+        std.path.join(output_dir, "plate_1.statistics.json")
+    }
+    let stats_candidates = [plate_stats_path, stats_path]
+    for sp in stats_candidates {
+        let stats_exists = std.sys.Fs.exists(sp) catch { std.sys.IoError { .. } => false }
+        if stats_exists {
+            let stats_opt: Option<str> = try std.sys.Fs.read_text(sp)
+            if stats_opt is .Some(stats_text) {
+                if !stats_text.is_empty() {
+                    merge_stats_json(mut res, stats_text)
+                    break
+                }
             }
         }
     }
