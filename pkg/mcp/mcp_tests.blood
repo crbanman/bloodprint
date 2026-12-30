@@ -95,6 +95,7 @@ test "catalog registers all 13 tools and 4 resources via tools/list and resource
         assert tools_reply.contains("\"get_camera_snapshot\"")
         assert tools_reply.contains("\"list_profiles\"")
         assert tools_reply.contains("\"list_jobs\"")
+        assert tools_reply.contains("\"get_job_preview\"")
         assert tools_reply.contains("\"get_events\"")
         assert tools_reply.contains("\"set_plate_clear\"")
         assert tools_reply.contains("\"set_manual_approval\"")

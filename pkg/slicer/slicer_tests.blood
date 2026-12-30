@@ -243,6 +243,28 @@ test "list_profiles_fallback_defaults_and_datadir_scan" {
     }
 }
 
+test "render_gcode_preview_png_produces_valid_png_and_inspect_3mf_fallback" {
+    let gcode = "; LAYER_CHANGE\nM83\nG0 X118 Y118 Z0.2\n; TYPE:Outer wall\nG1 X138 Y118 E1.0\nG1 X138 Y138 E1.0\nG1 X118 Y138 E1.0\nG1 X118 Y118 E1.0\n; LAYER_CHANGE\nG0 Z5.0\n; TYPE:Support\nG1 X138 Y118 E1.0\nG1 X138 Y138 E1.0\n"
+    let png = render_gcode_preview_png(gcode)?
+    assert(png.len() > 100)
+    assert(png[0] == 0x89)
+    assert(png[1] == 0x50)
+    assert(png[2] == 0x4E)
+    assert(png[3] == 0x47)
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        let empty_png: Vec<u8> = []
+        let archive_bytes = build_synthetic_3mf(empty_png.view_of(), .None, gcode, .None)?
+        std.sys.Fs.write("/work/cube.gcode.3mf", archive_bytes)?
+        let res = inspect_3mf("/work/cube.gcode.3mf", "/work/thumbs")?
+        assert(res.thumbnail_path == "/work/thumbs/cube.png")
+        let thumb = std.sys.Fs.read(res.thumbnail_path)?
+        assert(thumb.len() > 100)
+        assert(thumb[0] == 0x89 && thumb[1] == 0x50)
+    }
+}
+
 priv layer FakeOrcaProcess(
     expected_program: str,
     required_arg: str,

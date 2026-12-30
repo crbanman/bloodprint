@@ -1,0 +1,542 @@
+namespace slicer
+
+priv const PREVIEW_W: u64 = 512
+priv const PREVIEW_H: u64 = 512
+priv const BED_SIZE_MM: f64 = 256.0
+
+// Segment feature kinds for visual color coding.
+priv const KIND_WALL: u8 = 0
+priv const KIND_INFILL: u8 = 1
+priv const KIND_SUPPORT: u8 = 2
+priv const KIND_BRIM: u8 = 3
+
+@derive(Copy)
+priv struct GcodeSeg {
+    pub x0: f64
+    pub y0: f64
+    pub z0: f64
+    pub x1: f64
+    pub y1: f64
+    pub z1: f64
+    pub kind: u8
+}
+
+priv struct ParsedToolpath {
+    pub segs: Vec<GcodeSeg>
+    pub min_x: f64
+    pub max_x: f64
+    pub min_y: f64
+    pub max_y: f64
+    pub min_z: f64
+    pub max_z: f64
+    pub has_bounds: bool
+}
+
+priv fn parse_axis_after(line: str, axis: u8) -> Option<f64> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == ';' {
+            break
+        }
+        if b == axis && (i == 0 || line.byte(i - 1) == ' ' || line.byte(i - 1) == '\t') {
+            let start = i + 1
+            let j = start
+            while j < n {
+                let c = line.byte(j)
+                if (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            if j > start {
+                let tok = line[start..j].clone()
+                let parsed = std.num.parse_f64(tok) catch { std.Malformed { .. } => return .None }
+                return .Some(parsed)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn classify_feature_comment(line: str, current: u8) -> u8 {
+    let lower = std.text.ascii_lower_str(line)
+    if !lower.starts_with("; type:") && !lower.starts_with("; feature:") {
+        return current
+    }
+    if lower.contains("support") {
+        return KIND_SUPPORT
+    }
+    if lower.contains("brim") || lower.contains("skirt") || lower.contains("wipe tower") || lower.contains("prime tower") {
+        return KIND_BRIM
+    }
+    if lower.contains("sparse infill") || lower.contains("internal solid infill") || lower.contains("infill") {
+        return KIND_INFILL
+    }
+    KIND_WALL
+}
+
+priv fn parse_gcode_toolpath(gcode: str) -> ParsedToolpath {
+    let has_layer_marker = gcode.contains("; LAYER_CHANGE") || gcode.contains("; CHANGE_LAYER")
+    let in_layers = !has_layer_marker
+
+    let rel_xyz = false
+    let rel_e = true // OrcaSlicer Bambu X1C defaults to M83 relative extrusion
+    let cur_x: f64 = 0.0
+    let cur_y: f64 = 0.0
+    let cur_z: f64 = 0.0
+    let cur_e: f64 = 0.0
+    let kind: u8 = KIND_WALL
+
+    let raw_segs: Vec<GcodeSeg> = Vec.with_capacity(4096)
+    let min_x: f64 = 10000.0
+    let max_x: f64 = -10000.0
+    let min_y: f64 = 10000.0
+    let max_y: f64 = -10000.0
+    let min_z: f64 = 10000.0
+    let max_z: f64 = -10000.0
+    let has_bounds = false
+
+    let len = gcode.len()
+    let pos: u64 = 0
+    while pos < len {
+        let nl = pos
+        while nl < len && gcode.byte(nl) != '\n' {
+            nl += 1
+        }
+        let end = nl
+        if end > pos && gcode.byte(end - 1) == '\r' {
+            end -= 1
+        }
+        let line = gcode[pos..end].trim()
+        pos = if nl < len { nl + 1 } else { len }
+
+        if line.is_empty() {
+            continue
+        }
+        if line.byte(0) == ';' {
+            if !in_layers && (line.starts_with("; LAYER_CHANGE") || line.starts_with("; CHANGE_LAYER")) {
+                in_layers = true
+            } else if line.starts_with("; EXECUTABLE_BLOCK_END") || line.starts_with("; MACHINE_END_GCODE") {
+                break
+            } else {
+                kind = classify_feature_comment(line, kind)
+            }
+            continue
+        }
+
+        if line.starts_with("M82") {
+            rel_e = false
+            continue
+        }
+        if line.starts_with("M83") {
+            rel_e = true
+            continue
+        }
+        if line.starts_with("G90") {
+            rel_xyz = false
+            continue
+        }
+        if line.starts_with("G91") {
+            rel_xyz = true
+            continue
+        }
+        if line.starts_with("G92") {
+            if parse_axis_after(line, 'E') is .Some(ev) {
+                cur_e = ev
+            }
+            continue
+        }
+
+        let is_move = line.starts_with("G0 ") || line.starts_with("G1 ") || line.starts_with("G0\t") || line.starts_with("G1\t")
+        if !is_move {
+            continue
+        }
+
+        let nx = match parse_axis_after(line, 'X') {
+            .Some(v) => if rel_xyz { cur_x + v } else { v }
+            .None => cur_x
+        }
+        let ny = match parse_axis_after(line, 'Y') {
+            .Some(v) => if rel_xyz { cur_y + v } else { v }
+            .None => cur_y
+        }
+        let nz = match parse_axis_after(line, 'Z') {
+            .Some(v) => if rel_xyz { cur_z + v } else { v }
+            .None => cur_z
+        }
+        let extruded = false
+        if parse_axis_after(line, 'E') is .Some(ev) {
+            if rel_e {
+                if ev > 0.0001 {
+                    extruded = true
+                }
+                cur_e += ev
+            } else {
+                if ev > cur_e + 0.0001 {
+                    extruded = true
+                }
+                cur_e = ev
+            }
+        }
+
+        let moved_xy = (nx - cur_x) * (nx - cur_x) + (ny - cur_y) * (ny - cur_y) > 0.0001
+        if in_layers && extruded && moved_xy && nx >= -5.0 && nx <= 300.0 && ny >= -5.0 && ny <= 300.0 {
+            if !has_bounds {
+                min_x = cur_x
+                max_x = cur_x
+                min_y = cur_y
+                max_y = cur_y
+                min_z = cur_z
+                max_z = cur_z
+                has_bounds = true
+            }
+            if cur_x < min_x { min_x = cur_x }
+            if nx < min_x { min_x = nx }
+            if cur_x > max_x { max_x = cur_x }
+            if nx > max_x { max_x = nx }
+            if cur_y < min_y { min_y = cur_y }
+            if ny < min_y { min_y = ny }
+            if cur_y > max_y { max_y = cur_y }
+            if ny > max_y { max_y = ny }
+            if cur_z < min_z { min_z = cur_z }
+            if nz < min_z { min_z = nz }
+            if cur_z > max_z { max_z = cur_z }
+            if nz > max_z { max_z = nz }
+
+            raw_segs.push(GcodeSeg {
+                x0: cur_x
+                y0: cur_y
+                z0: cur_z
+                x1: nx
+                y1: ny
+                z1: nz
+                kind: kind
+            })
+        }
+
+        cur_x = nx
+        cur_y = ny
+        cur_z = nz
+    }
+
+    // Cap segments deterministically on huge multi-million-move prints while preserving Z order.
+    let segs = if raw_segs.len() > 200_000 {
+        let stride = (raw_segs.len() / 200_000) + 1
+        let sampled: Vec<GcodeSeg> = Vec.with_capacity(200_000)
+        let idx: u64 = 0
+        while idx < raw_segs.len() {
+            sampled.push(raw_segs[idx])
+            idx += stride
+        }
+        sampled
+    } else {
+        raw_segs
+    }
+
+    ParsedToolpath {
+        segs: segs
+        min_x: min_x
+        max_x: max_x
+        min_y: min_y
+        max_y: max_y
+        min_z: min_z
+        max_z: max_z
+        has_bounds: has_bounds
+    }
+}
+
+priv fn set_px(mut pixels: Vec<u8>, x: i64, y: i64, r: u8, g: u8, b: u8) {
+    if x < 0 || y < 0 || x >= PREVIEW_W.to_i64() || y >= PREVIEW_H.to_i64() {
+        return
+    }
+    let idx = ((y.to_u64() * PREVIEW_W) + x.to_u64()) * 4
+    if idx + 3 < pixels.len() {
+        pixels[idx] = r
+        pixels[idx + 1] = g
+        pixels[idx + 2] = b
+        pixels[idx + 3] = 255
+    }
+}
+
+priv fn blend_px(mut pixels: Vec<u8>, x: i64, y: i64, r: u8, g: u8, b: u8, alpha: u64) {
+    if x < 0 || y < 0 || x >= PREVIEW_W.to_i64() || y >= PREVIEW_H.to_i64() {
+        return
+    }
+    let idx = ((y.to_u64() * PREVIEW_W) + x.to_u64()) * 4
+    if idx + 3 < pixels.len() {
+        let inv = 255 - alpha
+        pixels[idx] = ((pixels[idx].to_u64() * inv + r.to_u64() * alpha) / 255).to_u8()
+        pixels[idx + 1] = ((pixels[idx + 1].to_u64() * inv + g.to_u64() * alpha) / 255).to_u8()
+        pixels[idx + 2] = ((pixels[idx + 2].to_u64() * inv + b.to_u64() * alpha) / 255).to_u8()
+        pixels[idx + 3] = 255
+    }
+}
+
+priv fn draw_line(mut pixels: Vec<u8>, x0: i64, y0: i64, x1: i64, y1: i64, r: u8, g: u8, b: u8, thick: bool) {
+    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+    let dy = if y1 >= y0 { y1 - y0 } else { y0 - y1 }
+    let sx: i64 = if x0 < x1 { 1 } else { -1 }
+    let sy: i64 = if y0 < y1 { 1 } else { -1 }
+    let err = dx - dy
+    let cx = x0
+    let cy = y0
+    let steps: u64 = 0
+    let max_steps: u64 = 1600
+    loop {
+        set_px(mut pixels, cx, cy, r, g, b)
+        if thick {
+            set_px(mut pixels, cx + 1, cy, r, g, b)
+            set_px(mut pixels, cx, cy + 1, r, g, b)
+        }
+        if cx == x1 && cy == y1 {
+            break
+        }
+        steps += 1
+        if steps > max_steps {
+            break
+        }
+        let e2 = err * 2
+        if e2 > -dy {
+            err -= dy
+            cx += sx
+        }
+        if e2 < dx {
+            err += dx
+            cy += sy
+        }
+    }
+}
+
+priv fn draw_rect_fill(mut pixels: Vec<u8>, x0: i64, y0: i64, x1: i64, y1: i64, r: u8, g: u8, b: u8) {
+    let y = y0
+    while y <= y1 {
+        let x = x0
+        while x <= x1 {
+            set_px(mut pixels, x, y, r, g, b)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn draw_rect_outline(mut pixels: Vec<u8>, x0: i64, y0: i64, x1: i64, y1: i64, r: u8, g: u8, b: u8) {
+    draw_line(mut pixels, x0, y0, x1, y0, r, g, b, false)
+    draw_line(mut pixels, x1, y0, x1, y1, r, g, b, false)
+    draw_line(mut pixels, x1, y1, x0, y1, r, g, b, false)
+    draw_line(mut pixels, x0, y1, x0, y0, r, g, b, false)
+}
+
+priv fn iso_x(x: f64, y: f64) -> f64 {
+    (x - y) * 0.8660254
+}
+
+priv fn iso_y(x: f64, y: f64, z: f64) -> f64 {
+    // Flip Y so front of X1C plate (Y=0) faces bottom-left/front nicely
+    let fy = BED_SIZE_MM - y
+    (x + fy) * 0.48 - z * 0.92
+}
+
+priv fn clamp_u8(v: f64) -> u8 {
+    if v <= 0.0 {
+        0
+    } else if v >= 255.0 {
+        255
+    } else {
+        v.to_u8()
+    }
+}
+
+/// Renders a 512x512 isometric 3D toolpath + X1C build-plate preview PNG from G-code.
+pub fn render_gcode_preview_png(gcode: str) -> Vec<u8> fails { SlicerError } {
+    let tp = parse_gcode_toolpath(gcode)
+
+    let total_bytes = PREVIEW_W * PREVIEW_H * 4
+    let pixels: Vec<u8> = Vec.with_capacity(total_bytes)
+    for _i in 0..(PREVIEW_W * PREVIEW_H) {
+        pixels.push(21)
+        pixels.push(24)
+        pixels.push(33)
+        pixels.push(255)
+    }
+
+    // Determine camera framing around the model (with comfortable plate context)
+    let bx0 = if tp.has_bounds { tp.min_x } else { 80.0 }
+    let bx1 = if tp.has_bounds { tp.max_x } else { 176.0 }
+    let by0 = if tp.has_bounds { tp.min_y } else { 80.0 }
+    let by1 = if tp.has_bounds { tp.max_y } else { 176.0 }
+    let bz0 = if tp.has_bounds { tp.min_z } else { 0.0 }
+    let bz1 = if tp.has_bounds { tp.max_z } else { 20.0 }
+
+    let span_x = bx1 - bx0
+    let span_y = by1 - by0
+    let span_z = bz1 - bz0
+    let max_span = std.num.max(std.num.max(span_x, span_y), std.num.max(span_z, 12.0))
+    let pad = max_span * 0.45
+
+    let gx0 = std.num.max(0.0, ((bx0 - pad) / 10.0).to_i64().to_f64() * 10.0)
+    let gx1 = std.num.min(BED_SIZE_MM, (((bx1 + pad) / 10.0).to_i64() + 1).to_f64() * 10.0)
+    let gy0 = std.num.max(0.0, ((by0 - pad) / 10.0).to_i64().to_f64() * 10.0)
+    let gy1 = std.num.min(BED_SIZE_MM, (((by1 + pad) / 10.0).to_i64() + 1).to_f64() * 10.0)
+
+    // Compute projected bounds of the 8 corners of the framed box (grid footprint + model height)
+    let corners_x: Vec<f64> = [gx0, gx1, gx0, gx1, bx0, bx1, bx0, bx1]
+    let corners_y: Vec<f64> = [gy0, gy0, gy1, gy1, by0, by0, by1, by1]
+    let corners_z: Vec<f64> = [0.0, 0.0, 0.0, 0.0, bz1, bz1, bz1, bz1]
+
+    let pmin_x: f64 = 1e9
+    let pmax_x: f64 = -1e9
+    let pmin_y: f64 = 1e9
+    let pmax_y: f64 = -1e9
+    for ci in 0..8 {
+        let px = iso_x(corners_x[ci], corners_y[ci])
+        let py = iso_y(corners_x[ci], corners_y[ci], corners_z[ci])
+        if px < pmin_x { pmin_x = px }
+        if px > pmax_x { pmax_x = px }
+        if py < pmin_y { pmin_y = py }
+        if py > pmax_y { pmax_y = py }
+    }
+
+    let pw = std.num.max(pmax_x - pmin_x, 1.0)
+    let ph = std.num.max(pmax_y - pmin_y, 1.0)
+    let scale = std.num.min(420.0 / pw, 410.0 / ph)
+    let cx_proj = (pmin_x + pmax_x) * 0.5
+    let cy_proj = (pmin_y + pmax_y) * 0.5
+    let off_x = 248.0 - cx_proj * scale
+    let off_y = 274.0 - cy_proj * scale
+
+    // Draw build-plate grid at Z = 0
+    let step: f64 = if (gx1 - gx0) > 140.0 || (gy1 - gy0) > 140.0 { 20.0 } else { 10.0 }
+    let x_cur = gx0
+    while x_cur <= gx1 + 0.01 {
+        let is_border = x_cur <= 0.1 || x_cur >= BED_SIZE_MM - 0.1
+        let r: u8 = if is_border { 88 } else { 42 }
+        let g: u8 = if is_border { 104 } else { 49 }
+        let b: u8 = if is_border { 132 } else { 66 }
+        let sx0 = (iso_x(x_cur, gy0) * scale + off_x).to_i64()
+        let sy0 = (iso_y(x_cur, gy0, 0.0) * scale + off_y).to_i64()
+        let sx1 = (iso_x(x_cur, gy1) * scale + off_x).to_i64()
+        let sy1 = (iso_y(x_cur, gy1, 0.0) * scale + off_y).to_i64()
+        draw_line(mut pixels, sx0, sy0, sx1, sy1, r, g, b, is_border)
+        x_cur += step
+    }
+    let y_cur = gy0
+    while y_cur <= gy1 + 0.01 {
+        let is_border = y_cur <= 0.1 || y_cur >= BED_SIZE_MM - 0.1
+        let r: u8 = if is_border { 88 } else { 42 }
+        let g: u8 = if is_border { 104 } else { 49 }
+        let b: u8 = if is_border { 132 } else { 66 }
+        let sx0 = (iso_x(gx0, y_cur) * scale + off_x).to_i64()
+        let sy0 = (iso_y(gx0, y_cur, 0.0) * scale + off_y).to_i64()
+        let sx1 = (iso_x(gx1, y_cur) * scale + off_x).to_i64()
+        let sy1 = (iso_y(gx1, y_cur, 0.0) * scale + off_y).to_i64()
+        draw_line(mut pixels, sx0, sy0, sx1, sy1, r, g, b, is_border)
+        y_cur += step
+    }
+
+    // Highlight model footprint outline on the plate (Z=0)
+    if tp.has_bounds {
+        let fx0 = (iso_x(bx0, by0) * scale + off_x).to_i64()
+        let fy0 = (iso_y(bx0, by0, 0.0) * scale + off_y).to_i64()
+        let fx1 = (iso_x(bx1, by0) * scale + off_x).to_i64()
+        let fy1 = (iso_y(bx1, by0, 0.0) * scale + off_y).to_i64()
+        let fx2 = (iso_x(bx1, by1) * scale + off_x).to_i64()
+        let fy2 = (iso_y(bx1, by1, 0.0) * scale + off_y).to_i64()
+        let fx3 = (iso_x(bx0, by1) * scale + off_x).to_i64()
+        let fy3 = (iso_y(bx0, by1, 0.0) * scale + off_y).to_i64()
+        draw_line(mut pixels, fx0, fy0, fx1, fy1, 56, 86, 112, false)
+        draw_line(mut pixels, fx1, fy1, fx2, fy2, 56, 86, 112, false)
+        draw_line(mut pixels, fx2, fy2, fx3, fy3, 56, 86, 112, false)
+        draw_line(mut pixels, fx3, fy3, fx0, fy0, 56, 86, 112, false)
+    }
+
+    // Draw extruded G-code segments in strict ascending print order (natural 3D Z occlusion!)
+    let z_denom = std.num.max(bz1 - bz0, 0.2)
+    let thick_lines = scale >= 1.8
+    for seg in tp.segs {
+        let t = std.num.clamp((seg.z1 - bz0) / z_denom, 0.0, 1.0)
+        // Subtle directional shading from segment orientation
+        let ddx = seg.x1 - seg.x0
+        let ddy = seg.y1 - seg.y0
+        let shade = if ddx * ddx > ddy * ddy { 1.04 } else { 0.86 }
+
+        let r: u8 = 0
+        let g: u8 = 0
+        let b: u8 = 0
+        if seg.kind == KIND_SUPPORT {
+            r = clamp_u8((215.0 + 35.0 * t) * shade)
+            g = clamp_u8((130.0 + 45.0 * t) * shade)
+            b = clamp_u8((20.0 + 25.0 * t) * shade)
+        } else if seg.kind == KIND_BRIM {
+            r = 122
+            g = 132
+            b = 168
+        } else if seg.kind == KIND_INFILL {
+            r = clamp_u8((18.0 + 30.0 * t) * shade)
+            g = clamp_u8((105.0 + 50.0 * t) * shade)
+            b = clamp_u8((155.0 + 55.0 * t) * shade)
+        } else {
+            // Outer / inner walls: crisp teal -> bright sky cyan gradient
+            r = clamp_u8((24.0 + 100.0 * t) * shade)
+            g = clamp_u8((155.0 + 75.0 * t) * shade)
+            b = clamp_u8((215.0 + 38.0 * t) * shade)
+        }
+
+        let sx0 = (iso_x(seg.x0, seg.y0) * scale + off_x).to_i64()
+        let sy0 = (iso_y(seg.x0, seg.y0, seg.z0) * scale + off_y).to_i64()
+        let sx1 = (iso_x(seg.x1, seg.y1) * scale + off_x).to_i64()
+        let sy1 = (iso_y(seg.x1, seg.y1, seg.z1) * scale + off_y).to_i64()
+        draw_line(mut pixels, sx0, sy0, sx1, sy1, r, g, b, thick_lines)
+    }
+
+    // Draw top-right 96x96 full 256x256mm X1C bed placement minimap
+    let mx0: i64 = 402
+    let my0: i64 = 14
+    let msize: i64 = 96
+    draw_rect_fill(mut pixels, mx0, my0, mx0 + msize, my0 + msize, 15, 18, 26)
+    // Quarter-plate grid lines
+    for q in 1..4 {
+        let off = (q.to_i64() * msize) / 4
+        draw_line(mut pixels, mx0 + off, my0, mx0 + off, my0 + msize, 34, 40, 54, false)
+        draw_line(mut pixels, mx0, my0 + off, mx0 + msize, my0 + off, 34, 40, 54, false)
+    }
+    draw_rect_outline(mut pixels, mx0, my0, mx0 + msize, my0 + msize, 96, 112, 140)
+    // Front-of-bed accent bar (Y=0 is bottom of minimap)
+    draw_line(mut pixels, mx0 + 1, my0 + msize, mx0 + msize - 1, my0 + msize, 52, 211, 153, true)
+
+    if tp.has_bounds {
+        let rx0_rel = std.num.clamp((bx0 / BED_SIZE_MM * msize.to_f64()).to_i64(), 1, msize - 3)
+        let rx1_raw = std.num.clamp((bx1 / BED_SIZE_MM * msize.to_f64()).to_i64(), 1, msize - 1)
+        let rx1_rel = if rx1_raw <= rx0_rel + 1 { rx0_rel + 2 } else { rx1_raw }
+        let ry0_rel = msize - std.num.clamp((by1 / BED_SIZE_MM * msize.to_f64()).to_i64(), 2, msize - 1)
+        let ry1_raw = msize - std.num.clamp((by0 / BED_SIZE_MM * msize.to_f64()).to_i64(), 1, msize - 2)
+        let ry1_rel = if ry1_raw <= ry0_rel + 1 { std.num.min(ry0_rel + 2, msize - 1) } else { ry1_raw }
+        let rx0 = mx0 + rx0_rel
+        let rx1 = mx0 + rx1_rel
+        let ry0 = my0 + ry0_rel
+        let ry1_fixed = my0 + ry1_rel
+        // Semi-transparent fill + bright outline
+        let y = ry0
+        while y <= ry1_fixed {
+            let x = rx0
+            while x <= rx1 {
+                blend_px(mut pixels, x, y, 56, 189, 248, 120)
+                x += 1
+            }
+            y += 1
+        }
+        draw_rect_outline(mut pixels, rx0, ry0, rx1, ry1_fixed, 125, 211, 252)
+    }
+
+    let img = image.Image {
+        w: PREVIEW_W.to_u32()
+        h: PREVIEW_H.to_u32()
+        pixels: pixels
+    }
+    image.png_encode(img) catch {
+        err => fail SlicerError { message: "failed to encode preview PNG: ${std.text.show(err)}" }
+    }
+}

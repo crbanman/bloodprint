@@ -322,20 +322,22 @@ pub fn inspect_3mf(
         let png_bytes = archive.bytes(thumb_entry, opts) catch {
             err => fail SlicerError { message: "failed to extract thumbnail $thumb_entry: ${std.text.show(err)}" }
         }
-        if !thumbnail_out_dir.is_empty() {
-            std.sys.Fs.make_dir_all(thumbnail_out_dir) catch {
-                err => fail io_err("failed to create thumbnail directory", err)
+        if !png_bytes.is_empty() {
+            if !thumbnail_out_dir.is_empty() {
+                std.sys.Fs.make_dir_all(thumbnail_out_dir) catch {
+                    err => fail io_err("failed to create thumbnail directory", err)
+                }
             }
+            let out_png = if thumbnail_out_dir.is_empty() {
+                "$stem.png"
+            } else {
+                std.path.join(thumbnail_out_dir, "$stem.png")
+            }
+            std.sys.Fs.write(out_png, png_bytes) catch {
+                err => fail io_err("failed to write thumbnail", err)
+            }
+            thumbnail_path = out_png
         }
-        let out_png = if thumbnail_out_dir.is_empty() {
-            "$stem.png"
-        } else {
-            std.path.join(thumbnail_out_dir, "$stem.png")
-        }
-        std.sys.Fs.write(out_png, png_bytes) catch {
-            err => fail io_err("failed to write thumbnail", err)
-        }
-        thumbnail_path = out_png
     }
 
     let meta = ParsedMeta {}
@@ -350,12 +352,35 @@ pub fn inspect_3mf(
         }
     }
 
+    let gcode_full_text = ""
     if !gcode_entry.is_empty() {
         let gcode_res = try archive.bytes(gcode_entry, opts)
         if gcode_res is .Ok(gcode_bytes) {
             if !gcode_bytes.is_empty() {
                 let text = decode_gcode_comment_window(gcode_bytes.view_of())
                 parse_gcode_comments(text, mut meta)
+                if thumbnail_path.is_empty() {
+                    gcode_full_text = std.text.from_utf8_lossy(gcode_bytes.view_of())
+                }
+            }
+        }
+    }
+
+    // Headless CLI slices omit Metadata/plate_1.png; render a 512x512 isometric 3D toolpath PNG!
+    if thumbnail_path.is_empty() && !gcode_full_text.is_empty() {
+        let rendered = try render_gcode_preview_png(gcode_full_text)
+        if rendered is .Ok(png_bytes) && !png_bytes.is_empty() {
+            if !thumbnail_out_dir.is_empty() {
+                let _ = try std.sys.Fs.make_dir_all(thumbnail_out_dir)
+            }
+            let out_png = if thumbnail_out_dir.is_empty() {
+                "$stem.png"
+            } else {
+                std.path.join(thumbnail_out_dir, "$stem.png")
+            }
+            let write_res = try std.sys.Fs.write(out_png, png_bytes)
+            if write_res is .Ok(_) {
+                thumbnail_path = out_png
             }
         }
     }
@@ -378,4 +403,19 @@ pub fn inspect_3mf(
         filament_type: filament_type
         plate_count: plate_count
     }
+}
+
+/// Ensures a preview PNG exists for a sliced `.gcode.3mf`, extracting or rendering it on demand.
+pub fn ensure_job_thumbnail(
+    sliced_3mf_path: str,
+    thumbnail_out_dir: str,
+) -> str needs { std.sys.Fs } fails { SlicerError } {
+    if sliced_3mf_path.is_empty() {
+        fail SlicerError { message: "job has no sliced 3mf path" }
+    }
+    let res = inspect_3mf(sliced_3mf_path, thumbnail_out_dir)?
+    if res.thumbnail_path.is_empty() {
+        fail SlicerError { message: "no preview image or gcode toolpath found in $sliced_3mf_path" }
+    }
+    res.thumbnail_path
 }

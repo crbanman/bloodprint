@@ -61,6 +61,11 @@ priv struct ListJobsArgs {
     pub limit: Option<u64> = .None
 }
 
+@derive(std.Json)
+priv struct GetJobPreviewArgs {
+    pub job_id: str
+}
+
 @derive(std.Json, Copy)
 priv struct GetEventsArgs {
     pub after_seq: Option<u64> = .None
@@ -222,6 +227,14 @@ pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
             "list_jobs",
             "List saved print jobs ordered by most recently updated.",
             r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":500,"default":20,"description":"Maximum number of jobs to return (default 20)."}},"additionalProperties":false}"#,
+            true,
+            false,
+            true,
+        )?,
+        make_tool(
+            "get_job_preview",
+            "Get a visual 3D isometric preview PNG and metadata for a sliced or prepared print job.",
+            r#"{"type":"object","properties":{"job_id":{"type":"string","description":"Job ID to preview."}},"required":["job_id"],"additionalProperties":false}"#,
             true,
             false,
             true,
@@ -463,6 +476,75 @@ priv fn handle_tool_camera_snapshot(
     }
 }
 
+priv fn ensure_and_read_job_thumbnail(
+    cfg: core.AppConfig,
+    st: store.Store,
+    job: core.PrintJob,
+) -> Option<(Vec<u8>, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let thumb_path = job.thumbnail_path.clone()
+    let has_file = !thumb_path.is_empty() && (std.sys.Fs.exists(thumb_path) catch { std.sys.IoError { .. } => false })
+    if !has_file && !job.sliced_3mf_path.is_empty() {
+        let out_dir = std.path.join(cfg.data_dir, "sliced")
+        let gen = try {
+            slicer.ensure_job_thumbnail(job.sliced_3mf_path, out_dir)?
+        } catch {
+            slicer.SlicerError { .. } => ""
+        }
+        if !gen.is_empty() {
+            thumb_path = gen.clone()
+            let updated = job.clone()
+            updated.thumbnail_path = gen
+            let _ = try {
+                st.save_job(updated)?
+            } catch {
+                store.StoreError { .. } => ()
+            }
+        }
+    }
+    if thumb_path.is_empty() {
+        return .None
+    }
+    let thumb_res = try std.sys.Fs.read(thumb_path)
+    if thumb_res is .Ok(bytes) && !bytes.is_empty() {
+        let mime = if thumb_path.ends_with(".jpg") || thumb_path.ends_with(".jpeg") {
+            "image/jpeg"
+        } else {
+            "image/png"
+        }
+        return .Some((bytes, mime))
+    }
+    .None
+}
+
+priv fn handle_tool_get_job_preview(
+    cfg: core.AppConfig,
+    st: store.Store,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let args = call.decode<GetJobPreviewArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    let job_id = args.job_id.trim()
+    if job_id.is_empty() {
+        return mcp.Tool.Result.error("job_id is required")
+    }
+    let maybe_job = st.get_job(job_id) catch {
+        store.StoreError { message } => return mcp.Tool.Result.error("Failed to load job: $message")
+    }
+    let .Some(job) = maybe_job else {
+        return mcp.Tool.Result.error("Job not found: $job_id")
+    }
+    let result = structured_ok(job)
+    if ensure_and_read_job_thumbnail(cfg, st, job) is .Some((bytes, mime)) {
+        let b64 = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+        result.content.push(mcp.Content.Image {
+            data_base64: move b64,
+            mime_type: mime,
+        })
+    }
+    result
+}
+
 priv fn handle_tool_list_jobs(
     st: store.Store,
     call: mcp.Tool.Call,
@@ -697,20 +779,14 @@ priv fn handle_tool_prepare_print(
 
     let result = structured_ok(summary)
 
-    // Attach plate thumbnail PNG/JPEG image block if present on disk.
+    // Attach plate thumbnail PNG/JPEG image block (rendering on demand if missing).
     let maybe_job = try {
         st.get_job(job_id)?
     } catch {
         store.StoreError { .. } => .None
     }
-    if maybe_job is .Some(job) && !job.thumbnail_path.is_empty() {
-        let thumb_res = try std.sys.Fs.read(job.thumbnail_path)
-        if thumb_res is .Ok(bytes) && !bytes.is_empty() {
-            let mime = if job.thumbnail_path.ends_with(".jpg") || job.thumbnail_path.ends_with(".jpeg") {
-                "image/jpeg"
-            } else {
-                "image/png"
-            }
+    if maybe_job is .Some(job) {
+        if ensure_and_read_job_thumbnail(cfg, st, job) is .Some((bytes, mime)) {
             let b64 = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
             result.content.push(mcp.Content.Image {
                 data_base64: move b64,
@@ -921,6 +997,7 @@ pub fn dispatch_tool_call(
         "get_camera_snapshot" => handle_tool_camera_snapshot(cfg, st, call)
         "list_profiles" => structured_ok(slicer.list_profiles(cfg))
         "list_jobs" => handle_tool_list_jobs(st, call)
+        "get_job_preview" => handle_tool_get_job_preview(cfg, st, call)
         "get_events" => handle_tool_get_events(st, call)
         "set_plate_clear" => handle_tool_set_plate_clear(st, call)
         "set_manual_approval" => handle_tool_set_manual_approval(st, call)

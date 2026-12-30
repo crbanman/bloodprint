@@ -694,6 +694,7 @@ priv fn handle_slice(
 }
 
 priv fn handle_job_thumbnail(
+    cfg: core.AppConfig,
     st: store.Store,
     job_id: str,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
@@ -705,15 +706,35 @@ priv fn handle_job_thumbnail(
     let .Some(job) = maybe_job else {
         return json_error(404, "Job not found")
     }
-    if job.thumbnail_path.is_empty() {
+    let thumb_path = job.thumbnail_path.clone()
+    let has_file = !thumb_path.is_empty() && (std.sys.Fs.exists(thumb_path) catch { std.sys.IoError { .. } => false })
+    if !has_file && !job.sliced_3mf_path.is_empty() {
+        let out_dir = std.path.join(cfg.data_dir, "sliced")
+        let gen = try {
+            slicer.ensure_job_thumbnail(job.sliced_3mf_path, out_dir)?
+        } catch {
+            slicer.SlicerError { .. } => ""
+        }
+        if !gen.is_empty() {
+            thumb_path = gen.clone()
+            let updated = job.clone()
+            updated.thumbnail_path = gen
+            let _ = try {
+                st.save_job(updated)?
+            } catch {
+                store.StoreError { .. } => ()
+            }
+        }
+    }
+    if thumb_path.is_empty() {
         return json_error(404, "Job has no thumbnail")
     }
     let bytes = try {
-        std.sys.Fs.read(job.thumbnail_path)?
+        std.sys.Fs.read(thumb_path)?
     } catch {
         std.sys.IoError { .. } => return json_error(404, "Thumbnail file not found")
     }
-    let ct = if job.thumbnail_path.ends_with(".jpg") || job.thumbnail_path.ends_with(".jpeg") {
+    let ct = if thumb_path.ends_with(".jpg") || thumb_path.ends_with(".jpeg") {
         "image/jpeg"
     } else {
         "image/png"
@@ -969,7 +990,7 @@ pub fn handle_api_request_with_bridge(
         }
         RT_JOB_THUMBNAIL => {
             let id = req.param(0) ?? ""
-            handle_job_thumbnail(st, id)
+            handle_job_thumbnail(cfg, st, id)
         }
         RT_PREPARE_JOB => {
             let id = req.param(0) ?? ""
