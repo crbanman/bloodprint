@@ -352,6 +352,15 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/api/camera/urls", RT_CAMERA_URLS)?
 }
 
+priv fn public_camera_urls(stream_name: str) -> slicer.CameraUrls {
+    slicer.CameraUrls {
+        webrtc_url: "/go2rtc/stream.html?src=$stream_name&mode=webrtc"
+        mse_url: "/go2rtc/stream.html?src=$stream_name&mode=mse"
+        snapshot_url: "/api/camera/snapshot.jpg"
+        stream_name: stream_name.clone()
+    }
+}
+
 priv fn handle_index(
     cfg: core.AppConfig,
     st: store.Store,
@@ -364,7 +373,7 @@ priv fn handle_index(
         store.StoreError { .. } => core.SafetyState {}
     }
     let pub_cfg = load_public_config(st)
-    let cam = slicer.camera_urls(cfg.go2rtc_url, stream_name_for(pub_cfg))
+    let cam = public_camera_urls(stream_name_for(pub_cfg))
     let html_body = render_dashboard_html(cfg, state, safety, pub_cfg, cam)
     http.Response.text(200, html_body).with_content_type("text/html; charset=utf-8")
 }
@@ -537,7 +546,7 @@ priv fn handle_status(
         store.StoreError { .. } => core.SafetyState {}
     }
     let pub_cfg = load_public_config(st)
-    let cam = slicer.camera_urls(cfg.go2rtc_url, stream_name_for(pub_cfg))
+    let cam = public_camera_urls(stream_name_for(pub_cfg))
     http.Response.json(200, StatusResponse {
         printer: state
         safety: safety
@@ -1095,7 +1104,7 @@ pub fn handle_api_request_with_bridge(
         RT_CAMERA_URLS => {
             let pub_cfg = load_public_config(st)
             let stream = stream_name_for(pub_cfg)
-            http.Response.json(200, slicer.camera_urls(cfg.go2rtc_url, stream))
+            http.Response.json(200, public_camera_urls(stream))
         }
         _ => json_error(404, "Not found")
     }

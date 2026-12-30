@@ -56,6 +56,7 @@ Serve the local `bloodprint` web UI, API, and `/mcp` endpoint privately on your 
 
 ```sh
 tailscale serve --bg --https=12443 http://127.0.0.1:8420
+tailscale serve --bg --https=12443 --set-path=/go2rtc http://127.0.0.1:1984
 ```
 
 Check status or tear down later:
