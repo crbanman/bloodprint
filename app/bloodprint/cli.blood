@@ -243,7 +243,15 @@ pub fn format_status_text(st: StatusPayload) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
     let conn_str = if p.connected { "connected" } else { "disconnected" }
     let mode_str = if st.mock_printer { "mock" } else { "live" }
-    out.push_str("Printer:  $conn_str ($mode_str) | state=${p.gcode_state}\n")
+    let stage_suffix = if !p.stage_name.is_empty() && p.stage_name != "idle" {
+        " | stage=${p.stage_name}"
+    } else {
+        ""
+    }
+    out.push_str("Printer:  $conn_str ($mode_str) | state=${p.gcode_state}$stage_suffix\n")
+    if !p.print_error_msg.is_empty() {
+        out.push_str("Error:    ${p.print_error_msg}\n")
+    }
     if c.configured {
         out.push_str("Device:   ${c.host} (serial=${c.serial})\n")
     } else if !st.mock_printer {
@@ -1341,6 +1349,116 @@ priv fn watch_loop_plain(
     }
 }
 
+priv fn cmd_wait(base_url: str, args: [str]) needs {
+    std.sys.Clock,
+    std.sys.Signals,
+    http.Client,
+    std.sys.Stdio,
+} fails { CliError } {
+    let url = base_url.clone()
+    let as_json = false
+    let explicit_after: Option<u64> = .None
+    let timeout_sec: u64 = 0
+    let until_kinds: Vec<str> = ["print.finished", "print.failed", "print.paused", "hms.alert"]
+
+    let i: u64 = 0
+    while i < args.len() {
+        let raw = args[i]
+        let (flag, inline_val) = split_opt(raw)
+        if flag == "--url" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--url")?
+            url = trim_trailing_slash(v.trim())
+            i = next_i
+        } else if flag == "--json" {
+            as_json = true
+            i += 1
+        } else if flag == "--after" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--after")?
+            let seq = std.num.parse_u64(v.trim()) catch {
+                std.Malformed { .. } => fail CliError { exit_code: 2, message: "Invalid --after: '$v'" }
+                std.Overflow { .. } => fail CliError { exit_code: 2, message: "Invalid --after: '$v'" }
+            }
+            explicit_after = .Some(seq)
+            i = next_i
+        } else if flag == "--timeout" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--timeout")?
+            timeout_sec = std.num.parse_u64(v.trim()) catch {
+                std.Malformed { .. } => fail CliError { exit_code: 2, message: "Invalid --timeout: '$v'" }
+                std.Overflow { .. } => fail CliError { exit_code: 2, message: "Invalid --timeout: '$v'" }
+            }
+            i = next_i
+        } else if flag == "--until" {
+            let (v, next_i) = next_opt_val(args, i, inline_val, "--until")?
+            until_kinds = []
+            for part in v.split(",") {
+                let k = part.trim()
+                if !k.is_empty() {
+                    until_kinds.push(k)
+                }
+            }
+            i = next_i
+        } else {
+            fail CliError { exit_code: 2, message: "Unknown option for 'wait': $raw" }
+        }
+    }
+
+    let cursor: u64 = match explicit_after {
+        .Some(s) => s
+        .None => {
+            // Start from the latest recorded event seq so we wait for new transitions only.
+            let req = http.ClientRequest.get("$url/api/events?after=0&limit=500")
+                .with_timeout(cli_http_timeout(10_000))
+            let raw = execute_http_text(req)?
+            let existing = std.json.decode<Vec<core.PrintEvent>>(raw) catch {
+                std.json.Bad { .. } => []
+            }
+            let max_seq: u64 = 0
+            for ev in existing {
+                if ev.seq > max_seq {
+                    max_seq = ev.seq
+                }
+            }
+            max_seq
+        }
+    }
+
+    let start_ms = server.now_ms()
+    loop {
+        let req = http.ClientRequest.get("$url/api/events?after=$cursor&limit=100")
+            .with_timeout(cli_http_timeout(10_000))
+        match try execute_http_text(req) {
+            .Ok(raw) => {
+                let events = std.json.decode<Vec<core.PrintEvent>>(raw) catch {
+                    std.json.Bad { .. } => []
+                }
+                for ev in events {
+                    if ev.seq > cursor {
+                        if as_json {
+                            println_out(std.json.encode(ev))
+                        } else {
+                            println_out(format_event_line(ev))
+                        }
+                        cursor = ev.seq
+                        if until_kinds.contains(ev.kind) {
+                            return ()
+                        }
+                    }
+                }
+            }
+            .Err(CliError { message, .. }) => {
+                std.sys.Stdio.eprintln("wait: $message")
+            }
+        }
+        if timeout_sec > 0 {
+            let elapsed_ms = server.now_ms() - start_ms
+            if elapsed_ms >= timeout_sec * 1000 {
+                fail CliError { exit_code: 124, message: "Timed out waiting for event after ${timeout_sec}s" }
+            }
+        }
+        std.time.sleep(std.time.seconds(1))
+    }
+}
+
 priv fn cmd_watch(base_url: str, args: [str]) needs {
     std.sys.Clock,
     std.sys.Signals,
@@ -1465,6 +1583,8 @@ pub fn run_cli(args: [str]) -> u8 needs {
             cmd_events(cfg.api_url, sub_args.view_of())?
         } else if cmd == "watch" {
             cmd_watch(cfg.api_url, sub_args.view_of())?
+        } else if cmd == "wait" {
+            cmd_wait(cfg.api_url, sub_args.view_of())?
         } else {
             fail CliError { exit_code: 2, message: "Unknown command: '$cmd' (run 'bloodprint --help')" }
         }

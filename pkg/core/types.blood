@@ -70,6 +70,10 @@ pub struct HmsAlert {
 pub struct PrinterState {
     pub connected: bool = false
     pub gcode_state: str = "UNKNOWN"
+    pub stage_id: i64 = -1
+    pub stage_name: str = ""
+    pub print_error: u64 = 0
+    pub print_error_msg: str = ""
     pub subtask_name: str = ""
     pub gcode_file: str = ""
     pub progress_pct: u64 = 0

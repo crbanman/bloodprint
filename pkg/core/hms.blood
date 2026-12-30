@@ -73,3 +73,64 @@ pub fn decode_hms(attr: u64, code: u64) -> HmsAlert {
         message: message
     }
 }
+
+/// Decodes Bambu Lab `stg_cur` stage ID into a clean human/agent-friendly stage name.
+pub fn decode_stage(stg_cur: i64) -> str {
+    match stg_cur {
+        0 => "printing"
+        1 => "bed_leveling"
+        2 => "heating_bed"
+        3 => "sweeping_xy_mech"
+        4 => "changing_filament"
+        5 => "m400_pause"
+        6 => "paused_filament_runout"
+        7 => "heating_nozzle"
+        8 => "calibrating_flow"
+        9 => "scanning_bed_surface"
+        10 => "inspecting_first_layer"
+        11 => "identifying_build_plate"
+        12 => "calibrating_micro_lidar"
+        13 => "homing"
+        14 => "cleaning_nozzle"
+        15 => "checking_extruder_temp"
+        16 => "paused_by_user"
+        17 => "paused_front_cover"
+        18 => "calibrating_micro_lidar"
+        19 => "calibrating_extrusion"
+        20 => "paused_nozzle_temp"
+        21 => "paused_heatbed_temp"
+        22 => "filament_unloading"
+        23 => "paused_skipped_step"
+        24 => "loading_filament"
+        25 => "calibrating_motor_noise"
+        26 => "paused_ams_lost"
+        27 => "paused_low_fan_speed"
+        28 => "paused_chamber_temp"
+        29 => "cooling_chamber"
+        30 => "paused_gcode"
+        54 => "heating_bed"
+        255 => "idle"
+        -1 => "idle"
+        _ => "stage_$stg_cur"
+    }
+}
+
+/// Decodes Bambu Lab `print_error` integer code into a readable reason (empty if 0).
+pub fn decode_print_error(code: u64) -> str {
+    if code == 0 {
+        return ""
+    }
+    let hex = format_hms_code(code, 0)
+    let prefix = hex[0..9].clone()
+    match prefix {
+        "0300_400C" => "Build plate localization marker mismatch (wrong plate type selected in slicer)"
+        "0300_4000" => "Print paused by user"
+        "0300_4002" => "Print paused due to filament runout"
+        "0300_4004" => "Print paused: toolhead front cover detached"
+        "0300_4005" => "Print paused: heatbed homing abnormal"
+        "0500_400E" => "Print cancelled by user"
+        "0700_2000" => "AMS filament feed or runout issue"
+        "0C00_0300" => "AI camera detected possible print defect (spaghetti/first layer)"
+        _ => "Printer error code $prefix (raw=$code)"
+    }
+}

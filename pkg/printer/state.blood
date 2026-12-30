@@ -417,6 +417,9 @@ pub fn merge_report_json(
 
     // Snapshot previous state for transition detection
     let prev_gcode_state = state.gcode_state.clone()
+    let prev_stage_id = state.stage_id
+    let prev_stage_name = state.stage_name.clone()
+    let prev_print_error = state.print_error
     let prev_progress_pct = state.progress_pct
     let prev_layer_num = state.layer_num
     let prev_ams_sig = ams_signature(state)
@@ -517,6 +520,16 @@ pub fn merge_report_json(
             if cur_as_str(f.value) is .Some(s) {
                 state.wifi_signal = s
             }
+        } else if f.key_eq("stg_cur") {
+            if cur_as_i64_flex(f.value) is .Some(stg) {
+                state.stage_id = stg
+                state.stage_name = core.decode_stage(stg)
+            }
+        } else if f.key_eq("print_error") {
+            if cur_as_u64_flex(f.value) is .Some(pe) {
+                state.print_error = pe
+                state.print_error_msg = core.decode_print_error(pe)
+            }
         } else if f.key_eq("lights_report") {
             parse_lights_report(mut state, f.value)
         } else if f.key_eq("ams") {
@@ -552,11 +565,28 @@ pub fn merge_report_json(
     }
 
     if state.gcode_state == "PAUSE" && prev_gcode_state != "PAUSE" {
+        let reason = if !state.print_error_msg.is_empty() {
+            " — ${state.print_error_msg}"
+        } else if !state.stage_name.is_empty() && state.stage_name != "idle" && state.stage_name != "printing" {
+            " (${state.stage_name})"
+        } else {
+            ""
+        }
         events.push(core.PrintEvent {
             seq: 0
             kind: "print.paused"
             ts_ms: now_ms
-            summary: "Print paused at ${state.progress_pct}% (layer ${state.layer_num}/${state.total_layer_num})"
+            summary: "Print paused at ${state.progress_pct}% (layer ${state.layer_num}/${state.total_layer_num})$reason"
+            payload_json: make_state_payload(state)
+        })
+    }
+
+    if state.print_error != 0 && state.print_error != prev_print_error {
+        events.push(core.PrintEvent {
+            seq: 0
+            kind: "hms.alert"
+            ts_ms: now_ms
+            summary: "Printer error: ${state.print_error_msg}"
             payload_json: make_state_payload(state)
         })
     }
@@ -582,6 +612,38 @@ pub fn merge_report_json(
     }
 
     if state.gcode_state == "RUNNING" {
+        if !state.stage_name.is_empty() && state.stage_name != "idle" && state.stage_name != prev_stage_name {
+            events.push(core.PrintEvent {
+                seq: 0
+                kind: "print.stage_changed"
+                ts_ms: now_ms
+                summary: "Stage: ${state.stage_name} (${state.progress_pct}%, layer ${state.layer_num}/${state.total_layer_num})"
+                payload_json: make_state_payload(state)
+            })
+        }
+
+        let entered_printing = (prev_stage_id > 0 && prev_stage_id != 255 && state.stage_id == 0)
+            || (prev_layer_num == 0 && state.layer_num >= 1)
+        if entered_printing {
+            events.push(core.PrintEvent {
+                seq: 0
+                kind: "print.prep_complete"
+                ts_ms: now_ms
+                summary: "Calibration & prep complete; printing started (layer ${state.layer_num}/${state.total_layer_num})"
+                payload_json: make_state_payload(state)
+            })
+        }
+
+        if prev_layer_num < 2 && state.layer_num >= 2 {
+            events.push(core.PrintEvent {
+                seq: 0
+                kind: "print.first_layer_done"
+                ts_ms: now_ms
+                summary: "First layer complete (now on layer ${state.layer_num}/${state.total_layer_num})"
+                payload_json: make_state_payload(state)
+            })
+        }
+
         let prev_bucket = prev_progress_pct / 5
         let curr_bucket = state.progress_pct / 5
         if curr_bucket != prev_bucket || state.layer_num != prev_layer_num {

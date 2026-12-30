@@ -1,5 +1,108 @@
 namespace slicer
 
+/// Flattens a BBL/OrcaSlicer process profile JSON by recursively merging its `inherits` chain
+/// inside `datadir`, dropping `inherits`, and overlaying `opts` (including `curr_bed_type`).
+priv fn load_merged_process_map(
+    datadir: str,
+    profile_name_or_path: str,
+    depth: u64,
+    mut merged: Map<str, std.json.Value>,
+) -> bool needs { std.sys.Fs } {
+    if depth > 8 || profile_name_or_path.is_empty() {
+        return false
+    }
+    let path_opt: Option<str> = if std.sys.Fs.exists(profile_name_or_path) catch { std.sys.IoError { .. } => false } {
+        .Some(profile_name_or_path.clone())
+    } else {
+        find_profile_json(datadir, "process", profile_name_or_path)
+    }
+    let .Some(path) = path_opt else {
+        return false
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return false
+    }
+    let parent_name = ""
+    if val.get_view("inherits") is .Some(iv) {
+        if iv.as_str() is .Some(ps) {
+            parent_name = ps.trim()
+        }
+    }
+    if !parent_name.is_empty() {
+        let _ = load_merged_process_map(datadir, parent_name, depth + 1, mut merged)
+    }
+    match move val {
+        std.json.Value.Object { keys, values } => {
+            let n = keys.len()
+            for i in 0..n {
+                let k = keys[i].clone()
+                if k == "inherits" {
+                    continue
+                }
+                merged.insert(move k, values[i].clone())
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn build_flattened_process_json(
+    datadir: str,
+    override_name: str,
+    opts: core.SliceOptions,
+) -> Option<str> needs { std.sys.Fs } {
+    let base_name = if opts.process_profile.trim().is_empty() {
+        "0.20mm Standard @BBL X1C"
+    } else {
+        opts.process_profile.trim()
+    }
+    let merged: Map<str, std.json.Value> = Map.new()
+    if !load_merged_process_map(datadir, base_name, 0, mut merged) {
+        return build_process_override_json(override_name, opts)
+    }
+    merged.insert("type", std.json.Value.Str { value: "process" })
+    merged.insert("name", std.json.Value.Str { value: override_name.clone() })
+    merged.insert("from", std.json.Value.Str { value: "User" })
+    if !opts.plate_type.trim().is_empty() {
+        merged.insert("curr_bed_type", std.json.Value.Str { value: opts.plate_type.trim() })
+    }
+    if opts.layer_height is .Some(lh) {
+        merged.insert("layer_height", std.json.Value.Str { value: std.json.Value.from_f64(lh).encode() })
+    }
+    if opts.infill_pct is .Some(pct) {
+        merged.insert("sparse_infill_density", std.json.Value.Str { value: "${pct}%" })
+    }
+    if opts.supports {
+        merged.insert("enable_support", std.json.Value.Str { value: "1" })
+    }
+    if opts.brim {
+        merged.insert("brim_type", std.json.Value.Str { value: "outer_only" })
+    }
+
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_byte('{')
+    let first = true
+    for k in merged.keys_view() {
+        if merged.get_view(k) is .Some(v) {
+            if !first {
+                out.push_byte(',')
+            }
+            first = false
+            out.push_str(std.json.encode(k))
+            out.push_byte(':')
+            out.push_str(v.encode())
+        }
+    }
+    out.push_byte('}')
+    let json_text = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(json_text)
+}
+
 /// Build an OrcaSlicer process override JSON when any process-level override option is set.
 /// Returns `.None` when no overrides are requested.
 pub fn build_process_override_json(name: str, opts: core.SliceOptions) -> Option<str> {
@@ -335,7 +438,7 @@ pub fn slice_model(
     let override_path = if output_dir.is_empty() { override_name.clone() } else { std.path.join(output_dir, override_name) }
 
     let has_override = false
-    if build_process_override_json("bloodprint_override_$slice_id", opts) is .Some(override_json) {
+    if build_flattened_process_json(cfg.slicer_datadir, "bloodprint_override_$slice_id", opts) is .Some(override_json) {
         std.sys.write_text(override_path, override_json) catch {
             err => fail io_err("failed to write process override JSON", err)
         }

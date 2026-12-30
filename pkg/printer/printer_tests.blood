@@ -281,11 +281,18 @@ test "state_merge_incremental_ams_hms_and_events" {
     assert(ev5[0].kind == "print.progress")
     assert(st.remaining_min == 42)
 
-    // 6. Layer change within same 5% bucket (5 -> 6%, layer 0 -> 1) -> emits print.progress
+    // 6. Layer change within same 5% bucket (5 -> 6%, layer 0 -> 1) -> emits print.prep_complete + print.progress
     let r6 = "{\"print\":{\"mc_percent\":6,\"layer_num\":1}}"
     let ev6 = merge_report_json(mut st, r6, 6000)
-    assert(ev6.len() == 1)
-    assert(ev6[0].kind == "print.progress")
+    assert(ev6.len() == 2)
+    assert(ev6[0].kind == "print.prep_complete")
+    assert(ev6[1].kind == "print.progress")
+
+    // 6b. Layer 1 -> 2 emits print.first_layer_done + print.progress
+    let ev6b = merge_report_json(mut st, "{\"print\":{\"layer_num\":2}}", 6500)
+    assert(ev6b.len() == 2)
+    assert(ev6b[0].kind == "print.first_layer_done")
+    assert(ev6b[1].kind == "print.progress")
 
     // 7. HMS alert appears -> emits hms.alert once; repeated same HMS -> NOT duplicated
     let r7 = "{\"print\":{\"hms\":[{\"attr\":117448704,\"code\":131076}]}}"
