@@ -1,0 +1,139 @@
+namespace store
+
+priv const MASTER_KEY_LEN: u64 = 32
+priv const GCM_NONCE_LEN: u64 = 12
+priv const GCM_TAG_LEN: u64 = 16
+priv const MIN_SEALED_LEN: u64 = 28
+
+priv fn crypto_err_message(e: crypto.Error) -> str {
+    match e {
+        .AuthFailed => "authentication failed"
+        .InputTooLong => "input too long"
+        .InvalidKeyLength => "invalid key length"
+        .InvalidNonceLength => "invalid nonce length"
+        .InvalidSignatureLength => "invalid signature length"
+        .InvalidOutputLength => "invalid output length"
+        .InvalidParams => "invalid parameters"
+        .Unsupported => "unsupported crypto operation"
+        .Backend => "crypto backend failure"
+    }
+}
+
+priv fn draw_random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { StoreError } {
+    let bytes = try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        _ => fail StoreError { message: "failed to generate random bytes" }
+    }
+    if bytes.len() != n {
+        fail StoreError { message: "short random read: expected $n bytes" }
+    }
+    bytes
+}
+
+pub fn load_or_create_master_key(data_dir: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { StoreError } {
+    try {
+        std.sys.Fs.make_dir_all(data_dir)?
+    } catch {
+        e => fail StoreError { message: "failed to create data_dir '$data_dir': ${e.path}" }
+    }
+    let key_path = std.path.join(data_dir, "master.key")
+    let has_key = try {
+        std.sys.Fs.exists(key_path)?
+    } catch {
+        e => fail StoreError { message: "failed to stat master.key: ${e.path}" }
+    }
+    if has_key {
+        let key = try {
+            std.sys.Fs.read(key_path)?
+        } catch {
+            e => fail StoreError { message: "failed to read master.key: ${e.path}" }
+        }
+        if key.len() != MASTER_KEY_LEN {
+            fail StoreError { message: "invalid master.key length: expected 32 bytes, got ${key.len()}" }
+        }
+        return key
+    }
+    let key = draw_random_bytes(MASTER_KEY_LEN)?
+    try {
+        std.sys.Fs.write(key_path, key)?
+    } catch {
+        e => fail StoreError { message: "failed to write master.key: ${e.path}" }
+    }
+    key
+}
+
+pub fn seal_secret(key: [u8], plaintext: [u8]) -> Vec<u8> needs { std.sys.Random, crypto.Crypto } fails { StoreError } {
+    if key.len != MASTER_KEY_LEN {
+        fail StoreError { message: "invalid master key length: expected 32 bytes" }
+    }
+    let nonce_bytes = draw_random_bytes(GCM_NONCE_LEN)?
+    let aes_key = try {
+        crypto.aes_gcm.Key.from_bytes(key)?
+    } catch {
+        e => fail StoreError { message: "aes_gcm key init failed: ${crypto_err_message(e)}" }
+    }
+    defer crypto.aes_gcm.Key.wipe(move aes_key)
+    let nonce = try {
+        crypto.aes_gcm.Nonce.from_bytes(nonce_bytes.view_of())?
+    } catch {
+        e => fail StoreError { message: "aes_gcm nonce init failed: ${crypto_err_message(e)}" }
+    }
+    let sealed = try {
+        aes_key.seal(nonce, b"bloodprint.printer_config.v1", plaintext)?
+    } catch {
+        e => fail StoreError { message: "secret encryption failed: ${crypto_err_message(e)}" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(GCM_NONCE_LEN + sealed.len())
+    out.push_bytes(nonce_bytes.view_of())
+    out.push_bytes(sealed.view_of())
+    out
+}
+
+pub fn open_secret(key: [u8], blob: [u8]) -> Vec<u8> needs { crypto.Crypto } fails { StoreError } {
+    if key.len != MASTER_KEY_LEN {
+        fail StoreError { message: "invalid master key length: expected 32 bytes" }
+    }
+    if blob.len < MIN_SEALED_LEN {
+        fail StoreError { message: "encrypted blob too short: got ${blob.len} bytes" }
+    }
+    let aes_key = try {
+        crypto.aes_gcm.Key.from_bytes(key)?
+    } catch {
+        e => fail StoreError { message: "aes_gcm key init failed: ${crypto_err_message(e)}" }
+    }
+    defer crypto.aes_gcm.Key.wipe(move aes_key)
+    let nonce = try {
+        crypto.aes_gcm.Nonce.from_bytes(blob[0..GCM_NONCE_LEN])?
+    } catch {
+        e => fail StoreError { message: "aes_gcm nonce decode failed: ${crypto_err_message(e)}" }
+    }
+    let plain = try {
+        aes_key.open(nonce, b"bloodprint.printer_config.v1", blob[GCM_NONCE_LEN..])?
+    } catch {
+        e => fail StoreError { message: "secret decryption failed: ${crypto_err_message(e)}" }
+    }
+    plain
+}
+
+pub fn wipe_key_vec(mut key: Vec<u8>) {
+    let i: u64 = 0
+    while i < key.len() {
+        key[i] = 0
+        i += 1
+    }
+    key.clear()
+}
+
+pub fn random_hex_token(byte_len: u64) -> str needs { std.sys.Random } fails { StoreError } {
+    let raw = draw_random_bytes(byte_len)?
+    let out = std.bytes.Bytes.with_capacity(byte_len * 2)
+    for b in raw {
+        out.push_hex(b.to_u64(), 2, .Lower)
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        _ => fail StoreError { message: "failed to encode hex token" }
+    }
+}

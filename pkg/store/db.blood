@@ -1,0 +1,424 @@
+namespace store
+
+priv const DB_FILENAME: str = "bloodprint.db"
+
+priv const SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS kv_store (
+    k TEXT PRIMARY KEY,
+    val_text TEXT,
+    val_blob BLOB,
+    updated_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    name TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    summary TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS webhooks (
+    id TEXT PRIMARY KEY,
+    url TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    created_ms INTEGER NOT NULL,
+    json TEXT NOT NULL
+);
+"""
+
+priv fn db_err(op: str, e: bsqlite.Error) -> StoreError {
+    StoreError { message: "sqlite $op failed: ${bsqlite.error_text(e)}" }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+priv fn clamp_limit_i64(limit: u64) -> i64 {
+    let max_i64: u64 = 9_223_372_036_854_775_807
+    if limit > max_i64 { max_i64.to_i64() } else { limit.to_i64() }
+}
+
+priv fn val_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn val_int(v: i64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(v)
+}
+
+priv fn val_u64(v: u64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(v.to_i64())
+}
+
+priv fn val_blob(move b: Vec<u8>) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Blob(move b)
+}
+
+priv fn cell_text(rs: bsqlite.RowSet, row: u64, col: u64) -> str fails { StoreError } {
+    let .Some(v) = rs.cell(row, col) else {
+        fail StoreError { message: "missing sqlite text cell ($row, $col)" }
+    }
+    match v {
+        .Text(b) => {
+            try {
+                std.text.from_utf8_slice(b.view_of())?
+            } catch {
+                _ => fail StoreError { message: "invalid utf-8 in sqlite text cell" }
+            }
+        }
+        _ => fail StoreError { message: "unexpected non-text sqlite cell" }
+    }
+}
+
+priv fn cell_opt_text(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> fails { StoreError } {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    match v {
+        .Null => .None
+        .Text(b) => {
+            let s = try {
+                std.text.from_utf8_slice(b.view_of())?
+            } catch {
+                _ => fail StoreError { message: "invalid utf-8 in sqlite text cell" }
+            }
+            .Some(s)
+        }
+        _ => fail StoreError { message: "unexpected non-text sqlite cell" }
+    }
+}
+
+priv fn cell_opt_blob(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<Vec<u8>> fails { StoreError } {
+    let .Some(v) = rs.cell(row, col) else { return .None }
+    match v {
+        .Null => .None
+        .Blob(b) => .Some(b.clone())
+        _ => fail StoreError { message: "unexpected non-blob sqlite cell" }
+    }
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { StoreError } {
+    let .Some(v) = rs.cell(row, col) else {
+        fail StoreError { message: "missing sqlite integer cell ($row, $col)" }
+    }
+    match v {
+        .Int(n) => n
+        _ => fail StoreError { message: "unexpected non-integer sqlite cell" }
+    }
+}
+
+priv fn cell_u64(rs: bsqlite.RowSet, row: u64, col: u64) -> u64 fails { StoreError } {
+    let n = cell_i64(rs, row, col)?
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+priv fn open_db(data_dir: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let path = std.path.join(data_dir, DB_FILENAME)
+    let db = try {
+        bsqlite.Database.open_rw(path)?
+    } catch {
+        e => fail db_err("open_rw", e)
+    }
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000 })
+    match (try db.seed_random()) {
+        .Ok(_) => ()
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail db_err("seed_random", e)
+        }
+    }
+    db
+}
+
+priv fn db_init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError } {
+    try {
+        let _ = db.exec(SCHEMA_SQL)?
+    } catch {
+        e => fail db_err("init_schema", e)
+    }
+}
+
+priv fn db_kv_set_blob(
+    mut db: bsqlite.Database,
+    key: str,
+    move blob: Vec<u8>,
+    updated_ms: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(key)
+        val_blob(move blob)
+        val_u64(updated_ms)
+    ]
+    try {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO kv_store (k, val_text, val_blob, updated_ms) VALUES (?, NULL, ?, ?)",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail db_err("kv_set_blob", e)
+    }
+}
+
+priv fn db_kv_get_blob(
+    mut db: bsqlite.Database,
+    key: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(key)]
+    let rs = try {
+        db.query_params("SELECT val_blob FROM kv_store WHERE k = ?", params.view_of())?
+    } catch {
+        e => fail db_err("kv_get_blob", e)
+    }
+    if rs.is_empty() { return .None }
+    cell_opt_blob(rs, 0, 0)?
+}
+
+priv fn db_kv_set_text(
+    mut db: bsqlite.Database,
+    key: str,
+    value: str,
+    updated_ms: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(key)
+        val_text(value)
+        val_u64(updated_ms)
+    ]
+    try {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO kv_store (k, val_text, val_blob, updated_ms) VALUES (?, ?, NULL, ?)",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail db_err("kv_set_text", e)
+    }
+}
+
+priv fn db_kv_get_text(
+    mut db: bsqlite.Database,
+    key: str,
+) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(key)]
+    let rs = try {
+        db.query_params("SELECT val_text FROM kv_store WHERE k = ?", params.view_of())?
+    } catch {
+        e => fail db_err("kv_get_text", e)
+    }
+    if rs.is_empty() { return .None }
+    cell_opt_text(rs, 0, 0)?
+}
+
+priv fn db_save_job(
+    mut db: bsqlite.Database,
+    job: core.PrintJob,
+) needs { std.sys.Fs } fails { StoreError } {
+    let encoded = std.json.encode(job)
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(job.id)
+        val_text(job.status)
+        val_text(job.name)
+        val_u64(job.created_ms)
+        val_u64(job.updated_ms)
+        val_text(encoded)
+    ]
+    try {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO jobs (id, status, name, created_ms, updated_ms, json) VALUES (?, ?, ?, ?, ?, ?)",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail db_err("save_job", e)
+    }
+}
+
+priv fn db_get_job(
+    mut db: bsqlite.Database,
+    id: str,
+) -> Option<core.PrintJob> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(id)]
+    let rs = try {
+        db.query_params("SELECT json FROM jobs WHERE id = ?", params.view_of())?
+    } catch {
+        e => fail db_err("get_job", e)
+    }
+    if rs.is_empty() { return .None }
+    let raw = cell_text(rs, 0, 0)?
+    let job = try {
+        std.json.decode<core.PrintJob>(raw)?
+    } catch {
+        _ => fail StoreError { message: "failed to decode job json for '$id'" }
+    }
+    .Some(move job)
+}
+
+priv fn db_list_jobs(
+    mut db: bsqlite.Database,
+    limit: u64,
+) -> Vec<core.PrintJob> needs { std.sys.Fs } fails { StoreError } {
+    if limit == 0 { return [] }
+    let params: Vec<bsqlite.OwnedVal> = [val_int(clamp_limit_i64(limit))]
+    let rs = try {
+        db.query_params(
+            "SELECT json FROM jobs ORDER BY updated_ms DESC, created_ms DESC, id DESC LIMIT ?",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail db_err("list_jobs", e)
+    }
+    let out: Vec<core.PrintJob> = Vec.with_capacity(rs.len())
+    for i in 0..rs.len() {
+        let raw = cell_text(rs, i, 0)?
+        let job = try {
+            std.json.decode<core.PrintJob>(raw)?
+        } catch {
+            _ => fail StoreError { message: "failed to decode job json at row $i" }
+        }
+        out.push(move job)
+    }
+    out
+}
+
+priv fn db_max_event_seq(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let rs = try {
+        db.query("SELECT COALESCE(MAX(seq), 0) FROM events")?
+    } catch {
+        e => fail db_err("max_event_seq", e)
+    }
+    if rs.is_empty() { return 0 }
+    cell_u64(rs, 0, 0)?
+}
+
+priv fn db_insert_event(
+    mut db: bsqlite.Database,
+    kind: str,
+    summary: str,
+    payload_json: str,
+    ts_ms: u64,
+) -> core.PrintEvent needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(kind)
+        val_u64(ts_ms)
+        val_text(summary)
+        val_text(payload_json)
+    ]
+    let rs = try {
+        db.returning_params(
+            "INSERT INTO events (kind, ts_ms, summary, payload_json) VALUES (?, ?, ?, ?) RETURNING seq",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail db_err("insert_event", e)
+    }
+    if rs.is_empty() {
+        fail StoreError { message: "insert_event did not return seq" }
+    }
+    let seq = cell_u64(rs, 0, 0)?
+    core.PrintEvent {
+        seq: seq
+        kind: kind.clone()
+        ts_ms: ts_ms
+        summary: summary.clone()
+        payload_json: payload_json.clone()
+    }
+}
+
+priv fn db_list_events_after(
+    mut db: bsqlite.Database,
+    after_seq: u64,
+    limit: u64,
+) -> Vec<core.PrintEvent> needs { std.sys.Fs } fails { StoreError } {
+    if limit == 0 { return [] }
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_u64(after_seq)
+        val_int(clamp_limit_i64(limit))
+    ]
+    let rs = try {
+        db.query_params(
+            "SELECT seq, kind, ts_ms, summary, payload_json FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail db_err("list_events_after", e)
+    }
+    let out: Vec<core.PrintEvent> = Vec.with_capacity(rs.len())
+    for i in 0..rs.len() {
+        let seq = cell_u64(rs, i, 0)?
+        let kind = cell_text(rs, i, 1)?
+        let ts_ms = cell_u64(rs, i, 2)?
+        let summary = cell_text(rs, i, 3)?
+        let payload_json = cell_text(rs, i, 4)?
+        out.push(core.PrintEvent {
+            seq: seq
+            kind: kind
+            ts_ms: ts_ms
+            summary: summary
+            payload_json: payload_json
+        })
+    }
+    out
+}
+
+priv fn db_add_webhook(
+    mut db: bsqlite.Database,
+    sub: core.WebhookSub,
+) needs { std.sys.Fs } fails { StoreError } {
+    let encoded = std.json.encode(sub)
+    let enabled_i: i64 = if sub.enabled { 1 } else { 0 }
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(sub.id)
+        val_text(sub.url)
+        val_int(enabled_i)
+        val_u64(sub.created_ms)
+        val_text(encoded)
+    ]
+    try {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO webhooks (id, url, enabled, created_ms, json) VALUES (?, ?, ?, ?, ?)",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail db_err("add_webhook", e)
+    }
+}
+
+priv fn db_delete_webhook(
+    mut db: bsqlite.Database,
+    id: str,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(id)]
+    let changed = try {
+        db.exec_params("DELETE FROM webhooks WHERE id = ?", params.view_of())?
+    } catch {
+        e => fail db_err("delete_webhook", e)
+    }
+    changed > 0
+}
+
+priv fn db_list_webhooks(
+    mut db: bsqlite.Database,
+) -> Vec<core.WebhookSub> needs { std.sys.Fs } fails { StoreError } {
+    let rs = try {
+        db.query("SELECT json FROM webhooks ORDER BY created_ms ASC, id ASC")?
+    } catch {
+        e => fail db_err("list_webhooks", e)
+    }
+    let out: Vec<core.WebhookSub> = Vec.with_capacity(rs.len())
+    for i in 0..rs.len() {
+        let raw = cell_text(rs, i, 0)?
+        let sub = try {
+            std.json.decode<core.WebhookSub>(raw)?
+        } catch {
+            _ => fail StoreError { message: "failed to decode webhook json at row $i" }
+        }
+        out.push(move sub)
+    }
+    out
+}

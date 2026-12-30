@@ -1,12 +1,17 @@
 namespace store
 
-@derive(Eq)
+priv const KV_PRINTER_CONFIG: str = "printer_config"
+priv const KV_SAFETY_STATE: str = "safety_state"
+priv const KV_SETTING_PREFIX: str = "setting:"
+
+@derive(Eq, std.Show)
 pub struct StoreError {
     pub message: str
 }
 
 priv linear struct StoreInner {
     pub data_dir: str
+    pub master_key: Vec<u8>
     pub subs: Vec<std.sync.Sink<core.PrintEvent>>
     pub next_seq: u64
 }
@@ -15,12 +20,73 @@ pub linear struct Store {
     priv inner: std.sync.Shared<std.sync.Mutex<StoreInner>>
 }
 
+priv fn clone_event(ev: core.PrintEvent) -> core.PrintEvent {
+    core.PrintEvent {
+        seq: ev.seq
+        kind: ev.kind.clone()
+        ts_ms: ev.ts_ms
+        summary: ev.summary.clone()
+        payload_json: ev.payload_json.clone()
+    }
+}
+
+priv fn load_safety_from_db(mut db: bsqlite.Database) -> core.SafetyState needs { std.sys.Fs } fails { StoreError } {
+    let .Some(raw) = db_kv_get_text(mut db, KV_SAFETY_STATE)? else {
+        return core.SafetyState {}
+    }
+    try {
+        std.json.decode<core.SafetyState>(raw)?
+    } catch {
+        _ => fail StoreError { message: "failed to decode safety_state json" }
+    }
+}
+
+priv fn save_safety_to_db(
+    mut db: bsqlite.Database,
+    state: core.SafetyState,
+    updated_ms: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let encoded = std.json.encode(state)
+    db_kv_set_text(mut db, KV_SAFETY_STATE, encoded, updated_ms)?
+}
+
+priv fn fanout_event(mut subs: Vec<std.sync.Sink<core.PrintEvent>>, ev: core.PrintEvent) {
+    let kept: Vec<std.sync.Sink<core.PrintEvent>> = Vec.new_linear<std.sync.Sink<core.PrintEvent>>()
+    while !subs.is_empty_linear() {
+        match move (try subs.pop_linear()) {
+            .Ok(sink) => {
+                match sink.try_send(clone_event(ev)) {
+                    .Ok(_) => kept.push_linear(move sink)
+                    .Err(std.sync.SendError.Full { item: _ }) => kept.push_linear(move sink)
+                    .Err(std.sync.SendError.Closed { item: _ }) => std.sync.Sink.release(move sink)
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    while !kept.is_empty_linear() {
+        match move (try kept.pop_linear()) {
+            .Ok(sink) => subs.push_linear(move sink)
+            .Err(_) => ()
+        }
+    }
+    kept.drain_with { move sink =>
+        std.sync.Sink.release(move sink)
+    }
+}
+
 pub fn Store.open(data_dir: str) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto } fails { StoreError } {
+    let master_key = load_or_create_master_key(data_dir)?
+    let db = open_db(data_dir)?
+    defer bsqlite.Database.close(move db)
+    db_init_schema(mut db)?
+    let max_seq = db_max_event_seq(mut db)?
     Store {
         inner: std.sync.Shared.new_mutex(StoreInner {
             data_dir: data_dir.clone()
+            master_key: move master_key
             subs: Vec.new_linear<std.sync.Sink<core.PrintEvent>>()
-            next_seq: 1
+            next_seq: max_seq + 1
         })
     }
 }
@@ -32,7 +98,8 @@ pub fn Store.share(s: Store) -> Store {
 pub fn Store.release(move s: Store) {
     let Store { inner } = move s
     std.sync.Shared.release_mutex_with(move inner) { move st =>
-        let StoreInner { data_dir: _, subs, next_seq: _ } = move st
+        let StoreInner { data_dir: _, master_key, subs, next_seq: _ } = move st
+        wipe_key_vec(mut master_key)
         subs.drain_with { move sink =>
             std.sync.Sink.release(move sink)
         }
@@ -54,69 +121,125 @@ pub fn Store.subscribe_events(s: Store) -> std.sync.Channel<core.PrintEvent> {
 
 pub fn Store.save_printer_config(
     s: Store,
-    _cfg: core.PrinterConfig,
+    cfg: core.PrinterConfig,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto } fails { StoreError } {
-    let _ = s.data_dir()
+    let plain_json = std.json.encode(cfg)
+    let plain_bytes = std.bytes.of_str(plain_json)
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let sealed = seal_secret(st.master_key.view_of(), plain_bytes.view_of())?
+        let db = open_db(st.data_dir)?
+        defer bsqlite.Database.close(move db)
+        db_kv_set_blob(mut db, KV_PRINTER_CONFIG, move sealed, now_ms())?
+    })
 }
 
 pub fn Store.load_printer_config(
     s: Store,
 ) -> Option<core.PrinterConfig> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto } fails { StoreError } {
-    let _ = s.data_dir()
-    .None
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let db = open_db(st.data_dir)?
+        defer bsqlite.Database.close(move db)
+        match db_kv_get_blob(mut db, KV_PRINTER_CONFIG)? {
+            .None => Option.None
+            .Some(blob) => {
+                let plain_bytes = open_secret(st.master_key.view_of(), blob.view_of())?
+                let plain_json = try {
+                    std.text.from_utf8(plain_bytes)?
+                } catch {
+                    _ => fail StoreError { message: "decrypted printer_config is not valid utf-8" }
+                }
+                let cfg = try {
+                    std.json.decode<core.PrinterConfig>(plain_json)?
+                } catch {
+                    _ => fail StoreError { message: "failed to decode decrypted printer_config json" }
+                }
+                Option.Some(move cfg)
+            }
+        }
+    })
 }
 
 pub fn Store.get_safety(
     s: Store,
 ) -> core.SafetyState needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { StoreError } {
-    let _ = s.data_dir()
-    core.SafetyState {}
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let db = open_db(st.data_dir)?
+        defer bsqlite.Database.close(move db)
+        load_safety_from_db(mut db)?
+    })
 }
 
 pub fn Store.set_plate_clear(
     s: Store,
     clear: bool,
     note: str,
-    now_ms: u64,
+    now_ms_val: u64,
 ) -> core.SafetyState needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { StoreError } {
-    let _ = s.data_dir()
-    core.SafetyState {
-        plate_clear: clear
-        plate_updated_ms: now_ms
-        plate_note: note.clone()
-        require_manual_approval: false
-    }
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let db = open_db(st.data_dir)?
+        defer bsqlite.Database.close(move db)
+        let cur = load_safety_from_db(mut db)?
+        let updated = core.SafetyState {
+            plate_clear: clear
+            plate_updated_ms: now_ms_val
+            plate_note: note.clone()
+            require_manual_approval: cur.require_manual_approval
+        }
+        save_safety_to_db(mut db, updated, now_ms_val)?
+        updated
+    })
 }
 
 pub fn Store.set_manual_approval(
     s: Store,
     required: bool,
 ) -> core.SafetyState needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { StoreError } {
-    let _ = s.data_dir()
-    core.SafetyState { require_manual_approval: required }
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let db = open_db(st.data_dir)?
+        defer bsqlite.Database.close(move db)
+        let cur = load_safety_from_db(mut db)?
+        let updated = core.SafetyState {
+            plate_clear: cur.plate_clear
+            plate_updated_ms: cur.plate_updated_ms
+            plate_note: cur.plate_note.clone()
+            require_manual_approval: required
+        }
+        save_safety_to_db(mut db, updated, now_ms())?
+        updated
+    })
 }
 
 pub fn Store.save_job(
     s: Store,
-    _job: core.PrintJob,
+    job: core.PrintJob,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { StoreError } {
-    let _ = s.data_dir()
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let db = open_db(st.data_dir)?
+        defer bsqlite.Database.close(move db)
+        db_save_job(mut db, job)?
+    })
 }
 
 pub fn Store.get_job(
     s: Store,
-    _id: str,
+    id: str,
 ) -> Option<core.PrintJob> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { StoreError } {
-    let _ = s.data_dir()
-    .None
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let db = open_db(st.data_dir)?
+        defer bsqlite.Database.close(move db)
+        db_get_job(mut db, id)?
+    })
 }
 
 pub fn Store.list_jobs(
     s: Store,
-    _limit: u64,
+    limit: u64,
 ) -> Vec<core.PrintJob> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { StoreError } {
-    let _ = s.data_dir()
-    []
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let db = open_db(st.data_dir)?
+        defer bsqlite.Database.close(move db)
+        db_list_jobs(mut db, limit)?
+    })
 }
 
 pub fn Store.append_event(
@@ -126,47 +249,85 @@ pub fn Store.append_event(
     payload_json: str,
     ts_ms: u64,
 ) -> core.PrintEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { StoreError } {
-    let seq = std.sync.Shared.with_mutex(s.inner, { mut st =>
-        let cur = st.next_seq
-        st.next_seq += 1
-        cur
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let db = open_db(st.data_dir)?
+        defer bsqlite.Database.close(move db)
+        let ev = db_insert_event(mut db, kind, summary, payload_json, ts_ms)?
+        st.next_seq = ev.seq + 1
+        fanout_event(mut st.subs, ev)
+        ev
     })
-    core.PrintEvent {
-        seq: seq
-        kind: kind.clone()
-        ts_ms: ts_ms
-        summary: summary.clone()
-        payload_json: payload_json.clone()
-    }
 }
 
 pub fn Store.list_events_after(
     s: Store,
-    _after_seq: u64,
-    _limit: u64,
+    after_seq: u64,
+    limit: u64,
 ) -> Vec<core.PrintEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { StoreError } {
-    let _ = s.data_dir()
-    []
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let db = open_db(st.data_dir)?
+        defer bsqlite.Database.close(move db)
+        db_list_events_after(mut db, after_seq, limit)?
+    })
 }
 
 pub fn Store.add_webhook(
     s: Store,
-    _sub: core.WebhookSub,
+    sub: core.WebhookSub,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { StoreError } {
-    let _ = s.data_dir()
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let db = open_db(st.data_dir)?
+        defer bsqlite.Database.close(move db)
+        db_add_webhook(mut db, sub)?
+    })
 }
 
 pub fn Store.delete_webhook(
     s: Store,
-    _id: str,
+    id: str,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { StoreError } {
-    let _ = s.data_dir()
-    false
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let db = open_db(st.data_dir)?
+        defer bsqlite.Database.close(move db)
+        db_delete_webhook(mut db, id)?
+    })
 }
 
 pub fn Store.list_webhooks(
     s: Store,
 ) -> Vec<core.WebhookSub> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { StoreError } {
-    let _ = s.data_dir()
-    []
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let db = open_db(st.data_dir)?
+        defer bsqlite.Database.close(move db)
+        db_list_webhooks(mut db)?
+    })
+}
+
+pub fn Store.get_setting(
+    s: Store,
+    key: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let full_key = "${KV_SETTING_PREFIX}$key"
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let db = open_db(st.data_dir)?
+        defer bsqlite.Database.close(move db)
+        db_kv_get_text(mut db, full_key)?
+    })
+}
+
+pub fn Store.set_setting(
+    s: Store,
+    key: str,
+    value: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let full_key = "${KV_SETTING_PREFIX}$key"
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let db = open_db(st.data_dir)?
+        defer bsqlite.Database.close(move db)
+        db_kv_set_text(mut db, full_key, value, now_ms())?
+    })
+}
+
+pub fn Store.generate_token(byte_len: u64) -> str needs { std.sys.Random } fails { StoreError } {
+    random_hex_token(byte_len)?
 }
