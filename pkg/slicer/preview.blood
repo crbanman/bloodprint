@@ -331,11 +331,11 @@ priv fn draw_rect_outline(mut pixels: Vec<u8>, x0: i64, y0: i64, x1: i64, y1: i6
 }
 
 priv fn iso_x(x: f64, y: f64) -> f64 {
-    (x - y) * 0.8660254
+    let fy = BED_SIZE_MM - y
+    (x - fy) * 0.8660254
 }
 
 priv fn iso_y(x: f64, y: f64, z: f64) -> f64 {
-    // Flip Y so front of X1C plate (Y=0) faces bottom-left/front nicely
     let fy = BED_SIZE_MM - y
     (x + fy) * 0.48 - z * 0.92
 }
