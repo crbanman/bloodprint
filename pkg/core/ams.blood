@@ -1,0 +1,137 @@
+namespace core
+
+pub struct AmsMatchResult {
+    pub ams_mapping: Vec<i64>
+    pub matched: bool
+    pub warnings: Vec<str>
+}
+
+fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn find_ams_tray(state: PrinterState, slot_index: u64) -> Option<AmsTray> {
+    if slot_index == 254 {
+        if state.external_spool is .Some(t) {
+            return .Some(AmsTray {
+                ams_id: t.ams_id
+                tray_id: t.tray_id
+                slot_index: t.slot_index
+                tray_type: t.tray_type.clone()
+                sub_brands: t.sub_brands.clone()
+                color_hex: t.color_hex.clone()
+                remain_pct: t.remain_pct
+                nozzle_temp_min: t.nozzle_temp_min
+                nozzle_temp_max: t.nozzle_temp_max
+                present: t.present
+            })
+        }
+        return .None
+    }
+    for u in state.ams_units {
+        for t in u.trays {
+            if t.slot_index == slot_index && t.present {
+                return .Some(AmsTray {
+                    ams_id: t.ams_id
+                    tray_id: t.tray_id
+                    slot_index: t.slot_index
+                    tray_type: t.tray_type.clone()
+                    sub_brands: t.sub_brands.clone()
+                    color_hex: t.color_hex.clone()
+                    remain_pct: t.remain_pct
+                    nozzle_temp_min: t.nozzle_temp_min
+                    nozzle_temp_max: t.nozzle_temp_max
+                    present: t.present
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Match a single required material (e.g. "PLA") against loaded AMS trays,
+/// honoring an optional explicit slot_index (0..15 or 254 for external spool).
+pub fn match_ams_slot(
+    required_material: str,
+    preferred_slot: Option<u64>,
+    state: PrinterState,
+) -> AmsMatchResult {
+    let warnings: Vec<str> = []
+    let want = ascii_upper(required_material.trim())
+    if preferred_slot is .Some(slot) {
+        if find_ams_tray(state, slot) is .Some(tray) {
+            let have = ascii_upper(tray.tray_type.trim())
+            if !want.is_empty() && !have.is_empty() && !have.contains(want) && !want.contains(have) {
+                warnings.push("Preferred slot $slot has '$have', but sliced file expects '$want'")
+                return AmsMatchResult {
+                    ams_mapping: [slot.to_i64()]
+                    matched: false
+                    warnings: warnings
+                }
+            }
+            if tray.remain_pct >= 0 && tray.remain_pct < 10 {
+                warnings.push("Preferred slot $slot is low on filament (${tray.remain_pct}%)")
+            }
+            return AmsMatchResult {
+                ams_mapping: [slot.to_i64()]
+                matched: true
+                warnings: warnings
+            }
+        }
+        warnings.push("Preferred AMS slot $slot is empty or not reported")
+        return AmsMatchResult {
+            ams_mapping: []
+            matched: false
+            warnings: warnings
+        }
+    }
+
+    for u in state.ams_units {
+        for t in u.trays {
+            if !t.present {
+                continue
+            }
+            let have = ascii_upper(t.tray_type.trim())
+            if want.is_empty() || have.contains(want) || want.contains(have) {
+                if t.remain_pct >= 0 && t.remain_pct < 10 {
+                    warnings.push("Matched AMS slot ${t.slot_index} is low (${t.remain_pct}%)")
+                }
+                return AmsMatchResult {
+                    ams_mapping: [t.slot_index.to_i64()]
+                    matched: true
+                    warnings: warnings
+                }
+            }
+        }
+    }
+
+    if state.external_spool is .Some(ext) {
+        if ext.present {
+            let have = ascii_upper(ext.tray_type.trim())
+            if want.is_empty() || have.contains(want) || want.contains(have) {
+                warnings.push("Using external spool (slot 254)")
+                return AmsMatchResult {
+                    ams_mapping: [254]
+                    matched: true
+                    warnings: warnings
+                }
+            }
+        }
+    }
+
+    warnings.push("No loaded AMS slot matches required material '$want'")
+    AmsMatchResult {
+        ams_mapping: []
+        matched: false
+        warnings: warnings
+    }
+}

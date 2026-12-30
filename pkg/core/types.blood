@@ -1,0 +1,224 @@
+namespace core
+
+@derive(std.Json, Eq)
+pub struct PrinterConfig {
+    pub host: str = ""
+    pub serial: str = ""
+    pub access_code: str = ""
+    pub mqtt_port: u64 = 8883
+    pub ftps_port: u64 = 990
+    pub camera_port: u64 = 322
+    pub camera_stream_name: str = "x1c"
+}
+
+@derive(std.Json, Eq)
+pub struct PrinterConfigPublic {
+    pub configured: bool = false
+    pub host: str = ""
+    pub serial: str = ""
+    pub mqtt_port: u64 = 8883
+    pub ftps_port: u64 = 990
+    pub camera_port: u64 = 322
+    pub camera_stream_name: str = "x1c"
+}
+
+pub fn config_public(cfg: PrinterConfig) -> PrinterConfigPublic {
+    PrinterConfigPublic {
+        configured: !cfg.host.is_empty() && !cfg.serial.is_empty() && !cfg.access_code.is_empty()
+        host: cfg.host.clone()
+        serial: cfg.serial.clone()
+        mqtt_port: cfg.mqtt_port
+        ftps_port: cfg.ftps_port
+        camera_port: cfg.camera_port
+        camera_stream_name: cfg.camera_stream_name.clone()
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct AmsTray {
+    pub ams_id: u64 = 0
+    pub tray_id: u64 = 0
+    pub slot_index: u64 = 0
+    pub tray_type: str = ""
+    pub sub_brands: str = ""
+    pub color_hex: str = ""
+    pub remain_pct: i64 = -1
+    pub nozzle_temp_min: u64 = 0
+    pub nozzle_temp_max: u64 = 0
+    pub present: bool = false
+}
+
+@derive(std.Json)
+pub struct AmsUnit {
+    pub id: u64 = 0
+    pub humidity: u64 = 0
+    pub temp_c: f64 = 0.0
+    pub trays: Vec<AmsTray> = []
+}
+
+@derive(std.Json, Eq)
+pub struct HmsAlert {
+    pub attr: u64 = 0
+    pub code: u64 = 0
+    pub code_str: str = ""
+    pub severity: str = "info"
+    pub module: str = "unknown"
+    pub message: str = ""
+}
+
+@derive(std.Json)
+pub struct PrinterState {
+    pub connected: bool = false
+    pub gcode_state: str = "UNKNOWN"
+    pub subtask_name: str = ""
+    pub gcode_file: str = ""
+    pub progress_pct: u64 = 0
+    pub remaining_min: u64 = 0
+    pub layer_num: u64 = 0
+    pub total_layer_num: u64 = 0
+    pub nozzle_temp: f64 = 0.0
+    pub nozzle_target_temp: f64 = 0.0
+    pub bed_temp: f64 = 0.0
+    pub bed_target_temp: f64 = 0.0
+    pub chamber_temp: f64 = 0.0
+    pub cooling_fan_pct: u64 = 0
+    pub aux_fan_pct: u64 = 0
+    pub chamber_fan_pct: u64 = 0
+    pub speed_level: u64 = 2
+    pub chamber_light_on: bool = false
+    pub wifi_signal: str = ""
+    pub ams_active_tray: i64 = -1
+    pub ams_units: Vec<AmsUnit> = []
+    pub external_spool: Option<AmsTray> = .None
+    pub hms_alerts: Vec<HmsAlert> = []
+    pub last_updated_ms: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct SafetyState {
+    pub plate_clear: bool = false
+    pub plate_updated_ms: u64 = 0
+    pub plate_note: str = "unverified"
+    pub require_manual_approval: bool = false
+}
+
+@derive(std.Json)
+pub struct SliceOptions {
+    pub printer_profile: str = "Bambu Lab X1 Carbon 0.4 nozzle"
+    pub process_profile: str = "0.20mm Standard @BBL X1C"
+    pub filament_profile: str = "Bambu PLA Basic @BBL X1C"
+    pub layer_height: Option<f64> = .None
+    pub infill_pct: Option<u64> = .None
+    pub supports: bool = false
+    pub brim: bool = false
+    pub plate_type: str = "Textured PEI Plate"
+}
+
+@derive(std.Json)
+pub struct SliceResult {
+    pub id: str = ""
+    pub input_path: str = ""
+    pub output_3mf_path: str = ""
+    pub thumbnail_path: str = ""
+    pub estimated_time_sec: u64 = 0
+    pub filament_grams: f64 = 0.0
+    pub layer_count: u64 = 0
+    pub filament_type: str = "PLA"
+    pub plate_count: u64 = 1
+}
+
+@derive(std.Json)
+pub struct PrintJob {
+    pub id: str = ""
+    pub name: str = ""
+    pub status: str = "sliced"
+    pub source_path: str = ""
+    pub sliced_3mf_path: str = ""
+    pub thumbnail_path: str = ""
+    pub remote_filename: str = ""
+    pub ams_mapping: Vec<i64> = []
+    pub estimated_time_sec: u64 = 0
+    pub filament_grams: f64 = 0.0
+    pub filament_type: str = "PLA"
+    pub confirm_token: str = ""
+    pub bed_leveling: bool = true
+    pub flow_cali: bool = false
+    pub timelapse: bool = false
+    pub created_ms: u64 = 0
+    pub updated_ms: u64 = 0
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct PrintEvent {
+    pub seq: u64 = 0
+    pub kind: str = ""
+    pub ts_ms: u64 = 0
+    pub summary: str = ""
+    pub payload_json: str = "{}"
+}
+
+@derive(std.Json, Eq)
+pub struct WebhookSub {
+    pub id: str = ""
+    pub url: str = ""
+    pub events: Vec<str> = []
+    pub secret: str = ""
+    pub enabled: bool = true
+    pub created_ms: u64 = 0
+}
+
+@derive(std.Json)
+pub struct PreparePrintSummary {
+    pub job_id: str = ""
+    pub confirm_token: str = ""
+    pub name: str = ""
+    pub estimated_time_sec: u64 = 0
+    pub filament_grams: f64 = 0.0
+    pub filament_type: str = "PLA"
+    pub ams_mapping: Vec<i64> = []
+    pub ams_match_ok: bool = false
+    pub ams_warnings: Vec<str> = []
+    pub plate_clear: bool = false
+    pub require_manual_approval: bool = false
+    pub thumbnail_url: str = ""
+    pub can_start_now: bool = false
+    pub blockers: Vec<str> = []
+}
+
+@derive(std.Json, Eq)
+pub enum PrinterCommand {
+    PushAll
+    Pause
+    Resume
+    Stop
+    SetLight { on: bool }
+    SetSpeed { level: u64 }
+    SetNozzleTemp { temp: u64 }
+    SetBedTemp { temp: u64 }
+    SendGcode { lines: Vec<str> }
+    StartPrint {
+        remote_filename: str
+        subtask_name: str
+        plate_index: u64
+        ams_mapping: Vec<i64>
+        use_ams: bool
+        bed_leveling: bool
+        flow_cali: bool
+        timelapse: bool
+    }
+    AmsLoad { slot: u64 }
+    AmsUnload
+}
+
+pub struct AppConfig {
+    pub bind_host: str = "127.0.0.1"
+    pub bind_port: u64 = 8420
+    pub data_dir: str = "./data"
+    pub go2rtc_url: str = "http://127.0.0.1:1984"
+    pub slicer_mode: str = "docker"
+    pub slicer_image: str = "bloodprint-orcaslicer:latest"
+    pub slicer_bin: str = "orca-slicer"
+    pub slicer_datadir: str = "./data/orca-profiles"
+    pub mock_printer: bool = false
+}

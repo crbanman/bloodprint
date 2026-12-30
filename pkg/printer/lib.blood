@@ -1,0 +1,90 @@
+namespace printer
+
+@derive(Eq)
+pub struct PrinterError {
+    pub message: str
+}
+
+priv struct HubInner {
+    pub state: core.PrinterState
+    pub pending_cmds: Vec<core.PrinterCommand>
+}
+
+pub linear struct PrinterHub {
+    priv inner: std.sync.Shared<std.sync.Mutex<HubInner>>
+}
+
+pub fn PrinterHub.new() -> PrinterHub {
+    PrinterHub {
+        inner: std.sync.Shared.new_mutex(HubInner {
+            state: core.PrinterState {}
+            pending_cmds: []
+        })
+    }
+}
+
+pub fn PrinterHub.share(h: PrinterHub) -> PrinterHub {
+    PrinterHub {
+        inner: h.inner.share()
+    }
+}
+
+pub fn PrinterHub.release(move h: PrinterHub) {
+    let PrinterHub { inner } = move h
+    let _ = std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn PrinterHub.state(h: PrinterHub) -> core.PrinterState {
+    std.sync.Shared.with_mutex(h.inner, { inner => inner.state.clone() })
+}
+
+pub fn PrinterHub.send_command(h: PrinterHub, move cmd: core.PrinterCommand) fails { PrinterError } {
+    std.sync.Shared.with_mutex(h.inner, { mut inner =>
+        inner.pending_cmds.push(move cmd)
+    })
+}
+
+pub fn PrinterHub.drain_commands(h: PrinterHub) -> Vec<core.PrinterCommand> {
+    std.sync.Shared.with_mutex(h.inner, { mut inner =>
+        let out = std.mem.take(mut inner.pending_cmds)
+        out
+    })
+}
+
+pub fn PrinterHub.apply_report_json(h: PrinterHub, _json: str, now_ms: u64) -> Vec<core.PrintEvent> {
+    std.sync.Shared.with_mutex(h.inner, { mut inner =>
+        inner.state.last_updated_ms = now_ms
+    })
+    []
+}
+
+pub fn upload_3mf_ftps(
+    _cfg: core.PrinterConfig,
+    _local_path: str,
+    _remote_filename: str,
+) needs { std.sys.Process, std.sys.Fs } fails { PrinterError } {
+    fail PrinterError { message: "ftps upload not yet implemented" }
+}
+
+pub fn test_connection(
+    _cfg: core.PrinterConfig,
+) -> core.PrinterState needs { TlsSys, std.sys.Clock } fails { PrinterError } {
+    fail PrinterError { message: "connection test not yet implemented" }
+}
+
+pub fn run_mqtt_loop(
+    _h: PrinterHub,
+    _cfg: core.PrinterConfig,
+    _events_tx: std.sync.Sink<core.PrintEvent>,
+    _cancel: std.tasks.CancelToken,
+) needs { TlsSys, std.sys.Clock, std.tasks.Tasks } fails { PrinterError } {
+    ()
+}
+
+pub fn run_mock_loop(
+    _h: PrinterHub,
+    _events_tx: std.sync.Sink<core.PrintEvent>,
+    _cancel: std.tasks.CancelToken,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    ()
+}

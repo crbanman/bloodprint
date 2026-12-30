@@ -1,0 +1,64 @@
+namespace slicer
+
+@derive(Eq)
+pub struct SlicerError {
+    pub message: str
+}
+
+@derive(std.Json, Eq)
+pub struct ProfileList {
+    pub printers: Vec<str> = []
+    pub processes: Vec<str> = []
+    pub filaments: Vec<str> = []
+}
+
+@derive(std.Json, Eq)
+pub struct CameraUrls {
+    pub webrtc_url: str = ""
+    pub mse_url: str = ""
+    pub snapshot_url: str = ""
+    pub stream_name: str = ""
+}
+
+pub fn slice_model(
+    _cfg: core.AppConfig,
+    _input_path: str,
+    _output_dir: str,
+    _opts: core.SliceOptions,
+) -> core.SliceResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { SlicerError } {
+    fail SlicerError { message: "slicer not yet implemented" }
+}
+
+pub fn inspect_3mf(
+    _path: str,
+    _thumbnail_out_dir: str,
+) -> core.SliceResult needs { std.sys.Fs } fails { SlicerError } {
+    fail SlicerError { message: "3mf inspector not yet implemented" }
+}
+
+pub fn list_profiles(_cfg: core.AppConfig) -> ProfileList needs { std.sys.Fs } {
+    ProfileList {}
+}
+
+pub fn camera_urls(go2rtc_url: str, stream_name: str) -> CameraUrls {
+    CameraUrls {
+        webrtc_url: "$go2rtc_url/api/webrtc?src=$stream_name"
+        mse_url: "$go2rtc_url/api/ws?src=$stream_name"
+        snapshot_url: "$go2rtc_url/api/frame.jpeg?src=$stream_name"
+        stream_name: stream_name.clone()
+    }
+}
+
+pub fn fetch_camera_snapshot(
+    _go2rtc_url: str,
+    _stream_name: str,
+) -> Vec<u8> needs { http.Client } fails { SlicerError } {
+    fail SlicerError { message: "camera snapshot not yet implemented" }
+}
+
+pub fn sync_go2rtc_config(
+    _config_path: str,
+    _printer_cfg: core.PrinterConfig,
+) needs { std.sys.Fs } fails { SlicerError } {
+    ()
+}

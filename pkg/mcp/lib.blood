@@ -1,0 +1,10 @@
+namespace mcp_server
+
+@derive(Eq)
+pub struct McpError {
+    pub message: str
+}
+
+pub fn ready() -> bool {
+    true
+}

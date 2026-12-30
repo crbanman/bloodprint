@@ -1,0 +1,60 @@
+namespace core
+
+test "hms_format_and_decode" {
+    let alert = decode_hms(0x0700_2000, 0x0002_0004)
+    assert(alert.code_str == "0700_2000_0002_0004")
+    assert(alert.module == "ams")
+    assert(alert.severity == "serious")
+    assert(alert.message.contains("feed filament"))
+}
+
+test "ams_match_finds_pla_slot" {
+    let state = PrinterState {
+        ams_units: [
+            AmsUnit {
+                id: 0
+                humidity: 2
+                temp_c: 24.5
+                trays: [
+                    AmsTray {
+                        ams_id: 0
+                        tray_id: 0
+                        slot_index: 0
+                        tray_type: "PETG"
+                        color_hex: "000000FF"
+                        remain_pct: 80
+                        present: true
+                    }
+                    AmsTray {
+                        ams_id: 0
+                        tray_id: 1
+                        slot_index: 1
+                        tray_type: "PLA"
+                        color_hex: "FFFFFFFF"
+                        remain_pct: 65
+                        present: true
+                    }
+                ]
+            }
+        ]
+    }
+    let m = match_ams_slot("PLA", .None, state)
+    assert(m.matched)
+    assert(m.ams_mapping.len() == 1)
+    assert(m.ams_mapping[0] == 1)
+
+    let bad = match_ams_slot("ABS", .None, state)
+    assert(!bad.matched)
+}
+
+test "config_public_redacts_access_code" {
+    let cfg = PrinterConfig {
+        host: "192.168.1.50"
+        serial: "00M09A123456789"
+        access_code: "12345678"
+    }
+    let pub_cfg = config_public(cfg)
+    assert(pub_cfg.configured)
+    assert(pub_cfg.host == "192.168.1.50")
+    assert(pub_cfg.serial == "00M09A123456789")
+}

@@ -1,0 +1,6 @@
+namespace bloodprint
+
+pub fn main() -> u8 {
+    let _ = core.version()
+    0
+}

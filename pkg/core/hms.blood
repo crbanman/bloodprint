@@ -1,0 +1,75 @@
+namespace core
+
+fn hex_nibble(n: u64) -> u8 {
+    let v = (n & 15).to_u8()
+    if v < 10 {
+        '0' + v
+    } else {
+        'A' + (v - 10)
+    }
+}
+
+fn push_hex4(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte(hex_nibble(v >> 12))
+    b.push_byte(hex_nibble(v >> 8))
+    b.push_byte(hex_nibble(v >> 4))
+    b.push_byte(hex_nibble(v))
+}
+
+pub fn format_hms_code(attr: u64, code: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(19)
+    push_hex4(mut b, (attr >> 16) & 65535)
+    b.push_byte('_')
+    push_hex4(mut b, attr & 65535)
+    b.push_byte('_')
+    push_hex4(mut b, (code >> 16) & 65535)
+    b.push_byte('_')
+    push_hex4(mut b, code & 65535)
+    b.to_str() catch { std.Malformed { .. } => "0000_0000_0000_0000" }
+}
+
+pub fn decode_hms(attr: u64, code: u64) -> HmsAlert {
+    let code_str = format_hms_code(attr, code)
+    let sev_bits = (code >> 16) & 65535
+    let severity = match sev_bits {
+        1 => "fatal"
+        2 => "serious"
+        3 => "common"
+        4 => "info"
+        _ => "info"
+    }
+    let mod_bits = (attr >> 16) & 65535
+    let module = match mod_bits {
+        768 => "mc"
+        1280 => "system"
+        1792 => "ams"
+        2048 => "toolhead"
+        3072 => "vision"
+        _ => "printer"
+    }
+    let message = match code_str {
+        "0300_0100_0001_0001" => "Heatbed temperature abnormal; check sensor or heater"
+        "0300_0200_0001_0001" => "Nozzle temperature abnormal; check thermistor or heater"
+        "0300_0A00_0001_0003" => "Nozzle clumping or build plate adhesion anomaly detected"
+        "0300_0D00_0001_0003" => "Heatbed homing abnormal; check build plate for obstructions"
+        "0300_1200_0002_0001" => "Toolhead front housing cover fell off"
+        "0300_4000_0002_0001" => "Print paused by user or filament change"
+        "0500_0500_0001_0007" => "SD card read/write error or card full"
+        "0700_0100_0002_0002" => "AMS slot filament may be tangled or stuck"
+        "0700_2000_0002_0001" => "AMS slot ran out of filament"
+        "0700_2000_0002_0004" => "AMS failed to feed filament into toolhead"
+        "0700_2100_0002_0001" => "AMS failed to pull back filament"
+        "0700_4000_0002_0002" => "AMS assist motor overloaded"
+        "0C00_0300_0002_0001" => "Spaghetti defect detected by AI camera"
+        "0C00_0300_0002_0008" => "First layer inspection detected a defect"
+        _ => "HMS alert $code_str ($module / $severity)"
+    }
+    HmsAlert {
+        attr: attr
+        code: code
+        code_str: code_str
+        severity: severity
+        module: module
+        message: message
+    }
+}

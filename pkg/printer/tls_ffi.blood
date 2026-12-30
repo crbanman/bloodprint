@@ -1,0 +1,9 @@
+namespace printer
+
+pub shareable extern service TlsSys {
+    fn connect(host: std.ffi.CStr, port: u16, timeout_ms: i32, verify_peer: i32) -> u64 = "bp_tls_connect"
+    fn write(handle: u64, buf: [u8]) -> i64 = "bp_tls_write"
+    fn read(handle: u64, mut buf: [u8], timeout_ms: i32) -> i64 = "bp_tls_read"
+    fn close(handle: u64) = "bp_tls_close"
+    fn last_error(mut buf: [u8]) -> std.ffi.CSize = "bp_tls_last_error"
+}
