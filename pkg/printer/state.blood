@@ -622,9 +622,7 @@ pub fn merge_report_json(
             })
         }
 
-        let entered_printing = (prev_stage_id > 0 && prev_stage_id != 255 && state.stage_id == 0)
-            || (prev_layer_num == 0 && state.layer_num >= 1)
-        if entered_printing {
+        if prev_layer_num == 0 && state.layer_num >= 1 {
             events.push(core.PrintEvent {
                 seq: 0
                 kind: "print.prep_complete"

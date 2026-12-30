@@ -329,8 +329,42 @@ pub fn run_printer_runner(
     }
 }
 
+priv fn sync_active_job_status(
+    st: store.Store,
+    event_kind: str,
+    ts: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let target_status = if event_kind == "print.finished" {
+        "completed"
+    } else if event_kind == "print.failed" {
+        "failed"
+    } else if event_kind == "print.paused" {
+        "paused"
+    } else {
+        return ()
+    }
+    let jobs = try {
+        st.list_jobs(20)?
+    } catch {
+        store.StoreError { .. } => return ()
+    }
+    for j in jobs {
+        if j.status == "printing" || (j.status == "paused" && target_status != "paused") {
+            let updated = j.clone()
+            updated.status = target_status.clone()
+            updated.updated_ms = ts
+            let _ = try {
+                st.save_job(updated)?
+            } catch {
+                store.StoreError { .. } => ()
+            }
+            break
+        }
+    }
+}
+
 /// Drains `printer_ev_ch`, persisting each event into `Store`, pushing to `McpBridge`,
-/// and marking the build plate dirty after finished/failed prints.
+/// syncing active job status, and marking the build plate dirty after finished/failed prints.
 pub fn run_printer_event_persister(
     st: store.Store,
     mcp_bridge: mcp_server.McpBridge,
@@ -345,6 +379,9 @@ pub fn run_printer_event_persister(
                 let saved_res = try st.append_event(ev.kind, ev.summary, ev.payload_json, ts)
                 if saved_res is .Ok(saved_ev) {
                     push_mcp_event_once(mcp_gate, mcp_bridge, saved_ev)
+                }
+                if ev.kind == "print.finished" || ev.kind == "print.failed" || ev.kind == "print.paused" {
+                    sync_active_job_status(st, ev.kind, ts)
                 }
                 if ev.kind == "print.finished" || ev.kind == "print.failed" {
                     let note = "Auto-marked dirty after ${ev.kind}"
