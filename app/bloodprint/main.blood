@@ -1,26 +1,44 @@
 namespace bloodprint
 
-priv struct LocalClientSlot {
+priv linear struct LocalClientSlot {
     pub gen: u32
-    pub body: Vec<u8>
-    pub offset: u64
     pub open: bool
+    pub stream: Option<http.HttpStream>
+    pub pending: Vec<u8>
+    pub offset: u64
 }
 
-priv struct LocalClientState {
+priv linear struct LocalClientState {
     pub cap: http.BodyMintCap
     pub slots: Vec<LocalClientSlot>
+}
+
+priv fn close_slot_stream(move stream_opt: Option<http.HttpStream>) needs { std.sys.Net, std.sys.Poll } {
+    match move stream_opt {
+        .Some(stream) => provide { http.TlsNone } {
+            http.HttpStream.close(move stream)
+        }
+        .None => ()
+    }
 }
 
 priv fn local_client_store_new() -> std.sync.Shared<std.sync.Mutex<LocalClientState>> {
     std.sync.Shared.new_mutex<LocalClientState>(LocalClientState {
         cap: http.next_client_issuer()
-        slots: []
+        slots: Vec.new_linear<LocalClientSlot>()
     })
 }
 
-priv fn local_client_store_shutdown(move state: std.sync.Shared<std.sync.Mutex<LocalClientState>>) {
-    let _ = std.sync.Shared.release_mutex(move state)
+priv fn local_client_store_shutdown(
+    move state: std.sync.Shared<std.sync.Mutex<LocalClientState>>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let _ = std.sync.Shared.release_mutex_with(move state) { move st =>
+        let LocalClientState { cap: _, slots } = move st
+        slots.drain_with { move slot =>
+            let LocalClientSlot { gen: _, open: _, stream, pending: _, offset: _ } = move slot
+            close_slot_stream(move stream)
+        }
+    }
 }
 
 priv fn local_client_invalid_handle(detail: str) -> http.ClientError {
@@ -29,6 +47,30 @@ priv fn local_client_invalid_handle(detail: str) -> http.ClientError {
         url: ""
         kind: http.RequestError.BodyRead { detail: detail.clone() }
     }
+}
+
+priv fn take_pending_chunk(mut pending: Vec<u8>, mut offset: u64, max_bytes: u64) -> Vec<u8> {
+    let total = pending.len()
+    if offset >= total {
+        pending.clear()
+        offset = 0
+        return []
+    }
+    let avail = total - offset
+    let take = if max_bytes == 0 || max_bytes >= avail { avail } else { max_bytes }
+    if offset == 0 && take == total {
+        return std.mem.take(mut pending)
+    }
+    let out: Vec<u8> = Vec.with_capacity(take)
+    for i in offset..(offset + take) {
+        out.push(pending[i])
+    }
+    offset += take
+    if offset >= total {
+        pending.clear()
+        offset = 0
+    }
+    out
 }
 
 priv fn local_client_open(
@@ -51,14 +93,11 @@ priv fn local_client_open(
             .Some(req.max_response_bytes)
         }
     }
-    let (status, headers, body) = provide { http.TlsNone } {
-        let stream = http.HttpStream.open(req, stream_cfg)?
-        defer http.HttpStream.close(move stream)
-        let st_code = stream.status()
-        let hdrs = stream.headers()
-        let b = stream.read_all_bytes()?
-        (st_code, hdrs, move b)
+    let stream = provide { http.TlsNone } {
+        http.HttpStream.open(req, stream_cfg)?
     }
+    let st_code = stream.status()
+    let hdrs = stream.headers()
 
     let handle = std.sync.Shared.with_mutex(state, { mut st =>
         let found_idx: Option<u64> = .None
@@ -71,67 +110,107 @@ priv fn local_client_open(
         match found_idx {
             .Some(idx) => {
                 let next_gen = st.slots[idx].gen + 1
-                st.slots[idx] = LocalClientSlot {
-                    gen: next_gen
-                    body: move body
-                    offset: 0
-                    open: true
-                }
+                let old_stream = std.mem.replace(mut st.slots[idx].stream, .Some(move stream))
+                close_slot_stream(move old_stream)
+                st.slots[idx].gen = next_gen
+                st.slots[idx].open = true
+                st.slots[idx].pending.clear()
+                st.slots[idx].offset = 0
                 http.BodyHandle.mint(st.cap, idx.to_u32(), next_gen)
             }
             .None => {
                 let idx = st.slots.len()
-                st.slots.push(LocalClientSlot {
+                st.slots.push_linear(LocalClientSlot {
                     gen: 1
-                    body: move body
-                    offset: 0
                     open: true
+                    stream: .Some(move stream)
+                    pending: []
+                    offset: 0
                 })
                 http.BodyHandle.mint(st.cap, idx.to_u32(), 1)
             }
         }
     })
-    http.OpenedResponse.new(status, move headers, move handle)
+    http.OpenedResponse.new(st_code, move hdrs, move handle)
 }
 
 priv fn local_client_read_body(
     state: std.sync.Shared<std.sync.Mutex<LocalClientState>>,
     handle: http.BodyHandle,
     max_bytes: u64,
-) -> http.ClientBodyChunk fails { http.ClientError } {
-    std.sync.Shared.with_mutex(state, { mut st =>
-        let .Some((slot, gen)) = http.BodyHandle.parts(st.cap, handle) else {
-            fail local_client_invalid_handle("body handle belongs to another http.Client provider")
+) -> http.ClientBodyChunk needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let (idx, gen, buffered_chunk, stream_opt): (u64, u32, Option<Vec<u8>>, Option<http.HttpStream>) =
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let .Some((slot, g)) = http.BodyHandle.parts(st.cap, handle) else {
+                fail local_client_invalid_handle("body handle belongs to another http.Client provider")
+            }
+            let i = slot.to_u64()
+            if i >= st.slots.len() || !st.slots[i].open || st.slots[i].gen != g {
+                fail local_client_invalid_handle("stale or closed body handle")
+            }
+            if st.slots[i].offset < st.slots[i].pending.len() {
+                let out = take_pending_chunk(mut st.slots[i].pending, mut st.slots[i].offset, max_bytes)
+                return (i, g, Option.Some(move out), Option.None)
+            }
+            let s_opt = std.mem.replace(mut st.slots[i].stream, .None)
+            (i, g, Option.None, move s_opt)
+        })
+
+    if move buffered_chunk is .Some(data) {
+        close_slot_stream(move stream_opt)
+        return http.ClientBodyChunk { data: move data, done: false }
+    }
+
+    let .Some(stream) = move stream_opt else {
+        return http.ClientBodyChunk { data: [], done: true }
+    }
+
+    let next_res: std.Result<Option<Vec<u8>>, http.ClientError> = provide { http.TlsNone } {
+        try stream.next_chunk()
+    }
+
+    match move next_res {
+        .Ok(.Some(raw_chunk)) => {
+            let mut_chunk = move raw_chunk
+            let off: u64 = 0
+            let out = take_pending_chunk(mut mut_chunk, mut off, max_bytes)
+            let leftover_stream: Option<http.HttpStream> = std.sync.Shared.with_mutex(state, { mut st =>
+                if idx < st.slots.len() && st.slots[idx].open && st.slots[idx].gen == gen {
+                    if off < mut_chunk.len() {
+                        st.slots[idx].pending = move mut_chunk
+                        st.slots[idx].offset = off
+                    }
+                    std.mem.replace(mut st.slots[idx].stream, .Some(move stream))
+                } else {
+                    .Some(move stream)
+                }
+            })
+            close_slot_stream(move leftover_stream)
+            http.ClientBodyChunk { data: move out, done: false }
         }
-        let idx = slot.to_u64()
-        if idx >= st.slots.len() || !st.slots[idx].open || st.slots[idx].gen != gen {
-            fail local_client_invalid_handle("stale or closed body handle")
+        .Ok(.None) => {
+            close_slot_stream(.Some(move stream))
+            http.ClientBodyChunk { data: [], done: true }
         }
-        let total = st.slots[idx].body.len()
-        let off = st.slots[idx].offset
-        if off >= total {
-            return http.ClientBodyChunk { data: [], done: true }
+        .Err(err) => {
+            let leftover_stream: Option<http.HttpStream> = std.sync.Shared.with_mutex(state, { mut st =>
+                if idx < st.slots.len() && st.slots[idx].open && st.slots[idx].gen == gen {
+                    std.mem.replace(mut st.slots[idx].stream, .Some(move stream))
+                } else {
+                    .Some(move stream)
+                }
+            })
+            close_slot_stream(move leftover_stream)
+            fail move err
         }
-        let take = if max_bytes == 0 || off + max_bytes >= total {
-            total - off
-        } else {
-            max_bytes
-        }
-        let chunk: Vec<u8> = Vec.with_capacity(take)
-        for i in off..(off + take) {
-            chunk.push(st.slots[idx].body[i])
-        }
-        st.slots[idx].offset = off + take
-        let done = st.slots[idx].offset >= total
-        http.ClientBodyChunk { data: move chunk, done }
-    })
+    }
 }
 
 priv fn local_client_close_body(
     state: std.sync.Shared<std.sync.Mutex<LocalClientState>>,
     move handle: http.BodyHandle,
-) fails { http.ClientError } {
-    std.sync.Shared.with_mutex(state, { mut st =>
+) needs { std.sys.Net, std.sys.Poll } fails { http.ClientError } {
+    let stream_opt: Option<http.HttpStream> = std.sync.Shared.with_mutex(state, { mut st =>
         let .Some((slot, gen)) = http.BodyHandle.unpack(st.cap, move handle) else {
             fail local_client_invalid_handle("body handle belongs to another http.Client provider")
         }
@@ -140,9 +219,11 @@ priv fn local_client_close_body(
             fail local_client_invalid_handle("stale or closed body handle")
         }
         st.slots[idx].open = false
-        st.slots[idx].body.clear()
+        st.slots[idx].pending.clear()
         st.slots[idx].offset = 0
+        std.mem.replace(mut st.slots[idx].stream, .None)
     })
+    close_slot_stream(move stream_opt)
 }
 
 priv fn local_client_execute_all(

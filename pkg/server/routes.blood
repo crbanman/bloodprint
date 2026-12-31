@@ -833,9 +833,16 @@ priv fn handle_events_stream(
     req: http.Request,
 ) -> http.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub } {
     let after_seq: u64 = match query_param_opt(req, "after") {
-        .Some(v) => std.num.parse_u64(v.trim()) catch {
-            std.Malformed { .. } => 0
-            std.Overflow { .. } => 0
+        .Some(v) => {
+            let trimmed = v.trim()
+            if trimmed == "latest" {
+                st.latest_event_seq()
+            } else {
+                std.num.parse_u64(trimmed) catch {
+                    std.Malformed { .. } => 0
+                    std.Overflow { .. } => 0
+                }
+            }
         }
         .None => match req.header("last-event-id") {
             .Some(v) => std.num.parse_u64(v.trim()) catch {

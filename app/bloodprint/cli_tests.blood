@@ -252,9 +252,7 @@ test "HTTP client CLI commands work against http.Client.Stub" {
         cmd_simple_printer_action("http://127.0.0.1:8420", "/api/printer/pause", "pause", [])?
         cmd_light("http://127.0.0.1:8420", ["on"])?
         cmd_speed("http://127.0.0.1:8420", ["sport"])?
-
-        let cursor = watch_poll_once("http://127.0.0.1:8420", 4, false)?
-        assert cursor == 6
+        cmd_events("http://127.0.0.1:8420", ["--after", "4", "--limit", "100"])?
 
         let reqs = http.ClientStubCtrl.requests()
         assert reqs.len() == 5
@@ -429,5 +427,77 @@ test "printer event persister auto-marks plate dirty after print.finished" {
         assert evs.len() == 2
         assert evs[0].kind == "print.finished"
         assert evs[1].kind == "safety.plate_changed"
+    }
+}
+
+test "stream_events_sse_once parses SSE stream, matches target kind, and advances cursor" {
+    provide {
+        std.sys.Host,
+        http.Client.Stub(.empty()),
+    } {
+        let ev1 = std.json.encode(core.PrintEvent {
+            seq: 11
+            kind: "print.progress"
+            ts_ms: 1000
+            summary: "10%"
+        })
+        let ev2 = std.json.encode(core.PrintEvent {
+            seq: 12
+            kind: "print.first_layer_done"
+            ts_ms: 2000
+            summary: "First layer done"
+        })
+        let ev3 = std.json.encode(core.PrintEvent {
+            seq: 13
+            kind: "print.progress"
+            ts_ms: 3000
+            summary: "15%"
+        })
+        let sse_body = ": keepalive\n\nevent: print.progress\nid: 11\ndata: $ev1\n\nevent: print.first_layer_done\nid: 12\ndata: $ev2\n\nevent: print.progress\nid: 13\ndata: $ev3\n\n"
+        http.ClientStubCtrl.on_get("/api/events/stream", 200, sse_body)
+
+        let matched = stream_events_sse_once(
+            "http://127.0.0.1:8420",
+            10,
+            true,
+            ["print.first_layer_done", "print.finished"],
+            5_000,
+            5_000,
+        )?
+        assert matched == WaitStreamOutcome.Matched { cursor: 12 }
+
+        let eof_res = stream_events_sse_once(
+            "http://127.0.0.1:8420",
+            10,
+            false,
+            ["print.finished"],
+            5_000,
+            5_000,
+        )?
+        assert eof_res == WaitStreamOutcome.Eof { cursor: 13 }
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[0].url == "http://127.0.0.1:8420/api/events/stream?after=10"
+        assert render_wait_help().contains("--until")
+        assert render_wait_help().contains("print.ready_to_remove")
+    }
+}
+
+test "resolve_latest_event_seq returns highest persisted event seq" {
+    provide {
+        std.sys.Host,
+        http.Client.Stub(.empty()),
+    } {
+        http.ClientStubCtrl.on_get(
+            "/api/events",
+            200,
+            std.json.encode<Vec<core.PrintEvent>>([
+                core.PrintEvent { seq: 41, kind: "print.progress", ts_ms: 1000, summary: "40%" }
+                core.PrintEvent { seq: 42, kind: "print.finished", ts_ms: 2000, summary: "Done" }
+            ]),
+        )
+        let latest = resolve_latest_event_seq("http://127.0.0.1:8420")?
+        assert latest == 42
     }
 }

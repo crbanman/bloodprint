@@ -136,10 +136,12 @@ CLIENT COMMANDS (talk to daemon at BLOODPRINT_URL or --url, default http://127.0
     --name <NAME>               Custom job name
     --json                      Print raw JSON response
   jobs [--limit N] [--json]   List recent print jobs
+  delete-job <job_id>         Delete a stored print job and its sliced files
   prepare <job_id> [OPTIONS]  Prepare a job and generate confirmation token
     --ams-slot <N>              Preferred AMS slot index (0-based)
     --no-bed-leveling           Disable bed leveling
-    --flow-cali                 Enable flow calibration
+    --no-flow-cali              Disable flow calibration
+    --no-layer-inspect          Disable LiDAR first-layer inspection
     --timelapse                 Enable timelapse recording
     --json                      Print raw JSON response
   start <job_id> --token <TOKEN> [--force-plate] [--approve] [--json]
@@ -151,11 +153,51 @@ CLIENT COMMANDS (talk to daemon at BLOODPRINT_URL or --url, default http://127.0
   speed <1|2|3|4>             Set print speed (1=silent, 2=standard, 3=sport, 4=ludicrous)
   events [--after N] [--limit N] [--json]
                               List persisted printer and safety events
-  watch [--after N] [--json]  Tail live events from the daemon
+  watch [--after N] [--json]  Stream live events from the daemon via SSE
+  wait [OPTIONS]              Block on SSE stream until a matching event arrives
+    --until <K1,K2,...>         Comma-separated event kinds (default: print.finished,print.failed,print.paused,hms.alert)
+    --after <SEQ>               Start after persisted event sequence number (default: latest)
+    --timeout <SEC>             Exit 124 after SEC seconds without a matching event (default: no timeout)
+    --json                      Print each event as raw JSON line
+    --url <URL>                 Daemon base URL (default: http://127.0.0.1:8420)
 
 OTHER:
   version                     Print bloodprint version
   help, -h, --help            Show this help message
+"""
+}
+
+pub fn render_wait_help() -> str {
+    """
+bloodprint wait — Block on the daemon's SSE event stream until a matching event arrives
+
+USAGE:
+  bloodprint wait [OPTIONS]
+
+OPTIONS:
+  --until <K1,K2,...>   Comma-separated event kinds to exit 0 on
+                        (default: print.finished,print.failed,print.paused,hms.alert)
+  --after <SEQ>         Replay/resume strictly after event sequence number SEQ
+                        (default: current latest event, so only new events trigger)
+  --timeout <SEC>       Exit with status 124 after SEC seconds if no match arrives
+                        (default: 0 = wait indefinitely)
+  --json                Emit each received event as a compact JSON line
+  --url <URL>           Daemon base URL (env: BLOODPRINT_URL, default: http://127.0.0.1:8420)
+  -h, --help            Show this help message
+
+AVAILABLE EVENT KINDS:
+  print.started          Print job started
+  print.stage_changed    X1C stage changed (heating, leveling, flow calibration, scanning, etc.)
+  print.prep_complete    Pre-print prep finished; layer 1 extrusion started
+  print.first_layer_done Layer 1 finished (good time to check camera)
+  print.progress         Progress percentage / layer update
+  print.paused           Print paused (includes print_error details if interactive pause)
+  print.finished         Print finished (build plate auto-marked dirty)
+  print.ready_to_remove  Bed cooled to removal temperature
+  print.failed           Print failed or cancelled
+  hms.alert              Bambu HMS hardware/firmware alert
+  ams.changed            AMS tray/active filament changed
+  safety.plate_changed   Build plate clearance state changed
 """
 }
 
@@ -1290,85 +1332,123 @@ pub fn cmd_events(base_url: str, args: [str]) needs { http.Client, std.sys.Stdio
     }
 }
 
-/// Fetches one poll batch of events after `cursor`, prints each new event, and returns the
-/// advanced monotonic cursor. Extracted for unit testing.
-pub fn watch_poll_once(
-    base_url: str,
-    cursor: u64,
-    as_json: bool,
-) -> u64 needs { http.Client, std.sys.Stdio } fails { CliError } {
-    let req = http.ClientRequest.get("$base_url/api/events?after=$cursor&limit=100")
-        .with_timeout(cli_http_timeout(10_000))
-    let raw = execute_http_text(req)?
-    let events = std.json.decode<Vec<core.PrintEvent>>(raw) catch {
-        std.json.Bad { .. } => fail CliError { exit_code: 1, message: "Failed to decode /api/events JSON response" }
-    }
-    let next_cursor = cursor
-    for ev in events {
-        if ev.seq > next_cursor {
-            if as_json {
-                println_out(std.json.encode(ev))
-            } else {
-                println_out(format_event_line(ev))
-            }
-            next_cursor = ev.seq
-        }
-    }
-    next_cursor
+/// Result of one SSE event-stream pass (`stream_events_sse_once`).
+@derive(Eq, Copy)
+pub enum WaitStreamOutcome {
+    Matched { cursor: u64 }
+    Eof { cursor: u64 }
 }
 
-priv fn watch_loop_with_signals(
-    w: std.sys.SignalWatcher,
-    url: str,
-    start_cursor: u64,
-    as_json: bool,
-) needs { std.sys.Clock, std.sys.Signals, http.Client, std.sys.Stdio } {
-    let cursor = start_cursor
-    loop {
-        match try watch_poll_once(url, cursor, as_json) {
-            .Ok(next_cursor) => {
-                cursor = next_cursor
-            }
-            .Err(CliError { message, .. }) => {
-                std.sys.Stdio.eprintln("watch: $message")
+/// Resolves the highest persisted event `seq` currently stored by the daemon by paginating
+/// `/api/events`. Returns `0` when no events exist yet.
+pub fn resolve_latest_event_seq(base_url: str) -> u64 needs { http.Client } fails { CliError } {
+    let cursor: u64 = 0
+    for _page in 0..100u64 {
+        let req = http.ClientRequest.get("$base_url/api/events?after=$cursor&limit=1000")
+            .with_timeout(cli_http_timeout(10_000))
+        let raw = execute_http_text(req)?
+        let batch = std.json.decode<Vec<core.PrintEvent>>(raw) catch {
+            std.json.Bad { .. } => break
+        }
+        if batch.is_empty() {
+            break
+        }
+        let progressed = false
+        for ev in batch {
+            if ev.seq > cursor {
+                cursor = ev.seq
+                progressed = true
             }
         }
-        let got = try {
-            std.sys.Signals.wait(w, .Some(1_000_000_000))?
-        } catch {
-            std.sys.IoError { .. } => {
-                std.time.sleep(std.time.seconds(1))
-                .None
-            }
-        }
-        if got.is_some() {
+        if !progressed || batch.len() < 1000 {
             break
         }
     }
+    cursor
 }
 
-priv fn watch_loop_plain(
-    url: str,
+/// Opens `GET <base_url>/api/events/stream?after=<cursor>`, streams Server-Sent Events via
+/// `http.SseParser`, prints every event with `seq > cursor`, and returns immediately as soon as
+/// an event matches `until_kinds` (or on clean stream EOF with the advanced cursor).
+pub fn stream_events_sse_once(
+    base_url: str,
     start_cursor: u64,
     as_json: bool,
-) needs { std.sys.Clock, http.Client, std.sys.Stdio } {
+    until_kinds: [str],
+    total_timeout_ms: u64,
+    idle_timeout_ms: u64,
+) -> WaitStreamOutcome needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let req = http.ClientRequest.get("$base_url/api/events/stream?after=$start_cursor")
+        .with_max_response_bytes(0)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 5_000
+            headers_ms: 10_000
+            total_ms: total_timeout_ms
+            idle_ms: idle_timeout_ms
+        })
+        .with_header("Accept", "text/event-stream") catch {
+            err => fail CliError { exit_code: 1, message: "Invalid SSE request header: ${std.text.show(err)}" }
+        }
+
+    let opened = http.Client.open(req) catch {
+        err => fail CliError { exit_code: 1, message: "SSE connection failed: ${http.ClientError.describe(err)}" }
+    }
+    let (status, _headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer {
+        let _ = try http.Client.close_body(move body)
+    }
+
+    if status < 200 || status >= 300 {
+        fail CliError { exit_code: 1, message: "SSE stream returned HTTP $status" }
+    }
+
     let cursor = start_cursor
-    while true {
-        match try watch_poll_once(url, cursor, as_json) {
-            .Ok(next_cursor) => {
-                cursor = next_cursor
-            }
-            .Err(CliError { message, .. }) => {
-                std.sys.Stdio.eprintln("watch: $message")
+    let parser = http.SseParser.new()
+    loop {
+        let chunk = http.Client.read_body(mut body, http.CLIENT_READ_CHUNK_BYTES) catch {
+            err => fail CliError { exit_code: 1, message: "SSE read failed: ${http.ClientError.describe(err)}" }
+        }
+        if !chunk.data.is_empty() {
+            let at: u64 = 0
+            while at < chunk.data.len() {
+                let maybe_sse = parser.step(chunk.data.view_of(), mut at) catch {
+                    http.BadReply { .. } => .None
+                }
+                match maybe_sse {
+                    .Some(sse_ev) => {
+                        let parsed: Option<core.PrintEvent> = try {
+                            .Some(std.json.decode<core.PrintEvent>(sse_ev.data)?)
+                        } catch {
+                            std.json.Bad { .. } => .None
+                        }
+                        if parsed is .Some(ev) {
+                            if ev.seq > cursor {
+                                if as_json {
+                                    println_out(std.json.encode(ev))
+                                } else {
+                                    println_out(format_event_line(ev))
+                                }
+                                cursor = ev.seq
+                                for target_kind in until_kinds {
+                                    if ev.kind == target_kind {
+                                        return WaitStreamOutcome.Matched { cursor }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .None => break
+                }
             }
         }
-        std.time.sleep(std.time.seconds(1))
+        if chunk.done {
+            return WaitStreamOutcome.Eof { cursor }
+        }
     }
 }
 
 priv fn cmd_wait(base_url: str, args: [str]) needs {
     std.sys.Clock,
-    std.sys.Signals,
     http.Client,
     std.sys.Stdio,
 } fails { CliError } {
@@ -1382,7 +1462,10 @@ priv fn cmd_wait(base_url: str, args: [str]) needs {
     while i < args.len() {
         let raw = args[i]
         let (flag, inline_val) = split_opt(raw)
-        if flag == "--url" {
+        if flag == "--help" || flag == "-h" {
+            println_out(render_wait_help())
+            return ()
+        } else if flag == "--url" {
             let (v, next_i) = next_opt_val(args, i, inline_val, "--url")?
             url = trim_trailing_slash(v.trim())
             i = next_i
@@ -1421,64 +1504,59 @@ priv fn cmd_wait(base_url: str, args: [str]) needs {
 
     let cursor: u64 = match explicit_after {
         .Some(s) => s
-        .None => {
-            // Start from the latest recorded event seq so we wait for new transitions only.
-            let req = http.ClientRequest.get("$url/api/events?after=0&limit=500")
-                .with_timeout(cli_http_timeout(10_000))
-            let raw = execute_http_text(req)?
-            let existing = std.json.decode<Vec<core.PrintEvent>>(raw) catch {
-                std.json.Bad { .. } => []
-            }
-            let max_seq: u64 = 0
-            for ev in existing {
-                if ev.seq > max_seq {
-                    max_seq = ev.seq
-                }
-            }
-            max_seq
-        }
+        .None => resolve_latest_event_seq(url)?
     }
 
     let start_ms = server.now_ms()
     loop {
-        let req = http.ClientRequest.get("$url/api/events?after=$cursor&limit=100")
-            .with_timeout(cli_http_timeout(10_000))
-        match try execute_http_text(req) {
-            .Ok(raw) => {
-                let events = std.json.decode<Vec<core.PrintEvent>>(raw) catch {
-                    std.json.Bad { .. } => []
-                }
-                for ev in events {
-                    if ev.seq > cursor {
-                        if as_json {
-                            println_out(std.json.encode(ev))
-                        } else {
-                            println_out(format_event_line(ev))
-                        }
-                        cursor = ev.seq
-                        if until_kinds.contains(ev.kind) {
-                            return ()
-                        }
-                    }
-                }
-            }
-            .Err(CliError { message, .. }) => {
-                std.sys.Stdio.eprintln("wait: $message")
-            }
-        }
+        let total_ms: u64 = 0
+        // Server emits SSE keepalives every 15s; a 45s idle timeout catches dead sockets cleanly.
+        let idle_ms: u64 = 45_000
         if timeout_sec > 0 {
+            let budget_ms = timeout_sec * 1000
             let elapsed_ms = server.now_ms() - start_ms
-            if elapsed_ms >= timeout_sec * 1000 {
+            if elapsed_ms >= budget_ms {
                 fail CliError { exit_code: 124, message: "Timed out waiting for event after ${timeout_sec}s" }
             }
+            let remaining_ms = budget_ms - elapsed_ms
+            total_ms = remaining_ms
+            if remaining_ms < idle_ms {
+                idle_ms = remaining_ms
+            }
         }
-        std.time.sleep(std.time.seconds(1))
+
+        match try stream_events_sse_once(url, cursor, as_json, until_kinds.view_of(), total_ms, idle_ms) {
+            .Ok(WaitStreamOutcome.Matched { .. }) => return ()
+            .Ok(WaitStreamOutcome.Eof { cursor: next_cursor }) => {
+                cursor = next_cursor
+            }
+            .Err(CliError { message, .. }) => {
+                if timeout_sec > 0 {
+                    let elapsed_ms = server.now_ms() - start_ms
+                    if elapsed_ms >= timeout_sec * 1000 {
+                        fail CliError { exit_code: 124, message: "Timed out waiting for event after ${timeout_sec}s" }
+                    }
+                }
+                std.sys.Stdio.eprintln("wait: $message; reconnecting...")
+            }
+        }
+
+        if timeout_sec > 0 {
+            let budget_ms = timeout_sec * 1000
+            let elapsed_ms = server.now_ms() - start_ms
+            if elapsed_ms >= budget_ms {
+                fail CliError { exit_code: 124, message: "Timed out waiting for event after ${timeout_sec}s" }
+            }
+            let sleep_ms = std.num.min(1_000u64, budget_ms - elapsed_ms)
+            std.time.sleep(std.time.millis(sleep_ms.to_i64()))
+        } else {
+            std.time.sleep(std.time.seconds(1))
+        }
     }
 }
 
 priv fn cmd_watch(base_url: str, args: [str]) needs {
     std.sys.Clock,
-    std.sys.Signals,
     http.Client,
     std.sys.Stdio,
 } fails { CliError } {
@@ -1489,7 +1567,10 @@ priv fn cmd_watch(base_url: str, args: [str]) needs {
     while i < args.len() {
         let raw = args[i]
         let (flag, inline_val) = split_opt(raw)
-        if flag == "--url" {
+        if flag == "--help" || flag == "-h" {
+            println_out(render_help())
+            return ()
+        } else if flag == "--url" {
             let (v, next_i) = next_opt_val(args, i, inline_val, "--url")?
             url = trim_trailing_slash(v.trim())
             i = next_i
@@ -1508,20 +1589,20 @@ priv fn cmd_watch(base_url: str, args: [str]) needs {
         }
     }
 
-    let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
-        .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
-    } catch {
-        std.sys.IoError { .. } => .None
-    }
-
-    match move sig_watcher_opt {
-        .Some(w) => {
-            defer {
-                let _ = try std.sys.SignalWatcher.close(move w)
+    let empty_until: Vec<str> = []
+    while true {
+        match try stream_events_sse_once(url, cursor, as_json, empty_until.view_of(), 0, 45_000) {
+            .Ok(WaitStreamOutcome.Matched { cursor: next_cursor }) => {
+                cursor = next_cursor
             }
-            watch_loop_with_signals(w, url, cursor, as_json)
+            .Ok(WaitStreamOutcome.Eof { cursor: next_cursor }) => {
+                cursor = next_cursor
+            }
+            .Err(CliError { message, .. }) => {
+                std.sys.Stdio.eprintln("watch: $message; reconnecting...")
+            }
         }
-        .None => watch_loop_plain(url, cursor, as_json)
+        std.time.sleep(std.time.seconds(1))
     }
 }
 
@@ -1554,6 +1635,22 @@ pub fn run_cli(args: [str]) -> u8 needs {
 
     let cmd = rest[0]
     let sub_args = rest.slice(1, rest.len())
+
+    let has_help_flag = for a in sub_args {
+        if a == "--help" || a == "-h" {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_help_flag && cmd != "help" && cmd != "--help" && cmd != "-h" {
+        if cmd == "wait" {
+            println_out(render_wait_help())
+        } else {
+            println_out(render_help())
+        }
+        return 0
+    }
 
     let res: std.Result<(), CliError> = try {
         if cmd == "help" || cmd == "--help" || cmd == "-h" {

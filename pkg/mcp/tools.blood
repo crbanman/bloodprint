@@ -199,7 +199,7 @@ pub fn build_session_config() -> mcp.Session.Config {
     let base = mcp.Session.Config.new("bloodprint", core.version())
     mcp.Session.Config {
         instructions: .Some(
-            "Bloodprint Bambu Lab X1C 3D printing service. Inspect live printer state with get_status, get_ams, and get_camera_snapshot. Starting a print is a strict 2-step flow: call prepare_print first to inspect AMS match, safety blockers, and thumbnail, verify the build plate is clear, then call confirm_start_print with the single-use confirm_token.",
+            "Bloodprint Bambu Lab X1C 3D printing service. Inspect live printer state with get_status, get_ams, get_camera_snapshot, list_jobs, get_job_preview, and get_events. Starting a print is a strict 2-step flow: call prepare_print first (bed_leveling, flow_cali, and layer_inspect default true) to inspect AMS match, safety blockers, and thumbnail, confirm the build plate is clear with the user (or camera) before calling set_plate_clear, then call confirm_start_print with the single-use confirm_token. To monitor an active print, DO NOT write Python/bash sleep loops: run `bloodprint wait --until print.first_layer_done,print.finished,print.ready_to_remove,print.paused,print.failed,hms.alert --json` as a single background shell command (it streams live SSE events with auto-reconnect) and end your turn to wake on exit. If the shell runner terminates `bloodprint wait` externally (exit 143), check get_status, get_events(after_seq=<last_seq>), and get_camera_snapshot, then restart `bloodprint wait --until ... --after <latest_seq> --json`.",
         ),
         resource_changes: .Notify,
         modern_subscriptions: true,
