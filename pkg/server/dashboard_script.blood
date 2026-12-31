@@ -1,0 +1,507 @@
+namespace server
+
+priv fn dashboard_script() -> str {
+    r##"
+'use strict';
+const byId = id => document.getElementById(id);
+const phone = matchMedia('(max-width:750px)');
+const speeds = ['Silent', 'Standard', 'Sport', 'Ludicrous'];
+const clock = ms => new Date(ms).toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
+const label = s => s.charAt(0).toUpperCase() + s.slice(1).replaceAll('_', ' ');
+const minutes = n => n < 60 ? n + ' min' : Math.floor(n / 60) + 'h ' + n % 60 + 'm';
+let statusData = JSON.parse(byId('snapshot').textContent);
+let jobs = [], trays = [], active = false, online = false, stale = false;
+let refreshId = 0;
+
+function element(tag, text, style) {
+  const el = document.createElement(tag);
+  if (style) el.className = style;
+  if (text != null) el.textContent = text;
+  return el;
+}
+function button(text, action, style = '') {
+  const b = element('button', text, style);
+  b.onclick = action;
+  return b;
+}
+async function request(url, options) {
+  const response = await fetch(url, options);
+  const data = await response.json().catch(() => {
+    throw Error('Invalid response from Bloodprint (' + response.status + ')');
+  });
+  if (!response.ok) throw Error(data.error || response.statusText);
+  return data;
+}
+const post = (url, body = {}, signal) => request(url, {
+  signal,
+  method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
+});
+function panelError(panel, message) {
+  panel.querySelector('.error').textContent = message;
+}
+async function perform(control, action) {
+  const panel = control.closest('dialog');
+  control.disabled = true;
+  if (panel) panelError(panel, '');
+  try {
+    await action();
+  } catch (e) {
+    if (panel?.open) panelError(panel, e.message);
+    else alert(e.message);
+  } finally {
+    control.disabled = false;
+    render();
+  }
+}
+
+for (const panel of document.querySelectorAll('dialog')) {
+  const close = button('×', () => panel.close(), 'close link');
+  close.setAttribute('aria-label', 'Close');
+  const error = element('div', '', 'error');
+  error.setAttribute('role', 'alert');
+  panel.append(close, error);
+  if (['ams','controls'].includes(panel.id)) {
+    const progress = element('output', '', 'pending');
+    panel.querySelector('h2').after(progress);
+  }
+  panel.onclick = e => {
+    if (close.disabled) return;
+    const box = panel.getBoundingClientRect();
+    if (e.target === panel && (e.clientX < box.left || e.clientX > box.right ||
+        e.clientY < box.top || e.clientY > box.bottom)) panel.close();
+  };
+}
+function openPanel(id) {
+  byId('menu').close();
+  const panel = byId(id);
+  panelError(panel, '');
+  panel.showModal();
+  if (id === 'camera') snapshot();
+  if (id === 'jobs') loadJobs();
+  if (id === 'log') renderLog();
+}
+document.querySelectorAll('[data-open]').forEach(b => b.onclick = () => openPanel(b.dataset.open));
+byId('mark').src = document.querySelector('link[rel=icon]').href;
+
+// A successful command response means "queued". Only a later status report
+// can confirm the change. Keep intent separate from the last printer report.
+const pending = new Map();
+const light = byId('light').querySelector('input');
+const speedInputs = [byId('speed'), byId('control-speed')];
+const feedback = byId('feedback');
+function showCommands() {
+  const text = [...pending.values()].map(op => op.message + '…').join(' · ');
+  for (const out of document.querySelectorAll('.pending')) {
+    if (out.textContent !== text) out.textContent = text;
+  }
+}
+function finishCommand(key, error) {
+  const op = pending.get(key);
+  clearTimeout(op.timer);
+  pending.delete(key);
+  if (error) {
+    const message = op.message + ' — ' + error;
+    if (op.panel?.open) panelError(op.panel, message);
+    else {
+      feedback.querySelector('span').textContent = message;
+      feedback.hidden = false;
+    }
+  }
+  showCommands();
+}
+feedback.querySelector('button').onclick = () => feedback.hidden = true;
+async function command(key, path, body, message, confirmed, timeout = 15000) {
+  if (pending.has(key) || !online) return;
+  const panel = key === 'ams' ? byId('ams') : byId('controls').open ? byId('controls') : null;
+  if (panel) panelError(panel, '');
+  feedback.hidden = true;
+  const op = {body, message, confirmed, panel, after:Infinity};
+  pending.set(key, op);
+  showCommands();
+  render();
+  try {
+    await post('/api/printer/' + path, body, AbortSignal.timeout(10000));
+  } catch (e) {
+    if (pending.get(key) !== op) return;
+    finishCommand(key, e.message);
+    render();
+    return;
+  }
+  if (pending.get(key) !== op) return;
+  awaitConfirmation(key, op, timeout);
+  refresh();
+}
+function awaitConfirmation(key, op, timeout) {
+  pending.set(key, op);
+  showCommands();
+  // Ignore any GET already in flight when the command was accepted.
+  op.after = refreshId;
+  op.timer = setTimeout(() => {
+    finishCommand(key, 'Printer did not confirm. Check its status before retrying.');
+    render();
+    refresh();
+  }, timeout);
+}
+for (const input of speedInputs) {
+  speeds.forEach((name, i) => input.add(new Option(name, i + 1)));
+  input.onchange = () => {
+    const level = Number(input.value);
+    command('speed', 'speed', {level}, 'Setting speed to ' + speeds[level - 1], p => p.speed_level === level);
+  };
+}
+light.onchange = () => {
+  const on = light.checked;
+  command('light', 'light', {on}, on ? 'Turning light on' : 'Turning light off', p => p.chamber_light_on === on);
+};
+const saving = new Map();
+function bindSafety(id, path, body) {
+  const input = byId(id);
+  input.onchange = () => perform(input, async () => {
+    saving.set(id, input.checked);
+    try {
+      const safety = await post('/api/safety/' + path, body(input.checked), AbortSignal.timeout(10000));
+      statusData.safety = safety;
+    } finally {
+      saving.delete(id);
+      refresh();
+    }
+  });
+}
+bindSafety('plate-clear', 'plate-clear', clear => ({clear, note:clear ? 'Cleared via dashboard' : 'Marked dirty via dashboard'}));
+bindSafety('manual-approval', 'manual-approval', required => ({required}));
+byId('pause').onclick = () => {
+  if (paused()) command('pause', 'resume', {}, 'Resuming print', p => p.gcode_state === 'RUNNING', 45000);
+  else command('pause', 'pause', {}, 'Pausing print', () => paused(), 45000);
+};
+byId('stop').onclick = () => {
+  if (!confirm('Stop this print? It cannot be resumed.')) return;
+  if (pending.has('pause')) finishCommand('pause');
+  command('stop', 'stop', {}, 'Stopping print', p => ['IDLE','FINISH','FAILED'].includes(p.gcode_state), 60000);
+};
+byId('unload').onclick = () => command('ams', 'ams/unload', {}, 'Unloading filament', p => p.ams_active_tray === -1, 120000);
+function paused() {
+  return ['PAUSE','PAUSED'].includes(statusData.printer.gcode_state);
+}
+function setBusy(el, busy, disabled = false) {
+  el.disabled = busy || disabled;
+  el.setAttribute('aria-busy', String(busy));
+}
+function renderControls(p, safety) {
+  light.checked = pending.get('light')?.body.on ?? p.chamber_light_on;
+  setBusy(light, pending.has('light'), !online);
+  byId('light').title = pending.get('light')?.message || (light.checked ? 'Turn light off' : 'Turn light on');
+  const level = pending.get('speed')?.body.level ?? p.speed_level;
+  for (const input of speedInputs) {
+    input.value = level;
+    setBusy(input, pending.has('speed'), !online);
+  }
+  byId('speed-label').textContent = (speeds[level - 1] || 'Speed') + '  ›';
+  byId('plate-clear').checked = saving.get('plate-clear') ?? safety.plate_clear;
+  byId('manual-approval').checked = saving.get('manual-approval') ?? safety.require_manual_approval;
+  byId('plate-note').textContent = saving.has('plate-clear') ? 'Saving…' : safety.plate_note;
+  setBusy(byId('plate-clear'), saving.has('plate-clear'), stale || active || pending.has('start') || p.cooldown_active);
+  setBusy(byId('manual-approval'), saving.has('manual-approval'), stale);
+  setBusy(byId('pause'), pending.has('pause'), !online || pending.has('stop'));
+  setBusy(byId('stop'), pending.has('stop'), !online);
+  const ams = pending.get('ams');
+  const amsLocked = !online || active || pending.has('start');
+  for (const load of byId('tray-list').querySelectorAll('button')) {
+    setBusy(load, ams?.body.slot === Number(load.dataset.slot), amsLocked || !!ams);
+  }
+  setBusy(byId('unload'), !!ams && ams.body.slot == null, amsLocked || !!ams || p.ams_active_tray < 0);
+}
+
+function positionControls() {
+  const destination = byId(!phone.matches ? 'light-home' : active ? 'print-light' : 'idle-light');
+  if (byId('light').parentNode !== destination) destination.append(byId('light'));
+  const material = byId('active-material');
+  if (phone.matches && material.parentNode !== document.querySelector('main')) byId('mobile-controls').after(material);
+  if (!phone.matches && material.parentNode !== document.querySelector('.summary')) byId('layer').after(material);
+}
+phone.onchange = render;
+function render() {
+  const {printer:p, safety, mock_printer:mock} = statusData;
+  online = !stale && (p.connected || mock);
+  active = ['RUNNING','PREPARE','PAUSE','PAUSED','SLICING'].includes(p.gcode_state);
+  byId('connection').textContent = stale ? 'Unavailable' : mock ? 'Mock printer' :
+    p.connected ? (phone.matches ? 'X1C online' : 'Connected') : 'Disconnected';
+  document.body.classList.toggle('printing', active);
+  positionControls();
+  for (const id of ['estimate','eta','progress','model','layer','active-material','pause','stop','print-light']) {
+    byId(id).hidden = !active;
+  }
+  for (const id of ['rack','new','idle-light','speed-label']) byId(id).hidden = active;
+  const alerts = (p.hms_alerts || []).map(a => a.message || a.code_str);
+  if (p.print_error_msg || p.print_error) alerts.unshift(p.print_error_msg || 'Printer error ' + p.print_error);
+  if (!online) alerts.unshift('Printer data may be out of date. Controls are unavailable.');
+  byId('notice').textContent = [...new Set(alerts)].join('\n');
+  if (active) {
+    const stage = p.stage_name;
+    const pct = Math.min(100, p.progress_pct);
+    byId('name').textContent = p.subtask_name || p.gcode_file || 'Current print';
+    byId('stage').textContent = paused() ? 'Paused' :
+      stage && !['idle','printing'].includes(stage) ? label(stage) :
+      p.gcode_state === 'RUNNING' ? 'Printing' : 'Preparing';
+    byId('remaining').textContent = p.remaining_min ? minutes(p.remaining_min) : '—';
+    byId('eta').textContent = paused() || !p.remaining_min || !online ? 'ETA —' : 'ETA  ' + clock(Date.now() + p.remaining_min * 60000);
+    byId('layer').textContent = 'Layer ' + p.layer_num + ' / ' + (p.total_layer_num || '—');
+    document.querySelector('progress').value = pct;
+    byId('percent').textContent = pct + '%';
+    byId('pause').innerHTML = paused() ?
+      '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4v16l13-8z" fill="currentColor"/></svg>Resume' :
+      '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6v12m8-12v12" stroke-width="3"/></svg>Pause';
+  } else {
+    const cooling = p.cooldown_active, ready = p.ready_to_remove;
+    byId('name').textContent = !online ? 'Printer offline' : cooling ? 'Cooling down' :
+      ready ? 'Ready to remove' : p.gcode_state === 'FAILED' ? 'Print failed' :
+      p.gcode_state === 'UNKNOWN' ? 'Waiting for printer' : 'Printer idle';
+    const note = !online ? 'Check connection settings' :
+      cooling ? 'Wait for the bed to cool to ' + p.cooldown_target_c + '°C before removal' :
+      ready ? 'Remove print and mark plate clear' : safety.plate_clear ? 'Build plate marked clear' : 'Build plate not marked clear';
+    const stage = byId('stage');
+    if (stage.textContent !== note) stage.replaceChildren(button(note, () => openPanel(online ? 'controls' : 'settings'), 'link'));
+  }
+  for (const key of ['nozzle','bed','chamber']) {
+    const el = byId(key), target = p[key + '_target_temp'];
+    el.replaceChildren(element('strong', Math.round(p[key + '_temp']) + '°C'));
+    if (target > 0) {
+      const small = element('small');
+      small.append(element('span', ' / ', 'wide'), element('span', 'Set ', 'mobile'), Math.round(target) + '°');
+      el.append(small);
+    }
+  }
+  trays = p.ams_units.flatMap(unit => unit.trays);
+  if (p.external_spool?.present) trays.push(p.external_spool);
+  renderMaterial();
+  renderControls(p, safety);
+  updateApproval();
+}
+
+const slotName = i => i === 254 ? 'External' : 'Slot ' + (i + 1);
+const amount = t => t.remain_pct >= 0 ? t.remain_pct + '% left' : 'Level unknown';
+const hex = t => /^#?[0-9a-f]{6}([0-9a-f]{2})?$/i.test(t.color_hex) ? '#' + t.color_hex.replace('#','').slice(0,6) : '';
+function swatch(t) {
+  const chip = element('span', null, 'swatch');
+  if (t?.present && hex(t)) {
+    chip.style.setProperty('--color', hex(t));
+    chip.title = hex(t);
+    chip.setAttribute('aria-label', 'Color ' + hex(t));
+  } else chip.classList.add('empty');
+  return chip;
+}
+let trayKey;
+function renderMaterial() {
+  const p = statusData.printer;
+  const job = active && jobs.find(j => ['printing','paused'].includes(j.status) &&
+    (j.name === p.subtask_name || (j.remote_filename && j.remote_filename === p.gcode_file)));
+  if (active) {
+    thumbnail(byId('model'), job);
+    const slots = new Set([p.ams_active_tray, ...(job?.ams_mapping || [])].filter(i => i >= 0 && i < 255));
+    const items = Array.from(slots, i => {
+      const t = trays.find(t => t.slot_index === i && t.present);
+      const item = element('span', '', 'material');
+      const current = i === p.ams_active_tray;
+      const prefix = slots.size > 1 && current ? 'Now · ' : !current ? 'Mapped · ' : '';
+      const text = t ? (t.tray_type || 'Filament') + ' · ' + slotName(i) + ' · ' + amount(t) : slotName(i);
+      item.append(swatch(t), prefix + text);
+      return item;
+    });
+    byId('current').replaceChildren(...(items.length ? items : ['Active spool unknown']));
+  }
+  const key = JSON.stringify([trays, p.ams_active_tray, active, online]);
+  if (trayKey === key) return;
+  trayKey = key;
+  refreshPickers();
+  byId('spools').replaceChildren();
+  byId('tray-list').replaceChildren();
+  if (!trays.length) byId('spools').textContent = byId('tray-list').textContent = 'No slots reported';
+  for (const t of trays) {
+    const i = t.slot_index;
+    const type = t.present ? t.tray_type || 'Unknown' : 'Empty';
+    const spool = button('', () => openPanel('ams'), 'spool');
+    const description = element('div');
+    if (i !== 254) description.append(element('span','Slot ','slot-prefix'));
+    description.append((i === 254 ? 'External' : i + 1) + ' · ' + type);
+    if (t.present) description.append(element('small', amount(t)));
+    spool.append(swatch(t), description);
+    byId('spools').append(spool);
+    const row = element('div', '', 'tray');
+    const text = element('div', slotName(i) + ' · ' + type + (i === p.ams_active_tray ? ' · Active' : ''));
+    if (t.present) text.append(element('small', [t.sub_brands, hex(t), amount(t)].filter(Boolean).join(' · ')));
+    row.append(swatch(t), text);
+    if (i !== 254 && t.present && i !== p.ams_active_tray) {
+      const load = button('Load', () => command('ams', 'ams/load', {slot:i},
+        'Loading ' + slotName(i), state => state.ams_active_tray === i, 120000), 'push');
+      load.dataset.slot = i;
+      row.append(load);
+    }
+    byId('tray-list').append(row);
+  }
+}
+
+async function refresh() {
+  clearTimeout(pollTimer);
+  const id = ++refreshId;
+  try {
+    const data = await request('/api/status', {signal:AbortSignal.timeout(8000)});
+    if (id !== refreshId) return;
+    stale = false;
+    statusData = data;
+    if (data.printer.connected || data.mock_printer) {
+      for (const [key, op] of pending) {
+        if (id > op.after && op.confirmed(data.printer)) finishCommand(key);
+      }
+    }
+  } catch {
+    if (id !== refreshId) return;
+    stale = true;
+  }
+  render();
+  schedulePoll();
+}
+let pollTimer;
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(() => {
+    if (!document.hidden || pending.size) refresh();
+  }, pending.size ? 800 : 3000);
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { refresh(); loadJobs(); }
+});
+
+const camera = byId('camera'), image = byId('cam'), stream = byId('stream');
+const cameraMessage = camera.querySelector('output');
+function snapshot() {
+  stream.removeAttribute('src');
+  stream.hidden = true;
+  byId('snapshot-button').hidden = false;
+  image.hidden = false;
+  image.setAttribute('aria-busy', 'true');
+  byId('snapshot-button').disabled = true;
+  byId('live').textContent = 'Live video';
+  cameraMessage.textContent = 'Getting snapshot…';
+  image.src = '/api/camera/snapshot.jpg?t=' + Date.now();
+}
+function finishSnapshot(success) {
+  if (!camera.open || !stream.hidden) return;
+  image.removeAttribute('aria-busy');
+  byId('snapshot-button').disabled = false;
+  image.hidden = !success;
+  cameraMessage.textContent = success ? 'Snapshot at ' + clock(Date.now()) : 'Snapshot unavailable. Try again or open live video.';
+}
+image.onload = () => finishSnapshot(true);
+image.onerror = () => finishSnapshot(false);
+byId('snapshot-button').onclick = snapshot;
+byId('live').onclick = () => {
+  if (!stream.hidden) return snapshot();
+  cameraMessage.textContent = '';
+  stream.src = byId('webrtc').href + ',mse';
+  stream.hidden = false;
+  byId('snapshot-button').hidden = true;
+  image.removeAttribute('src');
+  image.hidden = true;
+  byId('live').textContent = 'Snapshot';
+};
+camera.onclose = () => {
+  stream.removeAttribute('src');
+  image.removeAttribute('src');
+};
+function cameraLinks(name) {
+  const base = '/go2rtc/stream.html?src=' + encodeURIComponent(name || 'x1c') + '&mode=';
+  byId('webrtc').href = base + 'webrtc';
+  byId('mse').href = base + 'mse';
+}
+const config = byId('config');
+for (const key of ['host','serial','camera_stream_name']) config.elements[key].value = statusData.config[key];
+cameraLinks(statusData.config.camera_stream_name);
+function configure(control, test) {
+  perform(control, async () => {
+    const message = config.querySelector('output');
+    const settings = Object.fromEntries(new FormData(config));
+    message.textContent = test ? 'Testing connection…' : 'Saving settings…';
+    const buttons = config.querySelectorAll('button');
+    buttons.forEach(button => button.disabled = true);
+    let result;
+    try {
+      result = await post(test ? '/api/config/test' : '/api/config', settings);
+    } finally {
+      message.textContent = '';
+      buttons.forEach(button => button.disabled = false);
+    }
+    if (test) message.textContent = result.ok ? 'Connection OK' : result.message || 'Connection failed';
+    else {
+      config.elements.access_code.value = '';
+      cameraLinks(result.camera_stream_name);
+      message.textContent = 'Saved settings';
+      await refresh();
+    }
+  });
+}
+config.onsubmit = e => { e.preventDefault(); configure(e.submitter, false); };
+byId('test').onclick = e => configure(e.currentTarget, true);
+
+const historyEvents = [];
+function eventPayload(ev) {
+  try { return JSON.parse(ev.payload_json) || {}; } catch { return {}; }
+}
+function entry(ev, full) {
+  const row = element('div', '', 'entry');
+  const date = new Date(ev.ts_ms);
+  const stamp = element('time', (full ? date.toLocaleDateString([], {month:'short',day:'numeric'}) + ' ' : '') + clock(ev.ts_ms));
+  stamp.title = date.toLocaleString();
+  let text = ev.summary || ev.kind;
+  if (ev.kind === 'ams.changed') {
+    const i = eventPayload(ev).ams_active_tray;
+    text = i >= 0 ? 'AMS updated · ' + slotName(i) + ' active' : 'AMS updated';
+  } else if (ev.kind === 'print.first_layer_done') text = 'First layer complete';
+  else if (ev.kind === 'safety.updated') {
+    const state = eventPayload(ev);
+    if (text.startsWith('Plate clear=')) text = state.plate_clear ? 'Plate marked clear' : 'Plate marked dirty';
+    if (text.startsWith('Manual approval=')) text = 'Manual approval ' + (state.require_manual_approval ? 'on' : 'off');
+  }
+  if (full) {
+    const details = element('details');
+    details.append(element('summary', text), element('pre', ev.kind + '\n' + ev.payload_json));
+    row.append(stamp, details);
+  } else row.append(stamp, text);
+  return row;
+}
+function renderLog() {
+  byId('events').replaceChildren(...historyEvents.map(ev => entry(ev, true)));
+  if (!historyEvents.length) byId('events').textContent = 'No activity yet';
+}
+let eventTimer, jobsTimer;
+function receive(e) {
+  const ev = JSON.parse(e.data);
+  if (ev.seq <= (historyEvents[0]?.seq || 0)) return;
+  historyEvents.unshift(ev);
+  if (historyEvents.length > 150) historyEvents.pop();
+  if (byId('log').open) {
+    const log = byId('events');
+    if (!log.children.length) log.replaceChildren();
+    log.prepend(entry(ev, true));
+    if (log.children.length > 150) log.lastElementChild.remove();
+  }
+  clearTimeout(eventTimer);
+  eventTimer = setTimeout(() => {
+    const recent = historyEvents.filter(e => e.kind !== 'print.progress').slice(0,3);
+    if (!recent.length) recent.push(historyEvents[0]);
+    byId('activity').replaceChildren(...recent.map(ev => entry(ev, false)));
+  }, 50);
+  if (['job.updated','job.deleted','print.paused','print.finished','print.failed','print.started'].includes(ev.kind)) {
+    clearTimeout(jobsTimer);
+    jobsTimer = setTimeout(loadJobs, 350);
+  }
+}
+function listen() {
+  byId('activity').textContent = 'No activity yet';
+  const events = new EventSource('/api/events/stream?recent=150');
+  events.onmessage = receive;
+  for (const name of ['printer.connected','printer.disconnected','ams.changed','print.started',
+    'print.stage_changed','print.prep_complete','print.first_layer_done','print.progress','print.paused',
+    'print.finished','print.ready_to_remove','print.failed','hms.alert','safety.plate_changed',
+    'safety.updated','job.updated','job.deleted']) events.addEventListener(name, receive);
+}
+"##
+}

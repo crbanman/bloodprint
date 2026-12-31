@@ -66,7 +66,7 @@ test "GET /api/health returns ok and version" {
     }
 }
 
-test "GET / renders minimal HTML dashboard" {
+test "GET / renders Signal with an on-demand camera and public status" {
     provide {
         std.sys.Host,
         crypto.Unaudited,
@@ -93,6 +93,15 @@ test "GET / renders minimal HTML dashboard" {
             assert body.contains("/api/events/stream")
             assert body.contains("Build Plate Clear")
             assert body.contains("Require Manual Approval")
+            assert body.contains("data:image/svg+xml")
+            assert body.contains("<progress")
+            assert body.contains("application/json")
+            assert !body.contains(r#"src="/api/camera/snapshot.jpg"#)
+            assert !body.contains(r#""access_code":"#)
+            let _ = st.set_plate_clear(true, "</script><script>alert(1)</script>", 42)?
+            let escaped = srv.get("/").body_text()?
+            assert !escaped.contains("<script>alert(1)")
+            assert escaped.contains(r"\u003c/script>")
         }
     }
 }
@@ -376,6 +385,17 @@ test "printer controls, safety, SSE stream, camera urls, and webhook validation 
             assert sse.status == 200
             let sse_ct = sse.content_type() ?? ""
             assert sse_ct.contains("text/event-stream")
+            let old = st.append_event("print.started", "Old event", "{}", 100)?
+            let _ = st.append_event("print.finished", "Newest event", "{}", 200)?
+            let recent = srv.get("/api/events/stream?recent=1").body_text()?
+            assert recent.contains("Newest event")
+            assert !recent.contains("Old event")
+            let replay = srv.get("/api/events/stream?recent=1&after=0").body_text()?
+            assert replay.contains("Old event")
+            let reconnect = http.TestReq.get("/api/events/stream?recent=150").header("Last-Event-ID", "${old.seq}")
+            let resumed = srv.call(reconnect).body_text()?
+            assert !resumed.contains("Old event")
+            assert resumed.contains("Newest event")
 
             // Webhook validation + secret redaction
             let bad_wh = srv.call(http.TestReq.post("/api/webhooks").body_json(r#"{"url":"ftp://bad"}"#))

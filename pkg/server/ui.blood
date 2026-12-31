@@ -1,182 +1,92 @@
 namespace server
 
-/// Renders the minimal placeholder dashboard HTML for `GET /`.
-/// Dynamic server-rendered values are escaped via `pkg/html`.
-pub fn render_dashboard_html(
-    cfg: core.AppConfig,
-    state: core.PrinterState,
-    safety: core.SafetyState,
-    pub_cfg: core.PrinterConfigPublic,
-    cam: slicer.CameraUrls,
-) -> str {
-    let title = html.escape_text("bloodprint — Bambu Lab X1C")
-    let conn_label = if state.connected {
-        "Connected"
-    } else if cfg.mock_printer {
-        "Mock Printer"
-    } else {
-        "Disconnected"
+priv fn dashboard_font(path: str) -> http.Response needs { std.sys.Fs } {
+    let font = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return http.Response.text(404, "Font unavailable")
     }
-    let esc_conn = html.escape_text(conn_label)
-    let esc_gcode = html.escape_text(state.gcode_state)
-    let esc_host = html.escape_attr(pub_cfg.host)
-    let esc_serial = html.escape_attr(pub_cfg.serial)
-    let esc_stream = html.escape_attr(pub_cfg.camera_stream_name)
-    let esc_webrtc = html.escape_attr(cam.webrtc_url)
-    let esc_mse = html.escape_attr(cam.mse_url)
-    let esc_plate_note = html.escape_text(safety.plate_note)
-    let plate_checked = if safety.plate_clear { "checked" } else { "" }
-    let approval_checked = if safety.require_manual_approval { "checked" } else { "" }
+    http.Response.bytes(200, move font).with_content_type("font/woff2")
+        .with_header("Cache-Control", "public, max-age=86400")
+}
 
-    let out = std.bytes.Bytes.with_capacity(12288)
-    out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
-    out.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n")
-    out.push_str("<title>$title</title>\n")
-    out.push_str("<style>")
-    out.push_str("*{box-sizing:border-box}")
-    out.push_str("body{font-family:system-ui,-apple-system,sans-serif;max-width:1200px;margin:16px auto;padding:0 16px;background:#f5f6f8;color:#1f2328;line-height:1.45}")
-    out.push_str("header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;border-bottom:1px solid #d0d7de;padding-bottom:10px;margin-bottom:16px}")
-    out.push_str(".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px}")
-    out.push_str("section{background:#fff;border:1px solid #d0d7de;border-radius:8px;padding:14px;min-width:0}")
-    out.push_str(".full{margin-top:14px}")
-    out.push_str("h2{margin:0 0 10px;font-size:15px}")
-    out.push_str(".table-wrap{overflow-x:auto}")
-    out.push_str("table{width:100%;border-collapse:collapse;font-size:13px}th,td{border-bottom:1px solid #eaeef2;padding:8px 8px;text-align:left;vertical-align:middle}th{color:#57606a;font-weight:600;white-space:nowrap}")
-    out.push_str("button{padding:5px 10px;border:1px solid #d0d7de;border-radius:5px;background:#f6f8fa;color:#24292f;cursor:pointer;font-size:13px}button:hover{background:#eaeef2}button.danger{color:#cf222e;border-color:#f3c6c9}button.primary{background:#0969da;color:#fff;border-color:#0969da}")
-    out.push_str("input,select{padding:5px 8px;border:1px solid #d0d7de;border-radius:5px;font-size:13px;max-width:100%}")
-    out.push_str("#cam{width:100%;max-height:260px;object-fit:contain;background:#111;border-radius:6px;display:block}")
-    out.push_str("#events{height:160px;overflow:auto;font-family:ui-monospace,monospace;font-size:12px;background:#161b22;color:#d0d7de;padding:10px;border-radius:6px}")
-    out.push_str(".row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}")
-    out.push_str(".swatch{display:inline-block;width:14px;height:14px;border-radius:50%;border:1px solid rgba(0,0,0,0.28);vertical-align:middle;margin-right:6px;flex-shrink:0}")
-    out.push_str(".pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;background:#f0f2f5;font-size:12px;white-space:nowrap}")
-    out.push_str(".thumb{width:64px;height:64px;object-fit:contain;background:#151821;border-radius:6px;cursor:pointer;display:block}")
-    out.push_str(".actions{display:flex;flex-wrap:wrap;gap:6px}")
-    out.push_str("#job-preview-panel{display:none}#job-preview-layout{display:flex;flex-wrap:wrap;gap:18px;align-items:flex-start}")
-    out.push_str("#job-preview-img{width:100%;max-width:380px;aspect-ratio:1/1;object-fit:contain;border-radius:8px;background:#151821;border:1px solid #30363d}")
-    out.push_str(".meta-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:10px 0}")
-    out.push_str(".meta-item{background:#f6f8fa;border:1px solid #eaeef2;border-radius:6px;padding:8px 10px}.meta-item small{display:block;color:#57606a;font-size:11px;margin-bottom:2px}.meta-item strong{font-size:13px}")
-    out.push_str(".blocker{background:#ffebe9;color:#cf222e;border:1px solid #ff818266;border-radius:6px;padding:8px 10px;margin:8px 0;font-size:13px}")
-    out.push_str("</style>\n</head>\n<body>\n")
-
-    out.push_str("<header><strong>$title</strong><span id=\"conn\" class=\"pill\">$esc_conn ($esc_gcode)</span></header>\n")
-    out.push_str("<div class=\"grid\">\n")
-
-    // Status & controls
-    out.push_str("<section><h2>Printer Status</h2>\n")
-    out.push_str("<div id=\"status-info\" style=\"font-size:13px\">")
-    out.push_str("Nozzle: <strong id=\"nozzle\">${state.nozzle_temp}</strong> / <span id=\"nozzle-t\">${state.nozzle_target_temp}</span>°C &middot; ")
-    out.push_str("Bed: <strong id=\"bed\">${state.bed_temp}</strong> / <span id=\"bed-t\">${state.bed_target_temp}</span>°C &middot; ")
-    out.push_str("Chamber: <strong id=\"chamber\">${state.chamber_temp}</strong>°C<br>")
-    out.push_str("Job: <strong id=\"subtask\">-</strong> &middot; Stage: <strong id=\"stage\">-</strong> &middot; Progress: <strong id=\"pct\">${state.progress_pct}</strong>% &middot; ")
-    out.push_str("Layer: <span id=\"layer\">${state.layer_num}/${state.total_layer_num}</span> &middot; ")
-    out.push_str("Remaining: <span id=\"rem\">${state.remaining_min}</span> min")
-    out.push_str("<div id=\"printer-err\" class=\"blocker\" style=\"display:none\"></div>")
-    out.push_str("<div id=\"cooldown-banner\" style=\"display:none;margin:6px 0;padding:6px 10px;border-radius:6px;font-size:13px\"></div>")
-    out.push_str("</div>\n")
-    out.push_str("<div class=\"row\">")
-    out.push_str("<button onclick=\"post('/api/printer/pause',{})\">Pause</button>")
-    out.push_str("<button onclick=\"post('/api/printer/resume',{})\">Resume</button>")
-    out.push_str("<button class=\"danger\" onclick=\"post('/api/printer/stop',{})\">Stop</button>")
-    out.push_str("<button onclick=\"post('/api/printer/light',{on:true})\">Light On</button>")
-    out.push_str("<button onclick=\"post('/api/printer/light',{on:false})\">Light Off</button>")
-    out.push_str("</div>\n")
-    out.push_str("<div class=\"row\">")
-    out.push_str("<label><input type=\"checkbox\" id=\"plate-clear\" $plate_checked onchange=\"setPlate(this.checked)\"> Build Plate Clear</label> ")
-    out.push_str("<small id=\"plate-note\" style=\"color:#57606a\">$esc_plate_note</small>")
-    out.push_str("</div>\n")
-    out.push_str("<div class=\"row\">")
-    out.push_str("<label><input type=\"checkbox\" id=\"manual-approval\" $approval_checked onchange=\"setApproval(this.checked)\"> Require Manual Approval</label>")
-    out.push_str("</div>\n</section>\n")
-
-    // Live camera
-    out.push_str("<section><h2>Live Camera</h2>\n")
-    out.push_str("<img id=\"cam\" src=\"/api/camera/snapshot.jpg\" alt=\"X1C Camera\">\n")
-    out.push_str("<iframe id=\"cam-live\" style=\"display:none;width:100%;height:260px;border:0;border-radius:6px;background:#111\" allow=\"autoplay;fullscreen\"></iframe>\n")
-    out.push_str("<div class=\"row\">")
-    out.push_str("<button id=\"cam-toggle\" type=\"button\" onclick=\"toggleLiveCam()\">Live Video</button>")
-    out.push_str("<a id=\"webrtc-link\" href=\"$esc_webrtc\" target=\"_blank\" rel=\"noopener\">WebRTC Stream</a>")
-    out.push_str("<a id=\"mse-link\" href=\"$esc_mse\" target=\"_blank\" rel=\"noopener\">MSE Stream</a>")
-    out.push_str("</div>\n</section>\n")
-
-    // AMS slots
-    out.push_str("<section><h2>AMS Slots</h2>\n")
-    out.push_str("<div class=\"table-wrap\"><table><thead><tr><th>Slot</th><th>Filament</th><th>Color</th><th>Remain</th><th></th></tr></thead>")
-    out.push_str("<tbody id=\"ams-body\"><tr><td colspan=\"5\">No AMS data</td></tr></tbody></table></div>\n")
-    out.push_str("<div class=\"row\"><button onclick=\"post('/api/printer/ams/unload',{})\">Unload Filament</button></div>\n")
-    out.push_str("</section>\n")
-
-    // Upload & slice + Setup
-    out.push_str("<section><h2>Upload &amp; Slice</h2>\n")
-    out.push_str("<div class=\"row\"><input type=\"file\" id=\"model-file\" accept=\".stl,.3mf,.step,.obj\">")
-    out.push_str("<button class=\"primary\" onclick=\"uploadAndSlice()\">Upload &amp; Slice</button></div>\n")
-    out.push_str("<div class=\"row\">")
-    out.push_str("<select id=\"slice-process\" title=\"Process profile\"><option value=\"0.20mm Standard @BBL X1C\">0.20mm Standard</option><option value=\"0.16mm Optimal @BBL X1C\">0.16mm Optimal</option><option value=\"0.24mm Draft @BBL X1C\">0.24mm Draft</option></select>")
-    out.push_str("<select id=\"slice-filament\" title=\"Filament profile\"><option value=\"Bambu PLA Basic @BBL X1C\">Bambu PLA Basic</option><option value=\"Bambu PETG HF @BBL X1C\">Bambu PETG HF</option><option value=\"Bambu ABS @BBL X1C\">Bambu ABS</option><option value=\"Bambu TPU 95A @BBL X1C\">Bambu TPU 95A</option></select>")
-    out.push_str("</div>\n")
-    out.push_str("<div class=\"row\">")
-    out.push_str("<select id=\"slice-plate\" title=\"Build plate\"><option value=\"Textured PEI Plate\" selected>Textured PEI Plate (55°C)</option><option value=\"Cool Plate\">Cool Plate (35°C)</option><option value=\"Engineering Plate\">Engineering Plate</option><option value=\"High Temp Plate\">High Temp Plate</option></select>")
-    out.push_str("<label style=\"font-size:12px\">Infill % <input id=\"slice-infill\" type=\"number\" min=\"0\" max=\"100\" placeholder=\"15\" style=\"width:64px\"></label>")
-    out.push_str("<label style=\"font-size:12px\"><input type=\"checkbox\" id=\"slice-supports\"> Supports</label>")
-    out.push_str("<label style=\"font-size:12px\"><input type=\"checkbox\" id=\"slice-brim\"> Brim</label>")
-    out.push_str("</div>\n")
-    out.push_str("<div id=\"upload-msg\" style=\"font-size:13px;color:#57606a\"></div>\n")
-    out.push_str("<hr style=\"border:0;border-top:1px solid #eaeef2;margin:14px 0\">\n")
-    out.push_str("<h2>X1C Setup</h2>\n")
-    out.push_str("<form id=\"cfg-form\" onsubmit=\"saveConfig(event)\">\n")
-    out.push_str("<div class=\"row\"><input id=\"cfg-host\" placeholder=\"Printer IP\" value=\"$esc_host\" required><input id=\"cfg-serial\" placeholder=\"Serial Number\" value=\"$esc_serial\" required></div>\n")
-    out.push_str("<div class=\"row\"><input id=\"cfg-code\" type=\"password\" placeholder=\"LAN Access Code\"><input id=\"cfg-stream\" placeholder=\"Stream Name\" value=\"$esc_stream\"></div>\n")
-    out.push_str("<div class=\"row\"><button type=\"submit\">Save Config</button><button type=\"button\" onclick=\"testConfig()\">Test Connection</button><span id=\"cfg-msg\" style=\"font-size:12px;color:#57606a\"></span></div>\n")
-    out.push_str("</form>\n</section>\n")
-
-    out.push_str("</div>\n")
-
-    // Full-width Jobs list
-    out.push_str("<section class=\"full\"><h2>Jobs</h2>\n")
-    out.push_str("<div class=\"table-wrap\"><table><thead><tr><th>Preview</th><th>Name</th><th>Status</th><th>Filament &amp; Color</th><th>Est. Time</th><th>Actions</th></tr></thead>")
-    out.push_str("<tbody id=\"jobs-body\"><tr><td colspan=\"6\">No jobs yet</td></tr></tbody></table></div>\n")
-    out.push_str("</section>\n")
-
-    // Full-width Sliced / Prepared Job Preview & Model Info panel
-    out.push_str("<section id=\"job-preview-panel\" class=\"full\">\n")
-    out.push_str("<div style=\"display:flex;justify-content:space-between;align-items:center;margin-bottom:10px\"><h2 id=\"preview-title\" style=\"margin:0\">Job Preview</h2><button type=\"button\" onclick=\"closePreview()\">Close</button></div>\n")
-    out.push_str("<div id=\"job-preview-layout\">")
-    out.push_str("<img id=\"job-preview-img\" alt=\"Sliced 3D Preview\">")
-    out.push_str("<div id=\"job-preview-meta\" style=\"flex:1;min-width:260px\"></div>")
-    out.push_str("</div>\n</section>\n")
-
-    // Live SSE event log
-    out.push_str("<section class=\"full\"><h2>Live Events (SSE)</h2>\n")
-    out.push_str("<div id=\"events\"></div>\n</section>\n")
-
-    // Minimal inline JS
-    out.push_str("<script>\n")
-    out.push_str("let lastJobs=[];let lastTrays=[];let activePreviewId=null;let activePrep=null;let liveCamOn=false;\n")
-    out.push_str("function esc(s){return String(s??'').replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));}\n")
-    out.push_str("function hexCss(h){const clean=String(h||'').replace(/^#/,'');return clean.length>=6?('#'+clean.slice(0,6)):'#888888';}\n")
-    out.push_str("function swatchHtml(h,label){return '<span class=\"swatch\" style=\"background:'+hexCss(h)+'\"></span>'+esc(label||hexCss(h));}\n")
-    out.push_str("function fmtDur(sec){if(!sec)return '-';const h=Math.floor(sec/3600),m=Math.floor((sec%3600)/60),s=sec%60;return h>0?(h+'h '+m+'m'):(m+'m '+s+'s');}\n")
-    out.push_str("function resolveTrayForJob(j){if(j&&Array.isArray(j.ams_mapping)&&j.ams_mapping.length){const t=lastTrays.find(x=>x.slot_index===j.ams_mapping[0]);if(t)return t;}const want=String((j&&j.filament_type)||'').toUpperCase();return lastTrays.find(t=>t.present&&(!want||String(t.tray_type||'').toUpperCase().includes(want)))||null;}\n")
-    out.push_str("async function post(url,body){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});return r.json();}\n")
-    out.push_str("async function setPlate(clear){await post('/api/safety/plate-clear',{clear,note:clear?'Cleared via dashboard':'Marked dirty via dashboard'});refresh();}\n")
-    out.push_str("async function setApproval(required){await post('/api/safety/manual-approval',{required});refresh();}\n")
-    out.push_str("async function saveConfig(e){e.preventDefault();const r=await post('/api/config',{host:document.getElementById('cfg-host').value,serial:document.getElementById('cfg-serial').value,access_code:document.getElementById('cfg-code').value,camera_stream_name:document.getElementById('cfg-stream').value||'x1c'});document.getElementById('cfg-msg').textContent=r.error||'Saved ('+r.host+')';document.getElementById('cfg-code').value='';refresh();}\n")
-    out.push_str("async function testConfig(){const r=await post('/api/config/test',{host:document.getElementById('cfg-host').value,serial:document.getElementById('cfg-serial').value,access_code:document.getElementById('cfg-code').value});document.getElementById('cfg-msg').textContent=r.ok?'Connection OK':('Failed: '+(r.message||r.error||'unknown'));}\n")
-    out.push_str("async function uploadAndSlice(){const f=document.getElementById('model-file').files[0];if(!f)return;const msg=document.getElementById('upload-msg');msg.textContent='Uploading...';const up=await fetch('/api/models/upload?filename='+encodeURIComponent(f.name),{method:'POST',body:f}).then(r=>r.json());if(up.error){msg.textContent=up.error;return;}msg.textContent='Slicing with OrcaSlicer...';const infillRaw=document.getElementById('slice-infill').value.trim();const opts={process_profile:document.getElementById('slice-process').value,filament_profile:document.getElementById('slice-filament').value,plate_type:document.getElementById('slice-plate').value,supports:document.getElementById('slice-supports').checked,brim:document.getElementById('slice-brim').checked};if(infillRaw!==''){opts.infill_pct=parseInt(infillRaw,10);}const sl=await post('/api/slice',{input_path:up.path,name:up.filename,options:opts});msg.textContent=sl.error?sl.error:('Sliced '+sl.name);await loadJobs();if(sl.id)showJobPreview(sl.id);}\n")
-    out.push_str("function closePreview(){activePreviewId=null;activePrep=null;document.getElementById('job-preview-panel').style.display='none';}\n")
-    out.push_str("async function deleteJob(id){const j=lastJobs.find(x=>x.id===id);if(!confirm('Remove job '+(j?j.name:id)+'?'))return;const r=await fetch('/api/jobs/'+encodeURIComponent(id),{method:'DELETE'}).then(x=>x.json());if(r.error){alert(r.error);return;}if(activePreviewId===id)closePreview();loadJobs();}\n")
-    out.push_str("function selectedSlotValue(){const el=document.getElementById('preview-ams-slot');if(!el||el.value==='')return null;return parseInt(el.value,10);}\n")
-    out.push_str("function selectedPrintOpts(){const o={bed_leveling:document.getElementById('opt-bed-lvl')?document.getElementById('opt-bed-lvl').checked:true,flow_cali:document.getElementById('opt-flow-cali')?document.getElementById('opt-flow-cali').checked:true,layer_inspect:document.getElementById('opt-layer-inspect')?document.getElementById('opt-layer-inspect').checked:true,timelapse:document.getElementById('opt-timelapse')?document.getElementById('opt-timelapse').checked:false};const s=selectedSlotValue();if(s!==null&&s!==undefined)o.ams_slot=s;return o;}\n")
-    out.push_str("async function showJobPreview(id,prep){activePreviewId=id;if(prep!==undefined)activePrep=prep;const j=lastJobs.find(x=>x.id===id);const p=document.getElementById('job-preview-panel');p.style.display='block';document.getElementById('preview-title').textContent='Preview: '+(j?j.name:id);document.getElementById('job-preview-img').src='/api/jobs/'+encodeURIComponent(id)+'/thumbnail?t='+Date.now();let info=null;try{info=await fetch('/api/jobs/'+encodeURIComponent(id)+'/info').then(r=>r.json());}catch(e){}const tray=resolveTrayForJob(j);const dims=(info&&info.size_x_mm>0)?(info.size_x_mm.toFixed(1)+' × '+info.size_y_mm.toFixed(1)+' × '+info.size_z_mm.toFixed(1)+' mm'):'-';const layers=(info&&info.layer_count)?info.layer_count:'-';const sup=info?(info.supports_used?'Yes':'No'):'-';let opts='<option value=\"\">Auto-match ('+(tray?('Slot '+tray.slot_index+' · '+tray.tray_type+' '+hexCss(tray.color_hex)):'none')+')</option>';lastTrays.filter(t=>t.present).forEach(t=>{const sel=(j&&j.ams_mapping&&j.ams_mapping[0]===t.slot_index)?' selected':'';opts+='<option value=\"'+t.slot_index+'\"'+sel+'>Slot '+t.slot_index+' — '+esc(t.tray_type)+' ('+hexCss(t.color_hex)+', '+(t.remain_pct>=0?t.remain_pct+'%':'?')+')</option>';});let colorBadge=tray?swatchHtml(tray.color_hex,'Slot '+tray.slot_index+' · '+tray.tray_type+(tray.remain_pct>=0?' ('+tray.remain_pct+'%)':'')):'No matching spool';let html='<div class=\"meta-grid\">';html+='<div class=\"meta-item\"><small>Status</small><strong>'+esc(j?j.status:'-')+'</strong></div>';html+='<div class=\"meta-item\"><small>Dimensions (X × Y × Z)</small><strong>'+esc(dims)+'</strong></div>';html+='<div class=\"meta-item\"><small>Layers / Supports</small><strong>'+esc(layers)+' / '+esc(sup)+'</strong></div>';html+='<div class=\"meta-item\"><small>Estimated Time</small><strong>'+esc(fmtDur(j?j.estimated_time_sec:0))+'</strong></div>';html+='<div class=\"meta-item\"><small>Filament Needed</small><strong>'+esc(j?(j.filament_type+' · '+(j.filament_grams||0).toFixed(2)+'g'):'-')+'</strong></div>';html+='<div class=\"meta-item\"><small>Print Color / AMS Slot</small><strong>'+colorBadge+'</strong></div>';html+='</div>';html+='<div class=\"row\"><label for=\"preview-ams-slot\" style=\"font-size:13px\"><strong>Choose AMS Spool:</strong></label><select id=\"preview-ams-slot\">'+opts+'</select></div>';const bl=(j&&j.bed_leveling===false)?'':' checked';const fc=(j&&j.flow_cali===false)?'':' checked';const li=(j&&j.layer_inspect===false)?'':' checked';const tl=(j&&j.timelapse===true)?' checked':'';html+='<div class=\"row\" style=\"font-size:13px\"><label><input type=\"checkbox\" id=\"opt-bed-lvl\"'+bl+'> Bed Leveling</label><label><input type=\"checkbox\" id=\"opt-flow-cali\"'+fc+'> Flow Calibration</label><label><input type=\"checkbox\" id=\"opt-layer-inspect\"'+li+'> LiDAR First Layer</label><label><input type=\"checkbox\" id=\"opt-timelapse\"'+tl+'> Timelapse</label></div>';if(activePrep){const mappedTray=(activePrep.ams_mapping&&activePrep.ams_mapping.length)?lastTrays.find(x=>x.slot_index===activePrep.ams_mapping[0]):null;html+='<div class=\"meta-item\" style=\"margin-top:8px\"><small>Prepared Summary</small><div>AMS: '+(activePrep.ams_match_ok?(mappedTray?swatchHtml(mappedTray.color_hex,'Slot '+mappedTray.slot_index+' · '+mappedTray.tray_type):'Matched'):'Mismatch')+' &middot; Plate Clear: <strong>'+(activePrep.plate_clear?'Yes':'No')+'</strong> &middot; Token: <code>'+esc(activePrep.confirm_token)+'</code></div></div>';if(activePrep.blockers&&activePrep.blockers.length){html+='<div class=\"blocker\"><strong>Blockers:</strong> '+esc(activePrep.blockers.join('; '))+'</div>';}}html+='<div class=\"row\" style=\"margin-top:10px\"><button onclick=\"prepareJob(\\''+esc(id)+'\\',selectedPrintOpts())\">Prepare</button><button class=\"primary\" onclick=\"approveStart(\\''+esc(id)+'\\',selectedPrintOpts())\">Approve &amp; Start</button><button class=\"danger\" onclick=\"deleteJob(\\''+esc(id)+'\\')\">Remove Job</button></div>';document.getElementById('job-preview-meta').innerHTML=html;p.scrollIntoView({behavior:'smooth',block:'nearest'});}\n")
-    out.push_str("async function prepareJob(id,opts){const body=opts||{};const s=await post('/api/jobs/'+encodeURIComponent(id)+'/prepare',body);if(s.error){alert(s.error);return;}await loadJobs();showJobPreview(id,s);}\n")
-    out.push_str("async function approveStart(id,opts){const body=opts||{};const p=await post('/api/jobs/'+encodeURIComponent(id)+'/prepare',body);if(p.error){alert(p.error);return;}const st=await post('/api/jobs/'+encodeURIComponent(id)+'/start',{confirm_token:p.confirm_token,human_approved:true,force_plate_override:false});if(st.error){await loadJobs();showJobPreview(id,p);alert(st.error);return;}alert('Started '+st.name);loadJobs();refresh();}\n")
-    out.push_str("async function refresh(){try{const d=await fetch('/api/status').then(r=>r.json());const p=d.printer||{};document.getElementById('conn').textContent=(p.connected?'Connected':(d.mock_printer?'Mock':'Disconnected'))+' ('+(p.gcode_state||'UNKNOWN')+')';document.getElementById('nozzle').textContent=p.nozzle_temp||0;document.getElementById('nozzle-t').textContent=p.nozzle_target_temp||0;document.getElementById('bed').textContent=p.bed_temp||0;document.getElementById('bed-t').textContent=p.bed_target_temp||0;document.getElementById('chamber').textContent=p.chamber_temp||0;document.getElementById('subtask').textContent=p.subtask_name||'-';document.getElementById('stage').textContent=p.stage_name||'-';const pe=document.getElementById('printer-err');if(p.print_error_msg){pe.style.display='block';pe.textContent=p.print_error_msg;}else{pe.style.display='none';}const cd=document.getElementById('cooldown-banner');if(p.cooldown_active){cd.style.display='flex';cd.style.justifyContent='space-between';cd.style.alignItems='center';cd.style.gap='8px';cd.style.background='#fff8c5';cd.style.color='#7d4e00';cd.innerHTML='<span>Cooling bed ('+(p.bed_temp||0)+'°C → '+(p.cooldown_target_c||35)+'°C) — wait before removing print</span><button type=\"button\" onclick=\"setPlate(true)\">Removed / Clear Plate</button>';}else if(p.ready_to_remove){cd.style.display='flex';cd.style.justifyContent='space-between';cd.style.alignItems='center';cd.style.gap='8px';cd.style.background='#dafbe1';cd.style.color='#116329';cd.innerHTML='<span>Bed cooled ('+(p.bed_temp||0)+'°C) — safe to remove print from plate!</span><button type=\"button\" onclick=\"setPlate(true)\">Removed / Clear Plate</button>';}else{cd.style.display='none';}document.getElementById('pct').textContent=p.progress_pct||0;document.getElementById('layer').textContent=(p.layer_num||0)+'/'+(p.total_layer_num||0);document.getElementById('rem').textContent=p.remaining_min||0;if(d.safety){document.getElementById('plate-clear').checked=!!d.safety.plate_clear;document.getElementById('plate-note').textContent=d.safety.plate_note||'';document.getElementById('manual-approval').checked=!!d.safety.require_manual_approval;}if(d.camera){document.getElementById('webrtc-link').href=d.camera.webrtc_url||'#';document.getElementById('mse-link').href=d.camera.mse_url||'#';}const trays=[];(p.ams_units||[]).forEach(u=>(u.trays||[]).forEach(t=>trays.push(t)));if(p.external_spool&&p.external_spool.present)trays.push(p.external_spool);lastTrays=trays;const tb=document.getElementById('ams-body');const rows=trays.map(t=>'<tr><td><strong>'+t.slot_index+'</strong>'+(p.ams_active_tray===t.slot_index?' *':'')+'</td><td>'+esc(t.tray_type||'-')+(t.sub_brands?' <small style=\"color:#57606a\">'+esc(t.sub_brands)+'</small>':'')+'</td><td>'+swatchHtml(t.color_hex,hexCss(t.color_hex))+'</td><td>'+(t.remain_pct>=0?t.remain_pct+'%':'-')+'</td><td><button onclick=\"post(\\'/api/printer/ams/load\\',{slot:'+t.slot_index+'})\">Load</button></td></tr>');tb.innerHTML=rows.length?rows.join(''):'<tr><td colspan=\"5\">No AMS slots reported</td></tr>';renderJobsTable();}catch(e){}}\n")
-    out.push_str("function renderJobsTable(){const tb=document.getElementById('jobs-body');if(!lastJobs.length){tb.innerHTML='<tr><td colspan=\"6\">No jobs yet</td></tr>';return;}tb.innerHTML=lastJobs.map(j=>{const tr=resolveTrayForJob(j);const col=tr?('<span class=\"pill\">'+swatchHtml(tr.color_hex,'Slot '+tr.slot_index)+'</span>'):'<span class=\"pill\">No match</span>';return '<tr><td><img class=\"thumb\" src=\"/api/jobs/'+encodeURIComponent(j.id)+'/thumbnail\" onclick=\"showJobPreview(\\''+esc(j.id)+'\\')\" title=\"Click to preview\" onerror=\"this.style.visibility=\\'hidden\\'\"></td><td><strong>'+esc(j.name)+'</strong><br><small style=\"color:#57606a\">'+esc(j.id)+'</small></td><td><span class=\"pill\">'+esc(j.status)+'</span></td><td>'+esc(j.filament_type)+' ('+(j.filament_grams||0).toFixed(1)+'g) '+col+'</td><td style=\"white-space:nowrap\">'+esc(fmtDur(j.estimated_time_sec))+'</td><td><div class=\"actions\"><button onclick=\"showJobPreview(\\''+esc(j.id)+'\\')\">Preview</button><button onclick=\"prepareJob(\\''+esc(j.id)+'\\')\">Prepare</button><button class=\"primary\" onclick=\"approveStart(\\''+esc(j.id)+'\\')\">Approve &amp; Start</button><button class=\"danger\" onclick=\"deleteJob(\\''+esc(j.id)+'\\')\">Remove</button></div></td></tr>';}).join('');}\n")
-    out.push_str("async function loadJobs(){try{const jobs=await fetch('/api/jobs').then(r=>r.json());lastJobs=Array.isArray(jobs)?jobs:[];renderJobsTable();}catch(e){}}\n")
-    out.push_str("function toggleLiveCam(){liveCamOn=!liveCamOn;const img=document.getElementById('cam');const fr=document.getElementById('cam-live');const btn=document.getElementById('cam-toggle');if(liveCamOn){const s=document.getElementById('cfg-stream').value||'x1c';fr.src='/go2rtc/stream.html?src='+encodeURIComponent(s)+'&mode=webrtc,mse';fr.style.display='block';img.style.display='none';btn.textContent='Snapshot Mode';}else{fr.src='about:blank';fr.style.display='none';img.style.display='block';btn.textContent='Live Video';}}\n")
-    out.push_str("setInterval(()=>{if(!liveCamOn)document.getElementById('cam').src='/api/camera/snapshot.jpg?t='+Date.now();},3000);\n")
-    out.push_str("setInterval(refresh,3000);refresh();loadJobs();\n")
-    out.push_str("const es=new EventSource('/api/events/stream');const evBox=document.getElementById('events');function logEv(e){const d=document.createElement('div');d.textContent='['+e.lastEventId+'] '+e.type+': '+e.data;evBox.prepend(d);}es.onmessage=logEv;['printer.connected','printer.disconnected','ams.changed','print.started','print.stage_changed','print.prep_complete','print.first_layer_done','print.progress','print.paused','print.finished','print.ready_to_remove','print.failed','hms.alert','safety.plate_changed','job.updated','job.deleted'].forEach(k=>es.addEventListener(k,logEv));\n")
-    out.push_str("</script>\n</body>\n</html>\n")
-
-    out.to_str() catch { std.Malformed { .. } => "<!doctype html><html><body>bloodprint</body></html>" }
+/// Inline the same public snapshot as /api/status for the first paint. Escape
+/// '<' even in the JSON script so names cannot terminate the script element.
+priv fn render_dashboard_html(status: StatusResponse) -> str {
+    let snapshot = std.json.encode(status).replace("<", "\\u003c")
+    let page = r##"<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#17181c">
+<title>bloodprint · X1 Carbon</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%20width%3D%2264%22%20height%3D%2264%22%20role%3D%22img%22%20aria-label%3D%22A%20printer%20nozzle%20forming%20a%20drop%20of%20red%20filament%22%3E%3Cpath%20fill%3D%22%23D43230%22%20d%3D%22M12%200H52V13L40%2025H24L12%2013Z%22%2F%3E%3Cpath%20fill%3D%22%23FA5B42%22%20d%3D%22M32%2030C29%2035%2016%2042%2016%2050A16%2014%200%200%200%2048%2050C48%2042%2035%2035%2032%2030Z%22%2F%3E%3Cpath%20fill%3D%22%238F1824%22%20d%3D%22M17%2044Q18%2057%2032%2057Q46%2057%2047%2044C54%2070%2010%2070%2017%2044Z%22%2F%3E%3C%2Fsvg%3E">
+<style>"##
+    page.push(dashboard_css())
+    page.push(r##"</style></head><body>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="camera-icon" viewBox="0 0 24 24"><path d="M3 6h4l2-3h6l2 3h4v15H3z"/><circle cx="12" cy="13" r="4"/></symbol>
+  <symbol id="lamp" viewBox="0 0 24 24"><path d="M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9zM10 21h4"/></symbol>
+  <symbol id="sliders" viewBox="0 0 24 24"><path d="M2 6h3m6 0h11M2 18h11m6 0h3"/><circle cx="8" cy="6" r="3"/><circle cx="16" cy="18" r="3"/></symbol>
+  <symbol id="cube" viewBox="0 0 24 24" stroke="none" fill="currentColor"><path d="M1 6 12 1 23 6 12 11Z"/><path opacity=".6" d="M1 6 12 11V23L1 18Z"/><path opacity=".35" d="M23 6 12 11V23L23 18Z"/></symbol>
+  <symbol id="plus" viewBox="0 0 24 24"><path d="M12 3v18M3 12h18"/></symbol>
+</svg>
+<header class="wrap">
+  <strong class="brand"><img id="mark" alt="" width="25" height="25">bloodprint</strong>
+  <span class="wide">X1 Carbon</span><span id="connection" role="status"></span>
+  <button class="link wide push" data-open="jobs">Jobs</button>
+  <button class="link wide" data-open="settings">Settings</button>
+  <span id="light-home"></span>
+  <button class="link mobile push" data-open="menu" aria-label="Menu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg></button>
+</header>
+<main>
+  <div id="feedback" class="wrap" role="alert" hidden><span></span><button class="link push" aria-label="Dismiss">×</button></div>
+  <div id="notice" role="alert" class="wrap"></div>
+  <section class="wrap summary" aria-label="Printer status">
+    <div class="identity">
+      <span id="model" class="thumb"></span>
+      <div><h1 id="name"></h1><div id="stage"></div></div>
+    </div>
+    <div id="estimate"><strong id="remaining"></strong><small class="mobile">remaining</small></div>
+    <div id="actions">
+      <button data-open="camera"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#camera-icon"/></svg>Camera</button>
+      <button class="accent" data-open="upload" id="new"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#plus"/></svg>New job</button>
+      <button class="accent" id="pause"></button>
+      <button class="danger" id="stop"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none"/></svg>Stop</button>
+      <span id="idle-light" class="mobile push"></span>
+    </div>
+    <div id="progress"><progress max="100" aria-label="Print progress"></progress><strong id="percent"></strong></div>
+    <span class="mono" id="layer"></span><span class="mono" id="eta"></span>
+    <div id="active-material"><div id="current"></div><button class="link accent" data-open="ams">AMS <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button></div>
+  </section>
+  <div class="band"><div class="wrap readings">
+    <div><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6v2H9zM3 9h18v5H3zM7 15h10l-5 5z" fill="currentColor"/></svg><div>Nozzle<div id="nozzle"></div></div></div>
+    <div><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 16h20M5 20h2m10 0h2M7 12C4 8 10 7 7 3m5 9c-3-4 3-5 0-9m5 9c-3-4 3-5 0-9"/></svg><div>Bed<div id="bed"></div></div></div>
+    <div><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 15h10M9 5l3 4 3-4"/></svg><div>Chamber<div id="chamber"></div></div></div>
+    <label class="wide">Speed<select id="speed" aria-label="Print speed"></select></label>
+    <button class="link accent wide" data-open="controls"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#sliders"/></svg>Controls</button>
+  </div></div>
+  <div class="wrap mobile" id="mobile-controls">
+    <button class="link" data-open="controls"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#sliders"/></svg>Printer controls</button>
+    <span id="print-light" class="push"></span><button id="speed-label" class="link push" data-open="controls"></button>
+  </div>
+  <div class="wrap" id="rack">
+    <div class="mobile heading"><h2>AMS</h2><button class="link accent" data-open="ams">Manage</button></div>
+    <div id="spools"></div><button data-open="ams" class="link accent wide">Manage AMS <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+  </div>
+  <output class="wrap pending"></output>
+  <div class="wrap history">
+    <section><div class="heading"><h2>Activity</h2><button class="link accent" data-open="log">View log</button></div><div id="activity"></div></section>
+    <section class="wide"><div class="heading"><h2>Recent jobs</h2><button class="link accent" data-open="jobs">All jobs</button></div><div id="recent"></div></section>
+  </div>
+</main>
+<footer class="mobile band"><button class="link" data-open="jobs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5h7l3 3h10v12H2z"/></svg>Recent jobs</button><button class="link accent" data-open="upload"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#plus"/></svg>Upload</button></footer>
+<label id="light"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#lamp"/></svg><span class="mobile">Light</span><input type="checkbox" role="switch" aria-label="Chamber light"></label>
+"##)
+    page.push(dashboard_dialogs())
+    page.push(r#"<script type="application/json" id="snapshot">"#)
+    page.push(snapshot)
+    page.push("</script><script>\n")
+    page.push(dashboard_script())
+    page.push(job_script())
+    page.push("</script></body></html>")
+    page
 }

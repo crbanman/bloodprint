@@ -1,0 +1,270 @@
+namespace server
+
+priv fn job_script() -> str {
+    r##"
+const jobUrl = j => '/api/jobs/' + encodeURIComponent(j.id);
+function thumbnail(container, job) {
+  const id = job?.id || '';
+  if (id === container.dataset.job) return;
+  container.dataset.job = id;
+  container.innerHTML = '<svg aria-hidden="true"><use href="#cube"/></svg>';
+  if (!job) return;
+  const img = new Image();
+  img.alt = '';
+  img.loading = 'lazy';
+  img.onload = () => { if (container.dataset.job === id) container.replaceChildren(img); };
+  // Keep the cube for jobs without an embedded thumbnail.
+  img.onerror = () => img.remove();
+  img.src = jobUrl(job) + '/thumbnail';
+  container.append(img);
+}
+function jobRow(job) {
+  const row = button('', () => previewJob(job), 'job');
+  const icon = element('span', '', 'thumb');
+  thumbnail(icon, job);
+  row.append(icon, element('span', job.name), element('small', label(job.status)));
+  return row;
+}
+let jobRequest = 0;
+async function loadJobs() {
+  const id = ++jobRequest;
+  try {
+    const list = await request('/api/jobs');
+    if (jobRequest !== id) return;
+    jobs = list;
+    const recent = jobs.filter(j => !active || !['printing','paused'].includes(j.status));
+    byId('recent').replaceChildren(...recent.slice(0,2).map(jobRow));
+    byId('job-list').replaceChildren(...jobs.map(jobRow));
+    if (!recent.length) byId('recent').textContent = 'No recent jobs';
+    if (!jobs.length) byId('job-list').textContent = 'No jobs yet';
+    renderMaterial();
+  } catch {
+    byId('recent').textContent = byId('job-list').textContent = 'Could not load jobs';
+  }
+}
+
+const preview = byId('preview'), options = byId('options');
+const flags = ['bed_leveling','flow_cali','layer_inspect','timelapse'];
+let selected, prepared, busy = false;
+function matchesMaterial(t, type) {
+  const have = t.tray_type.trim().toUpperCase(), want = type.trim().toUpperCase();
+  return t.present && (!want || have.includes(want) || want.includes(have));
+}
+const profileChoices = byId('profile-choices');
+function renderProfiles() {
+  for (const choice of profileChoices.querySelectorAll('label')) {
+    const colors = choice.querySelector('.colors');
+    const matches = trays.filter(t => t.tray_type.trim() && matchesMaterial(t, choice.dataset.type));
+    colors.replaceChildren(...matches.map(t => {
+      const chip = swatch(t);
+      chip.title = [slotName(t.slot_index), hex(t), amount(t)].filter(Boolean).join(' · ');
+      chip.setAttribute('aria-label', chip.title);
+      return chip;
+    }));
+    if (!matches.length) colors.textContent = online ? 'Not loaded' : 'Unknown';
+  }
+}
+const slotChoices = byId('slot-choices');
+function chosenSlot() {
+  return slotChoices.querySelector(':checked')?.value ?? '';
+}
+function renderSlots(value) {
+  const material = selected.filament_type;
+  const focus = slotChoices.contains(document.activeElement);
+  slotChoices.replaceChildren();
+  const loaded = trays.filter(t => t.present);
+  const auto = loaded.find(t => matchesMaterial(t, material));
+  function choice(t, automatic) {
+    const row = element('label', '', 'choice');
+    const radio = element('input');
+    radio.type = 'radio';
+    radio.name = 'ams_slot';
+    radio.value = automatic ? '' : String(t.slot_index);
+    radio.checked = radio.value === value;
+    const title = automatic ? 'Auto-match' : slotName(t.slot_index);
+    const desc = element('span', title);
+    if (automatic) {
+      desc.append(element('small', t ? slotName(t.slot_index) + ' · ' + t.tray_type : 'No match for ' + material));
+    } else {
+      desc.append(element('small', (t.tray_type || 'Unknown') + ' · ' + amount(t)));
+    }
+    row.append(radio, swatch(t), desc);
+    if (!automatic && !matchesMaterial(t, material)) {
+      radio.disabled = true;
+      row.title = 'This job requires ' + material;
+      row.classList.add('mismatch');
+    }
+    if (t && t.remain_pct >= 0 && t.remain_pct < 10) desc.lastChild.classList.add('accent');
+    slotChoices.append(row);
+  }
+  choice(auto, true);
+  for (const t of loaded) choice(t, false);
+  const current = slotChoices.querySelector(':checked:enabled');
+  if (!current) slotChoices.querySelector('input').checked = true;
+  if (focus) slotChoices.querySelector(':checked').focus({preventScroll:true});
+}
+function refreshPickers() {
+  renderProfiles();
+  if (selected && !busy) renderSlots(chosenSlot());
+}
+function resetPreparation() {
+  prepared = null;
+  byId('prepared').textContent = '';
+  updateApproval();
+}
+// A prepared choice belongs to the reviewed material, not just a slot number.
+function mappedMaterials(mapping) {
+  return JSON.stringify(mapping.map(i => {
+    const t = trays.find(t => t.slot_index === i && t.present);
+    return t && [i, t.tray_type, t.sub_brands, t.color_hex];
+  }));
+}
+function loadedMaterials() {
+  return mappedMaterials(trays.filter(t => t.present).map(t => t.slot_index));
+}
+function updateApproval() {
+  if (prepared && (active || !online || prepared.materials !== mappedMaterials(prepared.ams_mapping))) {
+    prepared = null;
+    byId('prepared').textContent = 'Printer or filament changed. Prepare again to review the print.';
+  }
+  const p = statusData.printer;
+  const canPrint = online && !active && !p.cooldown_active && !pending.has('ams') && !pending.has('start');
+  const plate = statusData.safety.plate_clear;
+  const compatible = !selected || trays.some(t => matchesMaterial(t, selected.filament_type));
+  const reason = !online ? 'Printer offline' : active ? 'Print in progress' :
+    pending.has('start') ? 'Waiting for the print to start…' :
+    pending.has('ams') ? 'Waiting for the filament change…' :
+    p.cooldown_active ? 'Waiting for the bed to cool' :
+    !compatible ? 'No matching spool loaded' : !plate ? 'Build plate not marked clear' :
+    prepared && !prepared.plate_clear ? 'Plate cleared. Prepare again to review the print.' : '';
+  byId('job-reason').querySelector('span').textContent = reason;
+  byId('job-reason').querySelector('button').hidden = !canPrint || plate;
+  byId('job-reason').hidden = !reason;
+  byId('prepare').disabled = busy || !canPrint || !compatible;
+  byId('remove').disabled = busy || pending.has('start') || (active && ['printing','paused'].includes(selected?.status));
+  byId('start').disabled = busy || !canPrint || !prepared?.confirm_token ||
+    !prepared.plate_clear || !prepared.ams_match_ok || !plate;
+}
+options.onchange = resetPreparation;
+preview.onclose = () => { selected = null; resetPreparation(); };
+preview.oncancel = e => { if (busy) e.preventDefault(); };
+async function previewJob(job) {
+  selected = job;
+  resetPreparation();
+  byId('preview-name').textContent = job.name;
+  thumbnail(byId('preview-image'), job);
+  byId('required-type').textContent = 'Requires ' + job.filament_type;
+  renderSlots(String(job.ams_mapping[0] ?? ''));
+  for (const key of flags) options.elements[key].checked = job[key];
+  const info = byId('info');
+  info.textContent = [label(job.status), job.filament_type + ' · ' + job.filament_grams.toFixed(1) + ' g',
+    job.estimated_time_sec ? minutes(Math.ceil(job.estimated_time_sec / 60)) : '', job.error].filter(Boolean).join('\n');
+  openPanel('preview');
+  try {
+    const model = await request(jobUrl(job) + '/info');
+    if (selected !== job) return;
+    if (model.size_x_mm > 0) info.append('\n' + [model.size_x_mm,model.size_y_mm,model.size_z_mm].map(n => n.toFixed(1)).join(' × ') + ' mm');
+    if (model.layer_count) info.append('\n' + model.layer_count + ' layers · ' + (model.supports_used ? 'Supports' : 'No supports'));
+  } catch {
+    if (selected === job) info.append('\nModel details unavailable');
+  }
+}
+async function jobAction(message, action) {
+  if (busy || !selected) return;
+  busy = true;
+  byId('job-progress').textContent = message;
+  preview.setAttribute('aria-busy', 'true');
+  options.inert = true;
+  preview.querySelector('.close').disabled = true;
+  updateApproval();
+  panelError(preview, '');
+  try {
+    await action(selected);
+    await loadJobs();
+  } catch (e) {
+    panelError(preview, e.message);
+  } finally {
+    busy = false;
+    preview.querySelector('.close').disabled = false;
+    byId('job-progress').textContent = '';
+    preview.removeAttribute('aria-busy');
+    options.inert = false;
+    if (selected) renderSlots(chosenSlot());
+    updateApproval();
+  }
+}
+byId('prepare').onclick = () => jobAction('Preparing print…', async job => {
+  resetPreparation();
+  const body = {};
+  for (const key of flags) body[key] = options.elements[key].checked;
+  const slot = chosenSlot();
+  if (slot !== '') body.ams_slot = Number(slot);
+  const reviewed = loadedMaterials();
+  const result = await post(jobUrl(job) + '/prepare', body);
+  if (reviewed !== loadedMaterials()) {
+    throw Error('Loaded filament changed. Check the colors and prepare again.');
+  }
+  prepared = result;
+  prepared.materials = mappedMaterials(prepared.ams_mapping);
+  const summary = byId('prepared');
+  const warnings = prepared.ams_warnings.map(text => text.replace(/slot (\d+)/ig, (_, i) => slotName(Number(i))));
+  const blockers = prepared.blockers.filter(text => text !== 'Build plate is not marked clear');
+  summary.textContent = [...warnings, ...blockers].join('\n');
+  for (const i of prepared.ams_mapping) {
+    const tray = trays.find(t => t.slot_index === i);
+    const item = element('div', '', 'material');
+    item.append(swatch(tray), 'Prepared · ' + slotName(i) + ' · ' + (tray?.tray_type || prepared.filament_type));
+    summary.prepend(item);
+  }
+});
+byId('start').onclick = () => jobAction('Sending job to printer…', async job => {
+  const token = prepared.confirm_token;
+  resetPreparation();
+  await post(jobUrl(job) + '/start', {confirm_token:token, human_approved:true, force_plate_override:false});
+  if (!active) awaitConfirmation('start', {message:'Starting ' + job.name,
+    confirmed:p => ['PREPARE','RUNNING','PAUSE','PAUSED'].includes(p.gcode_state)}, 60000);
+  preview.close();
+  byId('jobs').close();
+  await refresh();
+});
+byId('remove').onclick = () => {
+  if (!confirm('Remove job “' + selected.name + '”?')) return;
+  jobAction('Removing job…', async job => {
+    await request(jobUrl(job), {method:'DELETE'});
+    preview.close();
+  });
+};
+
+const slice = byId('slice');
+slice.onsubmit = e => {
+  e.preventDefault();
+  perform(e.submitter, async () => {
+    const file = slice.elements.model.files[0];
+    const settings = Object.fromEntries(new FormData(slice));
+    delete settings.model;
+    settings.supports = slice.elements.supports.checked;
+    settings.brim = slice.elements.brim.checked;
+    if (settings.infill_pct === '') delete settings.infill_pct;
+    else settings.infill_pct = Number(settings.infill_pct);
+    const msg = slice.querySelector('output');
+    try {
+      msg.textContent = 'Uploading…';
+      const upload = await request('/api/models/upload?filename=' + encodeURIComponent(file.name), {method:'POST',body:file});
+      msg.textContent = 'Slicing with OrcaSlicer…';
+      const job = await post('/api/slice', {input_path:upload.path, name:upload.filename, options:settings});
+      await loadJobs();
+      if (byId('upload').open) {
+        byId('upload').close();
+        previewJob(job);
+      }
+    } finally {
+      msg.textContent = '';
+    }
+  });
+};
+render();
+listen();
+loadJobs();
+schedulePoll();
+"##
+}

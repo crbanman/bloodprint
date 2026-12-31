@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#2563eb"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">3P</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="A printer nozzle forming a drop of red filament">
+  <path fill="#D43230" d="M12 0H52V13L40 25H24L12 13Z"/>
+  <path fill="#FA5B42" d="M32 30C29 35 16 42 16 50A16 14 0 0 0 48 50C48 42 35 35 32 30Z"/>
+  <path fill="#8F1824" d="M17 44Q18 57 32 57Q46 57 47 44C54 70 10 70 17 44Z"/>
 </svg>

@@ -38,6 +38,8 @@ priv const RT_DELETE_JOB: u32 = 33
 priv const RT_JOB_INFO: u32 = 34
 priv const RT_SD_LIST: u32 = 35
 priv const RT_SD_DELETE: u32 = 36
+priv const RT_FONT_SANS: u32 = 37
+priv const RT_FONT_MONO: u32 = 38
 
 @derive(std.Json)
 priv struct ApiErrorBody {
@@ -324,6 +326,8 @@ pub fn event_to_sse_frame(ev: core.PrintEvent) -> http.SseFrame {
 /// Registers all HTTP routes on `b`.
 pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/", RT_INDEX)?
+    b.add(.Get, "/fonts/space-grotesk.woff2", RT_FONT_SANS)?
+    b.add(.Get, "/fonts/ibm-plex-mono.woff2", RT_FONT_MONO)?
     b.add(.Get, "/api/health", RT_HEALTH)?
     b.add(.Get, "/api/config", RT_GET_CONFIG)?
     b.add(.Post, "/api/config", RT_POST_CONFIG)?
@@ -369,23 +373,6 @@ priv fn public_camera_urls(stream_name: str) -> slicer.CameraUrls {
         snapshot_url: "/api/camera/snapshot.jpg"
         stream_name: stream_name.clone()
     }
-}
-
-priv fn handle_index(
-    cfg: core.AppConfig,
-    st: store.Store,
-    hub: printer.PrinterHub,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto } {
-    let state = hub.state()
-    let safety = try {
-        st.get_safety()?
-    } catch {
-        store.StoreError { .. } => core.SafetyState {}
-    }
-    let pub_cfg = load_public_config(st)
-    let cam = public_camera_urls(stream_name_for(pub_cfg))
-    let html_body = render_dashboard_html(cfg, state, safety, pub_cfg, cam)
-    http.Response.text(200, html_body).with_content_type("text/html; charset=utf-8")
 }
 
 priv fn handle_post_config(
@@ -550,11 +537,11 @@ priv fn handle_test_config(
     }
 }
 
-priv fn handle_status(
+priv fn dashboard_status(
     cfg: core.AppConfig,
     st: store.Store,
     hub: printer.PrinterHub,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto } {
+) -> StatusResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto } {
     let state = hub.state()
     let safety = try {
         st.get_safety()?
@@ -563,13 +550,13 @@ priv fn handle_status(
     }
     let pub_cfg = load_public_config(st)
     let cam = public_camera_urls(stream_name_for(pub_cfg))
-    http.Response.json(200, StatusResponse {
+    StatusResponse {
         printer: state
         safety: safety
         config: pub_cfg
         camera: cam
         mock_printer: cfg.mock_printer
-    })
+    }
 }
 
 priv fn enqueue_cmd(hub: printer.PrinterHub, move cmd: core.PrinterCommand) -> http.Response {
@@ -855,7 +842,13 @@ priv fn handle_events_stream(
                 std.Malformed { .. } => 0
                 std.Overflow { .. } => 0
             }
-            .None => 0
+            .None => {
+                // Only the first connection requests recent history. Reconnects
+                // must resume at Last-Event-ID, even with ?recent= in the URL.
+                let recent = std.num.min(query_param_u64(req, "recent", 0), 200)
+                let latest = st.latest_event_seq()
+                if recent > 0 && latest > recent { latest - recent } else { 0 }
+            }
         }
     }
 
@@ -940,12 +933,18 @@ pub fn handle_api_request_with_bridge(
     }
 
     let resp: http.Response = match req.route_id {
-        RT_INDEX => handle_index(cfg, st, hub)
+        RT_INDEX => {
+            let page = render_dashboard_html(dashboard_status(cfg, st, hub))
+            http.Response.text(200, page).with_content_type("text/html; charset=utf-8")
+                .with_header("Cache-Control", "no-store")
+        }
+        RT_FONT_SANS => dashboard_font("assets/fonts/space-grotesk.woff2")
+        RT_FONT_MONO => dashboard_font("assets/fonts/ibm-plex-mono.woff2")
         RT_HEALTH => http.Response.json(200, HealthResponse { ok: true, version: "0.1.0" })
         RT_GET_CONFIG => http.Response.json(200, load_public_config(st))
         RT_POST_CONFIG => handle_post_config(cfg, st, req)
         RT_TEST_CONFIG => handle_test_config(cfg, st, hub, bridge, req)
-        RT_STATUS => handle_status(cfg, st, hub)
+        RT_STATUS => http.Response.json(200, dashboard_status(cfg, st, hub))
         RT_AMS => {
             let s = hub.state()
             http.Response.json(200, AmsResponse {

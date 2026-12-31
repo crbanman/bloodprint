@@ -1,0 +1,88 @@
+namespace server
+
+priv fn dashboard_dialogs() -> str {
+    r##"
+<dialog id="menu" aria-label="Menu"><h2>Bloodprint</h2>
+  <button data-open="jobs">Jobs</button><button data-open="upload">Upload &amp; slice</button>
+  <button data-open="ams">Manage AMS</button><button data-open="controls">Printer controls</button>
+  <button data-open="settings">Settings</button>
+</dialog>
+<dialog id="controls" aria-label="Printer controls"><h2>Printer controls</h2>
+  <label>Speed<select id="control-speed"></select></label>
+  <label><input type="checkbox" id="plate-clear">Build Plate Clear</label>
+  <small id="plate-note"></small>
+  <label><input type="checkbox" id="manual-approval">Require Manual Approval</label>
+  <button data-open="ams">Manage AMS</button>
+</dialog>
+<dialog id="settings" aria-label="Settings"><h2>X1 Carbon settings</h2>
+  <form id="config">
+    <label>Printer IP<input name="host" required></label>
+    <label>Serial number<input name="serial" required></label>
+    <label>LAN access code<input type="password" name="access_code" placeholder="Leave blank to keep existing code" autocomplete="off"></label>
+    <label>Camera stream<input name="camera_stream_name" placeholder="x1c"></label>
+    <div class="row"><button class="accent">Save settings</button><button type="button" id="test">Test connection</button></div>
+    <output></output>
+  </form>
+  <button class="link accent" data-open="controls">Printer &amp; safety controls</button>
+</dialog>
+<dialog id="camera" class="large" aria-label="Camera"><h2>Camera</h2>
+  <img id="cam" alt="Printer snapshot"><iframe id="stream" title="Live printer camera" allow="autoplay;fullscreen" hidden></iframe>
+  <output></output>
+  <div class="row"><button id="snapshot-button">Refresh image</button><button id="live">Live video</button>
+    <a id="webrtc" target="_blank" rel="noopener">WebRTC</a><a id="mse" target="_blank" rel="noopener">MSE</a>
+  </div>
+</dialog>
+<dialog id="ams" aria-label="AMS"><h2>AMS</h2>
+  <div id="tray-list"></div><button id="unload">Unload filament</button>
+</dialog>
+<dialog id="log" class="large" aria-label="Activity log"><h2>Activity log</h2><div id="events"></div></dialog>
+<dialog id="jobs" class="large" aria-label="Jobs"><h2>Jobs</h2>
+  <button class="accent" data-open="upload"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#plus"/></svg>Upload &amp; slice</button>
+  <div id="job-list"></div>
+</dialog>
+<dialog id="upload" aria-label="New job"><h2>Upload &amp; slice</h2>
+  <form id="slice">
+    <input type="file" name="model" aria-label="Model" accept=".stl,.3mf,.step,.obj" required>
+    <label>Process<select name="process_profile">
+      <option value="0.20mm Standard @BBL X1C">0.20mm Standard</option>
+      <option value="0.16mm Optimal @BBL X1C">0.16mm Optimal</option>
+      <option value="0.24mm Draft @BBL X1C">0.24mm Draft</option>
+    </select></label>
+    <fieldset id="profile-choices">
+      <legend>Filament profile <small>Loaded colors</small></legend>
+      <label class="choice" data-type="PLA"><input type="radio" name="filament_profile" value="Bambu PLA Basic @BBL X1C" checked> Bambu PLA Basic<span class="colors"></span></label>
+      <label class="choice" data-type="PETG"><input type="radio" name="filament_profile" value="Bambu PETG HF @BBL X1C"> Bambu PETG HF<span class="colors"></span></label>
+      <label class="choice" data-type="ABS"><input type="radio" name="filament_profile" value="Bambu ABS @BBL X1C"> Bambu ABS<span class="colors"></span></label>
+      <label class="choice" data-type="TPU"><input type="radio" name="filament_profile" value="Bambu TPU 95A @BBL X1C"> Bambu TPU 95A<span class="colors"></span></label>
+    </fieldset>
+    <label>Plate<select aria-label="Build plate" name="plate_type">
+      <option value="Textured PEI Plate">Textured PEI (55°C)</option>
+      <option value="Cool Plate">Cool Plate (35°C)</option>
+      <option>Engineering Plate</option><option>High Temp Plate</option>
+    </select></label>
+    <label>Infill %<input name="infill_pct" type="number" min="0" max="100" placeholder="Profile default"></label>
+    <div class="row"><label><input type="checkbox" name="supports">Supports</label><label><input type="checkbox" name="brim">Brim</label></div>
+    <button class="accent">Upload &amp; slice</button><output></output>
+  </form>
+</dialog>
+<dialog id="preview" class="large" aria-labelledby="preview-name">
+  <h2 id="preview-name" tabindex="-1" autofocus></h2>
+  <div class="details"><div id="preview-image" class="thumb"></div><div id="info"></div></div>
+  <form id="options">
+    <fieldset><legend>AMS spool <small id="required-type"></small></legend>
+      <div id="slot-choices"></div>
+    </fieldset>
+    <div class="row">
+      <label><input type="checkbox" name="bed_leveling">Bed leveling</label>
+      <label><input type="checkbox" name="flow_cali">Flow calibration</label>
+      <label><input type="checkbox" name="layer_inspect">LiDAR first layer</label>
+      <label><input type="checkbox" name="timelapse">Timelapse</label>
+    </div>
+  </form>
+  <output id="prepared"></output>
+  <div id="job-reason"><span></span><button class="link accent" data-open="controls" hidden>Check plate</button></div>
+  <output id="job-progress"></output>
+  <div class="row job-actions"><button id="prepare">Prepare</button><button id="start" class="accent" disabled>Approve &amp; start</button><button id="remove" class="danger push">Remove job</button></div>
+</dialog>
+"##
+}

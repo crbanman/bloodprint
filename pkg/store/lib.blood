@@ -110,6 +110,11 @@ pub fn Store.data_dir(s: Store) -> str {
     std.sync.Shared.with_mutex(s.inner, { st => st.data_dir.clone() })
 }
 
+/// The dashboard uses this cursor to request a short initial replay.
+pub fn Store.latest_event_seq(s: Store) -> u64 {
+    std.sync.Shared.with_mutex(s.inner, { st => st.next_seq - 1 })
+}
+
 pub fn Store.subscribe_events(s: Store) -> std.sync.Channel<core.PrintEvent> {
     let ch: std.sync.Channel<core.PrintEvent> = std.sync.Channel.new(64)
     let sink = ch.sink()
