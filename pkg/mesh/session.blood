@@ -291,13 +291,15 @@ priv fn execute_one_op(
         let ext = op.extruder ?? 2
         let .Some(bmin) = op.min else { fail MeshError { message: "paint_box requires min" } }
         let .Some(bmax) = op.max else { fail MeshError { message: "paint_box requires max" } }
-        let n = paint_box(mut sess.mesh, bmin, bmax, ext)
+        let cf = op.component_ids ?? []
+        let n = paint_box(mut sess.mesh, bmin, bmax, ext, cf.view_of())
         return MeshOpOutcome { op: kind, summary: "Painted $n triangle(s) in box with extruder $ext", affected_triangles: n }
     } else if kind == "paint_sphere" {
         let ext = op.extruder ?? 2
         let .Some(center) = op.center else { fail MeshError { message: "paint_sphere requires center" } }
         let .Some(radius) = op.radius else { fail MeshError { message: "paint_sphere requires radius" } }
-        let n = paint_sphere(mut sess.mesh, center, radius, ext)
+        let cf = op.component_ids ?? []
+        let n = paint_sphere(mut sess.mesh, center, radius, ext, cf.view_of())
         return MeshOpOutcome { op: kind, summary: "Painted $n triangle(s) in sphere (r=${radius}mm) with extruder $ext", affected_triangles: n }
     } else if kind == "paint_cylinder" {
         let ext = op.extruder ?? 2
@@ -317,7 +319,8 @@ priv fn execute_one_op(
         let ext = op.extruder ?? 2
         let .Some(origin) = op.origin else { fail MeshError { message: "paint_plane requires origin" } }
         let .Some(normal) = op.normal else { fail MeshError { message: "paint_plane requires normal" } }
-        let n = paint_plane(mut sess.mesh, origin, normal, ext, op.min, op.max, op.max_radius)
+        let cf = op.component_ids ?? []
+        let n = paint_plane(mut sess.mesh, origin, normal, ext, op.min, op.max, op.max_radius, cf.view_of())
         return MeshOpOutcome { op: kind, summary: "Painted $n triangle(s) on positive side of plane with extruder $ext", affected_triangles: n }
     } else if kind == "paint_flood" {
         let ext = op.extruder ?? 2
@@ -344,6 +347,20 @@ priv fn execute_one_op(
         let passes = op.passes ?? 1
         let n = subdivide_boundary(mut sess.mesh, passes)
         return MeshOpOutcome { op: kind, summary: "Subdivided color boundary ($passes pass(es), +$n tris)", affected_triangles: n }
+    } else if kind == "pick_points" {
+        let .Some(view) = op.view else { fail MeshError { message: "pick_points requires view" } }
+        let pts = op.points ?? []
+        let tile = op.tile_size ?? 420
+        let hits = pick_view_points(mut sess.mesh, view, pts.view_of(), tile)
+        let n_hit: u64 = 0
+        for h in hits {
+            if h.hit { n_hit += 1 }
+        }
+        return MeshOpOutcome {
+            op: kind
+            summary: "Picked $n_hit/${hits.len()} surface point(s)"
+            picks: .Some(hits)
+        }
     } else if kind == "contact_sheet" {
         let shading = op.shading ?? "filament"
         let tile = op.tile_size ?? 400

@@ -100,6 +100,10 @@ priv fn build_flattened_process_json(
     }
     if opts.brim {
         merged.insert("brim_type", std.json.Value.Str { value: "outer_only" })
+        merged.insert("brim_width", std.json.Value.Str { value: "5" })
+    } else {
+        merged.insert("brim_type", std.json.Value.Str { value: "no_brim" })
+        merged.insert("brim_width", std.json.Value.Str { value: "0" })
     }
     if opts.process_overrides_json is .Some(raw_json) {
         let trimmed = raw_json.trim()
@@ -196,6 +200,10 @@ pub fn build_process_override_json(name: str, opts: core.SliceOptions) -> Option
     }
     if opts.brim {
         w.field_str("brim_type", "outer_only")
+        w.field_str("brim_width", "5")
+    } else {
+        w.field_str("brim_type", "no_brim")
+        w.field_str("brim_width", "0")
     }
     w.end_object()
     .Some(w.finish())

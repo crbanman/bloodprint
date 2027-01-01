@@ -829,7 +829,23 @@ priv fn point_in_opt_box(p: Vec3, bmin: Option<Vec3>, bmax: Option<Vec3>) -> boo
     true
 }
 
-pub fn paint_box(mut m: MeshData, bmin: Vec3, bmax: Vec3, ext: u64) -> u64 {
+priv fn matches_comp_filter(m: MeshData, ti: u64, filter: [u64]) -> bool {
+    if filter.is_empty() {
+        return true
+    }
+    let cid = m.comp_ids[ti].to_u64()
+    for id in filter {
+        if id == cid {
+            return true
+        }
+    }
+    false
+}
+
+pub fn paint_box(mut m: MeshData, bmin: Vec3, bmax: Vec3, ext: u64, comp_filter: [u64]) -> u64 {
+    if !comp_filter.is_empty() {
+        ensure_components(mut m)
+    }
     let target = clamp_ext(ext)
     let lo = Vec3 {
         x: std.num.min(bmin.x, bmax.x)
@@ -843,6 +859,9 @@ pub fn paint_box(mut m: MeshData, bmin: Vec3, bmax: Vec3, ext: u64) -> u64 {
     }
     let changed: u64 = 0
     for i in 0..m.tris.len() {
+        if !matches_comp_filter(m, i, comp_filter) {
+            continue
+        }
         let c = tri_centroid(m.verts.view_of(), m.tris[i])
         if c.x >= lo.x && c.x <= hi.x && c.y >= lo.y && c.y <= hi.y && c.z >= lo.z && c.z <= hi.z {
             m.colors[i] = target
@@ -852,11 +871,17 @@ pub fn paint_box(mut m: MeshData, bmin: Vec3, bmax: Vec3, ext: u64) -> u64 {
     changed
 }
 
-pub fn paint_sphere(mut m: MeshData, center: Vec3, radius: f64, ext: u64) -> u64 {
+pub fn paint_sphere(mut m: MeshData, center: Vec3, radius: f64, ext: u64, comp_filter: [u64]) -> u64 {
+    if !comp_filter.is_empty() {
+        ensure_components(mut m)
+    }
     let target = clamp_ext(ext)
     let r2 = radius * radius
     let changed: u64 = 0
     for i in 0..m.tris.len() {
+        if !matches_comp_filter(m, i, comp_filter) {
+            continue
+        }
         let c = tri_centroid(m.verts.view_of(), m.tris[i])
         if v3_dist_sq(c, center) <= r2 {
             m.colors[i] = target
@@ -912,7 +937,11 @@ pub fn paint_plane(
     bmin: Option<Vec3>,
     bmax: Option<Vec3>,
     max_radius: Option<f64>,
+    comp_filter: [u64],
 ) -> u64 {
+    if !comp_filter.is_empty() {
+        ensure_components(mut m)
+    }
     let target = clamp_ext(ext)
     let n = v3_norm(normal)
     let r2_opt: Option<f64> = match max_radius {
@@ -921,6 +950,9 @@ pub fn paint_plane(
     }
     let changed: u64 = 0
     for i in 0..m.tris.len() {
+        if !matches_comp_filter(m, i, comp_filter) {
+            continue
+        }
         let c = tri_centroid(m.verts.view_of(), m.tris[i])
         let rel = v3_sub(c, origin)
         if v3_dot(rel, n) >= 0.0 && point_in_opt_box(c, bmin, bmax) {

@@ -256,6 +256,23 @@ pub struct FitBedResult {
     pub clears_lidar_strip: bool = true
 }
 
+@derive(std.Json, Copy)
+pub struct UvPoint {
+    pub u: f64 = 0.5
+    pub v: f64 = 0.5
+}
+
+@derive(std.Json, Copy)
+pub struct PickHit {
+    pub u: f64 = 0.5
+    pub v: f64 = 0.5
+    pub hit: bool = false
+    pub point: Vec3 = Vec3 {}
+    pub normal: Vec3 = Vec3 {}
+    pub tri_index: u64 = 0
+    pub component_id: u64 = 0
+}
+
 @derive(std.Json)
 pub struct ViewSpec {
     pub label: str = ""
@@ -264,6 +281,7 @@ pub struct ViewSpec {
     pub radius_mm: Option<f64> = .None
     pub azimuth_deg: Option<f64> = .None
     pub elevation_deg: Option<f64> = .None
+    pub show_grid: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -312,10 +330,12 @@ pub struct MeshOp {
     pub rings: Option<u64> = .None
     pub passes: Option<u64> = .None
     pub filament_colors: Option<Vec<str>> = .None
-    // Render & export params
+    // Render, pick & export params
     pub shading: Option<str> = .None
     pub tile_size: Option<u64> = .None
     pub views: Option<Vec<ViewSpec>> = .None
+    pub view: Option<ViewSpec> = .None
+    pub points: Option<Vec<UvPoint>> = .None
     pub out_path: Option<str> = .None
 }
 
@@ -330,6 +350,7 @@ pub struct MeshOpOutcome {
     pub components: Option<Vec<ComponentSummary>> = .None
     pub peaks: Option<Vec<PeakSummary>> = .None
     pub section: Option<SectionResult> = .None
+    pub picks: Option<Vec<PickHit>> = .None
 }
 
 @derive(std.Json)

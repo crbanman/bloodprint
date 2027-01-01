@@ -122,6 +122,20 @@ test "build_process_override_json_only_when_needed" {
     assert(val.get("sparse_infill_density")?.as_str() == .Some("25%"))
     assert(val.get("enable_support")?.as_str() == .Some("1"))
     assert(val.get("brim_type")?.as_str() == .Some("outer_only"))
+    assert(val.get("brim_width")?.as_str() == .Some("5"))
+
+    let no_brim = core.SliceOptions {
+        process_profile: "0.20mm Standard @BBL X1C"
+        layer_height: .Some(0.20)
+        brim: false
+    }
+    let .Some(nb_json) = build_process_override_json("ov3", no_brim) else {
+        assert(false)
+        return
+    }
+    let nb_val = std.json.Value.parse(nb_json)?
+    assert(nb_val.get("brim_type")?.as_str() == .Some("no_brim"))
+    assert(nb_val.get("brim_width")?.as_str() == .Some("0"))
 }
 
 test "camera_urls_formats_endpoints" {

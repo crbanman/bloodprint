@@ -583,6 +583,9 @@ pub fn render_contact_sheet_png(
             is_bed,
             lbl,
         )
+        if views[vi].show_grid ?? false {
+            draw_uv_grid_overlay(mut pixels, img_w, img_h, (col * tile).to_i64(), (row * tile).to_i64(), tile)
+        }
     }
 
     let img = image.Image {
@@ -593,4 +596,139 @@ pub fn render_contact_sheet_png(
     image.png_encode(img) catch {
         err => fail MeshError { message: "PNG encode failed: ${std.text.show(err)}" }
     }
+}
+
+priv fn draw_uv_grid_overlay(mut pix: Vec<u8>, img_w: u64, img_h: u64, ox: i64, oy: i64, tile: u64) {
+    let tile_i = tile.to_i64()
+    let line_c = Rgb { r: 148, g: 163, b: 184 }
+    let lbl_c = Rgb { r: 248, g: 250, b: 252 }
+    for step in 1..10u64 {
+        let frac = step.to_f64() * 0.1
+        let gx = ox + (frac * tile.to_f64()).to_i64()
+        let gy = oy + (frac * tile.to_f64()).to_i64()
+        // Subtle dashed hairlines so mesh detail remains crystal clear
+        let y_cur = oy + 1
+        while y_cur < oy + tile_i - 1 {
+            if ((y_cur - oy) % 6) < 2 {
+                blend_px(mut pix, img_w, img_h, gx, y_cur, line_c, 75)
+            }
+            y_cur += 1
+        }
+        let x_cur = ox + 1
+        while x_cur < ox + tile_i - 1 {
+            if ((x_cur - ox) % 6) < 2 {
+                blend_px(mut pix, img_w, img_h, x_cur, gy, line_c, 75)
+            }
+            x_cur += 1
+        }
+        let digit = "$step"
+        // Top & bottom U ticks (0.1 .. 0.9)
+        draw_rect_fill(mut pix, img_w, img_h, gx - 4, oy + tile_i - 13, gx + 5, oy + tile_i - 2, Rgb { r: 10, g: 12, b: 18 }, 190)
+        draw_text(mut pix, img_w, img_h, gx - 2, oy + tile_i - 11, digit, lbl_c, 1)
+        // Right-edge V ticks (0.1 .. 0.9)
+        draw_rect_fill(mut pix, img_w, img_h, ox + tile_i - 13, gy - 5, ox + tile_i - 2, gy + 5, Rgb { r: 10, g: 12, b: 18 }, 190)
+        draw_text(mut pix, img_w, img_h, ox + tile_i - 10, gy - 3, digit, lbl_c, 1)
+    }
+}
+
+/// Raycasts normalized `(u, v)` image coordinates (`0.0..1.0`) from `view` onto the frontmost visible
+/// triangle of `m`, returning exact 3D surface hit points, normals, and component IDs.
+pub fn pick_view_points(
+    mut m: MeshData,
+    view: ViewSpec,
+    pts: [UvPoint],
+    tile_size_in: u64,
+) -> Vec<PickHit> {
+    let out: Vec<PickHit> = Vec.with_capacity(pts.len())
+    if m.tris.is_empty() || pts.is_empty() {
+        for p in pts {
+            out.push(PickHit { u: p.u, v: p.v, hit: false })
+        }
+        return out
+    }
+    ensure_normals(mut m)
+    ensure_components(mut m)
+    let tile = std.num.clamp(tile_size_in, 200, 640)
+    let b = compute_bounds(m)
+    let (cam, _lbl, _is_bed) = build_cam(view, b, tile)
+    let half = tile.to_f64() * 0.5
+
+    let npts = pts.len()
+    let px_arr: Vec<f64> = Vec.with_capacity(npts)
+    let py_arr: Vec<f64> = Vec.with_capacity(npts)
+    let best_d: Vec<f64> = Vec.with_capacity(npts)
+    for i in 0..npts {
+        px_arr.push(pts[i].u * tile.to_f64())
+        py_arr.push(pts[i].v * tile.to_f64())
+        best_d.push(-1e30)
+        out.push(PickHit { u: pts[i].u, v: pts[i].v, hit: false })
+    }
+
+    for ti in 0..m.tris.len() {
+        let t = m.tris[ti]
+        let va = m.verts[t.v0.to_u64()]
+        let vb = m.verts[t.v1.to_u64()]
+        let vc = m.verts[t.v2.to_u64()]
+
+        let ra = v3_sub(va, cam.target)
+        let rb = v3_sub(vb, cam.target)
+        let rc = v3_sub(vc, cam.target)
+
+        let sx0 = half + v3_dot(ra, cam.right) * cam.scale
+        let sy0 = half - v3_dot(ra, cam.up) * cam.scale
+        let d0 = v3_dot(ra, cam.forward)
+
+        let sx1 = half + v3_dot(rb, cam.right) * cam.scale
+        let sy1 = half - v3_dot(rb, cam.up) * cam.scale
+        let d1 = v3_dot(rb, cam.forward)
+
+        let sx2 = half + v3_dot(rc, cam.right) * cam.scale
+        let sy2 = half - v3_dot(rc, cam.up) * cam.scale
+        let d2 = v3_dot(rc, cam.forward)
+
+        let min_x = std.num.min(sx0, std.num.min(sx1, sx2))
+        let max_x = std.num.max(sx0, std.num.max(sx1, sx2))
+        let min_y = std.num.min(sy0, std.num.min(sy1, sy2))
+        let max_y = std.num.max(sy0, std.num.max(sy1, sy2))
+
+        let area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0)
+        let abs_area = if area < 0.0 { -area } else { area }
+        if abs_area < 1e-8 {
+            continue
+        }
+        let inv_area = 1.0 / area
+
+        for pi in 0..npts {
+            let qx = px_arr[pi]
+            let qy = py_arr[pi]
+            if qx < min_x || qx > max_x || qy < min_y || qy > max_y {
+                continue
+            }
+            let w0 = ((sx1 - qx) * (sy2 - qy) - (sy1 - qy) * (sx2 - qx)) * inv_area
+            let w1 = ((sx2 - qx) * (sy0 - qy) - (sy2 - qy) * (sx0 - qx)) * inv_area
+            let w2 = 1.0 - w0 - w1
+            if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                let d = w0 * d0 + w1 * d1 + w2 * d2
+                if d > best_d[pi] {
+                    best_d[pi] = d
+                    let hit_pt = Vec3 {
+                        x: core.round2(w0 * va.x + w1 * vb.x + w2 * vc.x)
+                        y: core.round2(w0 * va.y + w1 * vb.y + w2 * vc.y)
+                        z: core.round2(w0 * va.z + w1 * vb.z + w2 * vc.z)
+                    }
+                    let n = m.normals[ti]
+                    out[pi] = PickHit {
+                        u: pts[pi].u
+                        v: pts[pi].v
+                        hit: true
+                        point: hit_pt
+                        normal: Vec3 { x: core.round2(n.x), y: core.round2(n.y), z: core.round2(n.z) }
+                        tri_index: ti
+                        component_id: m.comp_ids[ti].to_u64()
+                    }
+                }
+            }
+        }
+    }
+    out
 }
