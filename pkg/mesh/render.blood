@@ -442,6 +442,17 @@ priv fn rasterize_tile(
             } else {
                 Rgb { r: 120, g: 138, b: 162 }
             }
+        } else if shade_mode == "valleys" {
+            let v = if ti < m.valley_score.len() { m.valley_score[ti] } else { 0.0 }
+            if v >= 0.30 {
+                Rgb { r: 249, g: 115, b: 22 } // Deep concave valley (orange)
+            } else if v >= 0.16 {
+                Rgb { r: 34, g: 211, b: 238 } // Moderate concave groove (cyan)
+            } else if v >= 0.09 {
+                Rgb { r: 59, g: 130, b: 246 } // Subtle crease (blue)
+            } else {
+                Rgb { r: 100, g: 116, b: 139 } // Flat / convex (slate)
+            }
         } else if shade_mode == "regions" {
             let cid = if ti < m.comp_ids.len() { m.comp_ids[ti] } else { 0u32 }
             region_palette_rgb(cid)
@@ -520,8 +531,11 @@ pub fn render_contact_sheet_png(
         fail MeshError { message: "Cannot render contact sheet for empty mesh" }
     }
     ensure_normals(mut m)
-    if std.text.ascii_lower_str(shading.trim()) == "regions" {
+    let sh_lower = std.text.ascii_lower_str(shading.trim())
+    if sh_lower == "regions" {
         ensure_components(mut m)
+    } else if sh_lower == "valleys" {
+        ensure_concavity(mut m)
     }
 
     let views: Vec<ViewSpec> = []

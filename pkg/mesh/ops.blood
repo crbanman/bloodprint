@@ -19,6 +19,111 @@ pub fn ensure_normals(mut m: MeshData) {
     m.normals_valid = true
 }
 
+/// Computes a scale-invariant per-triangle concave valley score (`0.0` on convex/flat surfaces,
+/// rising to `0.15..1.0+` inside concave grooves, sockets, collars, and gumlines — including
+/// smoothly beveled ZBrush/organic creases spanning multiple tiny triangles).
+pub fn ensure_concavity(mut m: MeshData) {
+    let nt = m.tris.len()
+    if m.concavity_valid && m.valley_score.len() == nt {
+        return
+    }
+    ensure_normals(mut m)
+    ensure_adjacency(mut m)
+    if nt == 0 {
+        m.valley_score = []
+        m.concavity_valid = true
+        return
+    }
+
+    // 1. Initial centroids & local triangle spacing scale `h[i]`.
+    let c0: Vec<Vec3> = Vec.with_capacity(nt)
+    for i in 0..nt {
+        c0.push(tri_centroid(m.verts.view_of(), m.tris[i]))
+    }
+
+    let h_scale: Vec<f64> = Vec.with_capacity(nt)
+    let edge_concave: Vec<f64> = Vec.with_capacity(nt)
+    for i in 0..nt {
+        let e0 = m.adj_offsets[i].to_u64()
+        let e1 = m.adj_offsets[i + 1].to_u64()
+        let ci = c0[i]
+        let ni = m.normals[i]
+        let sum_d = 0.0
+        let cnt: u64 = 0
+        let max_ec = 0.0
+        for ei in e0..e1 {
+            let nb = m.adj_neighbors[ei].to_u64()
+            let cn = c0[nb]
+            let d = sqrt_f64(v3_dist_sq(ci, cn))
+            sum_d += d
+            cnt += 1
+            let nn = m.normals[nb]
+            if v3_dot(v3_sub(ni, nn), v3_sub(cn, ci)) > 0.0 {
+                let cos_a = std.num.clamp(v3_dot(ni, nn), -1.0, 1.0)
+                let sin_half = sqrt_f64(std.num.max(0.0, (1.0 - cos_a) * 0.5))
+                if sin_half > max_ec {
+                    max_ec = sin_half
+                }
+            }
+        }
+        let avg_h = if cnt > 0 { sum_d / cnt.to_f64() } else { 1.0 }
+        h_scale.push(std.num.max(avg_h, 1e-4))
+        edge_concave.push(max_ec)
+    }
+
+    // 2. Three-pass Jacobi centroid smoothing captures smoothly beveled 2..4 ring concave valleys.
+    let c_cur = c0.clone()
+    let c_next: Vec<Vec3> = Vec.with_capacity(nt)
+    for _i in 0..nt {
+        c_next.push(Vec3 {})
+    }
+    for _pass in 0..3u64 {
+        for i in 0..nt {
+            let e0 = m.adj_offsets[i].to_u64()
+            let e1 = m.adj_offsets[i + 1].to_u64()
+            if e0 == e1 {
+                c_next[i] = c_cur[i]
+                continue
+            }
+            let sx = 0.0
+            let sy = 0.0
+            let sz = 0.0
+            let cnt = (e1 - e0).to_f64()
+            for ei in e0..e1 {
+                let nb = m.adj_neighbors[ei].to_u64()
+                let cn = c_cur[nb]
+                sx += cn.x
+                sy += cn.y
+                sz += cn.z
+            }
+            let inv = 1.0 / cnt
+            let ci = c_cur[i]
+            c_next[i] = Vec3 {
+                x: 0.25 * ci.x + 0.75 * sx * inv
+                y: 0.25 * ci.y + 0.75 * sy * inv
+                z: 0.25 * ci.z + 0.75 * sz * inv
+            }
+        }
+        for i in 0..nt {
+            c_cur[i] = c_next[i]
+        }
+    }
+
+    // 3. Discrete Laplacian concavity = dot(normal, c_smooth - c0) / local_scale combined with
+    //    sharp 1-edge concave dihedral so both beveled ZBrush valleys and crisp CAD creases
+    //    seal tightly during morphological pinhole closing.
+    let scores: Vec<f64> = Vec.with_capacity(nt)
+    for i in 0..nt {
+        let lap = v3_sub(c_cur[i], c0[i])
+        let lap_conc = v3_dot(m.normals[i], lap) / h_scale[i]
+        let v_lap = if lap_conc > 0.0 { lap_conc } else { 0.0 }
+        scores.push(std.num.max(v_lap, edge_concave[i]))
+    }
+
+    m.valley_score = move scores
+    m.concavity_valid = true
+}
+
 priv fn edge_key(a: u32, b: u32) -> u64 {
     let lo = if a < b { a.to_u64() } else { b.to_u64() }
     let hi = if a < b { b.to_u64() } else { a.to_u64() }
@@ -1053,6 +1158,270 @@ pub fn paint_flood(
     }
 
     painted
+}
+
+/// Concavity-aware OrcaSlicer-style Smart Fill starting from one or more 3D seed points.
+/// Crosses convex ridges/tips freely (up to `convex_deg`, default ~125 deg) while stopping dead
+/// inside concave valleys, sockets, gumlines, collars, and knuckles (both sharp 1-edge creases
+/// exceeding `concave_deg` and smoothly beveled multi-ring valleys exceeding `valley_thresh`).
+pub fn paint_smart_fill(
+    mut m: MeshData,
+    seeds: [Vec3],
+    ext: u64,
+    concave_deg: f64,
+    convex_deg: f64,
+    valley_thresh: f64,
+    fill_holes_max_tris: u64,
+    smooth_rings: u64,
+    only_ext: Option<u64>,
+    max_radius: Option<f64>,
+    min_z: Option<f64>,
+    max_z: Option<f64>,
+    bmin: Option<Vec3>,
+    bmax: Option<Vec3>,
+) -> u64 {
+    if m.tris.is_empty() || seeds.is_empty() {
+        return 0
+    }
+    ensure_normals(mut m)
+    ensure_adjacency(mut m)
+    ensure_concavity(mut m)
+
+    let nt = m.tris.len()
+    let target = clamp_ext(ext)
+    let cos_concave = cos_deg(std.num.clamp(concave_deg, 1.0, 179.0))
+    let cos_convex = cos_deg(std.num.clamp(convex_deg, 5.0, 179.0))
+    let v_thresh = std.num.clamp(valley_thresh, 0.03, 2.0)
+    let r2_opt: Option<f64> = match max_radius {
+        .Some(r) => if r > 0.0 { .Some(r * r) } else { .None }
+        .None => .None
+    }
+    let only_u8: Option<u8> = match only_ext {
+        .Some(e) => .Some(clamp_ext(e))
+        .None => .None
+    }
+
+    // Precompute centroids, mesh bottom Z, and 1-pass pinhole-closed concave valley mask.
+    let cents: Vec<Vec3> = Vec.with_capacity(nt)
+    let mesh_min_z = 1e30
+    for i in 0..nt {
+        let c = tri_centroid(m.verts.view_of(), m.tris[i])
+        if c.z < mesh_min_z {
+            mesh_min_z = c.z
+        }
+        cents.push(c)
+    }
+
+    let is_valley: Vec<bool> = Vec.with_capacity(nt)
+    for i in 0..nt {
+        is_valley.push(m.valley_score[i] >= v_thresh)
+    }
+    // Morphological bridge close: seal any single-triangle pinhole flanked by >= 2 valley neighbors.
+    let valley_closed = is_valley.clone()
+    for i in 0..nt {
+        if valley_closed[i] { continue }
+        let e0 = m.adj_offsets[i].to_u64()
+        let e1 = m.adj_offsets[i + 1].to_u64()
+        let v_nbrs: u64 = 0
+        for ei in e0..e1 {
+            if is_valley[m.adj_neighbors[ei].to_u64()] {
+                v_nbrs += 1
+            }
+        }
+        if v_nbrs >= 2 {
+            valley_closed[i] = true
+        }
+    }
+
+    let visited: Vec<bool> = Vec.with_capacity(nt)
+    let painted_mask: Vec<bool> = Vec.with_capacity(nt)
+    for _i in 0..nt {
+        visited.push(false)
+        painted_mask.push(false)
+    }
+
+    let total_painted: u64 = 0
+
+    for seed in seeds {
+        // Locate closest triangle to this seed.
+        let best_ti: u64 = 0
+        let best_d2 = 1e30
+        for i in 0..nt {
+            let d2 = v3_dist_sq(cents[i], seed)
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_ti = i
+            }
+        }
+        // If seed landed slightly inside a valley, walk downhill up to 3 hops to the adjacent convex face.
+        let start_ti = best_ti
+        for _step in 0..3u64 {
+            if !valley_closed[start_ti] {
+                break
+            }
+            let e0 = m.adj_offsets[start_ti].to_u64()
+            let e1 = m.adj_offsets[start_ti + 1].to_u64()
+            let lower_ti = start_ti
+            let lower_v = m.valley_score[start_ti]
+            for ei in e0..e1 {
+                let nb = m.adj_neighbors[ei].to_u64()
+                if m.valley_score[nb] < lower_v {
+                    lower_v = m.valley_score[nb]
+                    lower_ti = nb
+                }
+            }
+            if lower_ti == start_ti {
+                break
+            }
+            start_ti = lower_ti
+        }
+
+        if visited[start_ti] {
+            continue
+        }
+        if only_u8 is .Some(oe) {
+            if m.colors[start_ti] != oe {
+                continue
+            }
+        }
+
+        let start_on_bed = m.normals[start_ti].z <= -0.95 && cents[start_ti].z <= mesh_min_z + 0.35
+
+        let queue: Vec<u32> = Vec.with_capacity(512)
+        visited[start_ti] = true
+        queue.push(start_ti.to_u32())
+        let qhead: u64 = 0
+
+        while qhead < queue.len() {
+            let cur = queue[qhead].to_u64()
+            qhead += 1
+            m.colors[cur] = target
+            if !painted_mask[cur] {
+                painted_mask[cur] = true
+                total_painted += 1
+            }
+
+            // Watershed stop: once we enter the pinhole-closed concave valley ring around a feature,
+            // paint that border triangle so seams sit cleanly inside the groove, and block further
+            // expansion across concave or smooth/flat edges (only allowing sharp >35 deg convex
+            // ridges so coarse 1-ring-tall pyramids/prisms still wrap cleanly around their own sides).
+            let cur_in_valley = cur != start_ti && valley_closed[cur]
+            let cos_sharp_convex = 0.819152 // cos(35 deg)
+
+            let n_cur = m.normals[cur]
+            let c_cur = cents[cur]
+            let e0 = m.adj_offsets[cur].to_u64()
+            let e1 = m.adj_offsets[cur + 1].to_u64()
+            for ei in e0..e1 {
+                let nb = m.adj_neighbors[ei].to_u64()
+                if visited[nb] { continue }
+                if only_u8 is .Some(oe) {
+                    if m.colors[nb] != oe { continue }
+                }
+
+                let n_nb = m.normals[nb]
+                let c_nb = cents[nb]
+
+                // Never tunnel underneath onto the flat build-plate bottom face unless the seed began there.
+                if !start_on_bed && n_nb.z <= -0.95 && c_nb.z <= mesh_min_z + 0.35 {
+                    continue
+                }
+
+                let dot_n = v3_dot(n_cur, n_nb)
+                let is_concave = v3_dot(v3_sub(n_cur, n_nb), v3_sub(c_nb, c_cur)) > 0.0
+                if cur_in_valley {
+                    if is_concave || dot_n >= cos_sharp_convex {
+                        continue
+                    }
+                }
+                if is_concave {
+                    if dot_n < cos_concave { continue }
+                } else {
+                    if dot_n < cos_convex { continue }
+                }
+
+                if min_z is .Some(lo_z) {
+                    if c_nb.z < lo_z { continue }
+                }
+                if max_z is .Some(hi_z) {
+                    if c_nb.z > hi_z { continue }
+                }
+                if r2_opt is .Some(r2) {
+                    if v3_dist_sq(c_nb, seed) > r2 { continue }
+                }
+                if !point_in_opt_box(c_nb, bmin, bmax) {
+                    continue
+                }
+
+                visited[nb] = true
+                queue.push(nb.to_u32())
+            }
+        }
+    }
+
+    // Optional enclosed small-island hole fill (e.g., filling recessed pores or solid eyeballs).
+    if fill_holes_max_tris > 0 && total_painted > 0 {
+        let cap = std.num.min(fill_holes_max_tris, 5000)
+        let hole_seen: Vec<bool> = Vec.with_capacity(nt)
+        for _i in 0..nt {
+            hole_seen.push(false)
+        }
+        let border_starts: Vec<u32> = []
+        for i in 0..nt {
+            if !painted_mask[i] { continue }
+            let e0 = m.adj_offsets[i].to_u64()
+            let e1 = m.adj_offsets[i + 1].to_u64()
+            for ei in e0..e1 {
+                let nb = m.adj_neighbors[ei].to_u64()
+                if m.colors[nb] != target && !hole_seen[nb] {
+                    hole_seen[nb] = true
+                    border_starts.push(nb.to_u32())
+                }
+            }
+        }
+        // Re-check each unpainted border island; if bounded and <= cap tris, fill it.
+        let island_checked: Vec<bool> = Vec.with_capacity(nt)
+        for _i in 0..nt {
+            island_checked.push(false)
+        }
+        for bs in border_starts {
+            let s0 = bs.to_u64()
+            if island_checked[s0] || m.colors[s0] == target { continue }
+            let iq: Vec<u32> = [bs]
+            island_checked[s0] = true
+            let ih: u64 = 0
+            let overflow = false
+            while ih < iq.len() {
+                let cur = iq[ih].to_u64()
+                ih += 1
+                let e0 = m.adj_offsets[cur].to_u64()
+                let e1 = m.adj_offsets[cur + 1].to_u64()
+                for ei in e0..e1 {
+                    let nb = m.adj_neighbors[ei].to_u64()
+                    if m.colors[nb] == target || island_checked[nb] { continue }
+                    if iq.len() >= cap {
+                        overflow = true
+                        break
+                    }
+                    island_checked[nb] = true
+                    iq.push(nb.to_u32())
+                }
+                if overflow { break }
+            }
+            if !overflow {
+                for ti_u32 in iq {
+                    m.colors[ti_u32.to_u64()] = target
+                    total_painted += 1
+                }
+            }
+        }
+    }
+
+    if smooth_rings > 0 {
+        let _ = paint_smooth(mut m, smooth_rings)
+    }
+
+    total_painted
 }
 
 pub fn paint_dilate(mut m: MeshData, ext: u64, rings: u64) -> u64 {

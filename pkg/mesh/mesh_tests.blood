@@ -129,3 +129,72 @@ test "warm_session_transforms_paint_flood_contact_sheet_and_rollback" {
         assert(hub.close_session("demo")?)
     }
 }
+
+test "paint_smart_fill crosses convex tip and stops at concave collar groove" {
+    // Build a flat base plate at z=0 with a 4-sided pyramid ("tooth/horn") rising from
+    // (4,4,0)-(6,6,0) to apex (5,5,4). The 4 faces of the pyramid meet at convex ridges,
+    // while the base of the pyramid meets the flat surrounding plate at a sharp concave groove!
+    let verts: Vec<Vec3> = [
+        // Outer plate corners (0..3)
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        Vec3 { x: 10.0, y: 0.0, z: 0.0 }
+        Vec3 { x: 10.0, y: 10.0, z: 0.0 }
+        Vec3 { x: 0.0, y: 10.0, z: 0.0 }
+        // Inner collar square (4..7)
+        Vec3 { x: 4.0, y: 4.0, z: 0.0 }
+        Vec3 { x: 6.0, y: 4.0, z: 0.0 }
+        Vec3 { x: 6.0, y: 6.0, z: 0.0 }
+        Vec3 { x: 4.0, y: 6.0, z: 0.0 }
+        // Apex (8)
+        Vec3 { x: 5.0, y: 5.0, z: 4.0 }
+    ]
+    let tris: Vec<Tri> = [
+        // 4 pyramid faces (indices 0..3)
+        Tri { v0: 4, v1: 5, v2: 8 }
+        Tri { v0: 5, v1: 6, v2: 8 }
+        Tri { v0: 6, v1: 7, v2: 8 }
+        Tri { v0: 7, v1: 4, v2: 8 }
+        // 8 flat surrounding plate triangles (indices 4..11)
+        Tri { v0: 0, v1: 1, v2: 5 }
+        Tri { v0: 0, v1: 5, v2: 4 }
+        Tri { v0: 1, v1: 2, v2: 6 }
+        Tri { v0: 1, v1: 6, v2: 5 }
+        Tri { v0: 2, v1: 3, v2: 7 }
+        Tri { v0: 2, v1: 7, v2: 6 }
+        Tri { v0: 3, v1: 0, v2: 4 }
+        Tri { v0: 3, v1: 4, v2: 7 }
+    ]
+    let colors: Vec<u8> = []
+    for _i in 0..tris.len() {
+        colors.push(1u8)
+    }
+    let m = MeshData {
+        name: "tooth_plate"
+        verts: move verts
+        tris: move tris
+        colors: move colors
+    }
+    // Click one side of the pyramid near the apex; smart fill should wrap all 4 convex pyramid
+    // faces (convex_deg=90) and STOP dead at the concave collar where the pyramid meets the plate!
+    let painted = paint_smart_fill(
+        mut m,
+        [Vec3 { x: 5.0, y: 4.3, z: 2.0 }],
+        2,
+        22.0,
+        90.0,
+        0.15,
+        0,
+        0,
+        .None,
+        .None,
+        .None,
+        .None,
+        .None,
+        .None,
+    )
+    assert(painted == 4)
+    assert(m.colors[0] == 2u8 && m.colors[1] == 2u8 && m.colors[2] == 2u8 && m.colors[3] == 2u8)
+    for i in 4..12u64 {
+        assert(m.colors[i] == 1u8)
+    }
+}

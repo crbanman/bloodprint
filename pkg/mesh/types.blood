@@ -163,16 +163,20 @@ pub struct MeshData {
     pub comp_ids: Vec<u32> = []
     pub comp_count: u32 = 0
     pub comp_valid: bool = false
+    pub valley_score: Vec<f64> = []
+    pub concavity_valid: bool = false
 }
 
 pub fn MeshData.invalidate_geometry(mut m: MeshData) {
     m.normals_valid = false
+    m.concavity_valid = false
 }
 
 pub fn MeshData.invalidate_topology(mut m: MeshData) {
     m.normals_valid = false
     m.adj_valid = false
     m.comp_valid = false
+    m.concavity_valid = false
 }
 
 pub struct MeshSnapshot {
@@ -262,7 +266,7 @@ pub struct UvPoint {
     pub v: f64 = 0.5
 }
 
-@derive(std.Json, Copy)
+@derive(std.Json)
 pub struct PickHit {
     pub u: f64 = 0.5
     pub v: f64 = 0.5
@@ -325,7 +329,13 @@ pub struct MeshOp {
     pub origin: Option<Vec3> = .None
     pub normal: Option<Vec3> = .None
     pub seed: Option<Vec3> = .None
+    pub seeds: Option<Vec<Vec3>> = .None
     pub crease_deg: Option<f64> = .None
+    pub concave_deg: Option<f64> = .None
+    pub convex_deg: Option<f64> = .None
+    pub valley_thresh: Option<f64> = .None
+    pub fill_holes_max_tris: Option<u64> = .None
+    pub only_extruder: Option<u64> = .None
     pub max_radius: Option<f64> = .None
     pub rings: Option<u64> = .None
     pub passes: Option<u64> = .None

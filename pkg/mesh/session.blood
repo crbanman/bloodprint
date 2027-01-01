@@ -328,6 +328,58 @@ priv fn execute_one_op(
         let crease = op.crease_deg ?? 35.0
         let n = paint_flood(mut sess.mesh, seed, ext, crease, op.max_radius, op.min_z, op.max_z, op.min, op.max)
         return MeshOpOutcome { op: kind, summary: "Flood-painted $n triangle(s) from seed (crease=${crease}deg) with extruder $ext", affected_triangles: n }
+    } else if kind == "paint_smart_fill" {
+        let ext = op.extruder ?? 2
+        let all_seeds: Vec<Vec3> = []
+        if op.seed is .Some(s) {
+            all_seeds.push(s)
+        }
+        if op.seeds is .Some(ss) {
+            for s in ss {
+                all_seeds.push(s)
+            }
+        }
+        let picked_opt: Option<Vec<PickHit>> = .None
+        if op.view is .Some(v) && op.points is .Some(pts) && !pts.is_empty() {
+            let tile = op.tile_size ?? 420
+            let hits = pick_view_points(mut sess.mesh, v, pts.view_of(), tile)
+            for h in hits {
+                if h.hit {
+                    all_seeds.push(h.point)
+                }
+            }
+            picked_opt = .Some(hits)
+        }
+        if all_seeds.is_empty() {
+            fail MeshError { message: "paint_smart_fill requires seed, seeds, or view+points with at least one surface hit" }
+        }
+        let conc_deg = op.concave_deg ?? 20.0
+        let conv_deg = op.convex_deg ?? 55.0
+        let v_thresh = op.valley_thresh ?? 0.11
+        let holes = op.fill_holes_max_tris ?? 40
+        let sm = op.rings ?? 1
+        let n = paint_smart_fill(
+            mut sess.mesh,
+            all_seeds.view_of(),
+            ext,
+            conc_deg,
+            conv_deg,
+            v_thresh,
+            holes,
+            sm,
+            op.only_extruder,
+            op.max_radius,
+            op.min_z,
+            op.max_z,
+            op.min,
+            op.max,
+        )
+        return MeshOpOutcome {
+            op: kind
+            summary: "Smart-filled $n triangle(s) from ${all_seeds.len()} seed(s) (valley=${v_thresh}, concave=${conc_deg}deg, convex=${conv_deg}deg) with extruder $ext"
+            affected_triangles: n
+            picks: picked_opt
+        }
     } else if kind == "paint_dilate" {
         let ext = op.extruder ?? 2
         let rings = op.rings ?? 1
