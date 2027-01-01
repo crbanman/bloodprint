@@ -367,16 +367,21 @@ priv fn rasterize_tile(
     }
 
     // Per-tile depth buffer (stores largest camera-forward depth seen).
+    let shade_mode = std.text.ascii_lower_str(shading.trim())
+    let is_seg_mode = shade_mode == "segments"
     let zbuf_len = tile * tile
     let zbuf: Vec<f64> = Vec.with_capacity(zbuf_len)
+    let seg_buf: Vec<u32> = if is_seg_mode { Vec.with_capacity(zbuf_len) } else { [] }
     for _i in 0..zbuf_len {
         zbuf.push(-1e18)
+        if is_seg_mode {
+            seg_buf.push(0u32)
+        }
     }
 
     let half = tile.to_f64() * 0.5
     let light1 = v3_norm(v3_add(v3_scale(cam.forward, 0.72), v3_add(v3_scale(cam.up, 0.52), v3_scale(cam.right, 0.42))))
     let light2 = v3_norm(v3_add(v3_scale(cam.forward, 0.5), v3_scale(cam.right, -0.7)))
-    let shade_mode = std.text.ascii_lower_str(shading.trim())
 
     // Project all vertices once for this tile (fast!).
     let nv = m.verts.len()
@@ -453,6 +458,13 @@ priv fn rasterize_tile(
             } else {
                 Rgb { r: 100, g: 116, b: 139 } // Flat / convex (slate)
             }
+        } else if shade_mode == "segments" {
+            let sid = if ti < m.seg_ids.len() { m.seg_ids[ti] } else { 0u32 }
+            if sid == 0u32 {
+                Rgb { r: 44, g: 50, b: 64 }
+            } else {
+                region_palette_rgb(sid - 1u32)
+            }
         } else if shade_mode == "regions" {
             let cid = if ti < m.comp_ids.len() { m.comp_ids[ti] } else { 0u32 }
             region_palette_rgb(cid)
@@ -473,12 +485,15 @@ priv fn rasterize_tile(
         let y_start = std.num.clamp(min_yf.to_i64(), 0, tile_i - 1)
         let y_end = std.num.clamp(max_yf.to_i64() + 1, 0, tile_i - 1)
 
+        let cur_seg: u32 = if is_seg_mode && ti < m.seg_ids.len() { m.seg_ids[ti] } else { 0u32 }
+
         // Sub-pixel triangles still stamp their nearest pixel so fine details never vanish.
         if x_end - x_start <= 1 && y_end - y_start <= 1 {
             let z_mid = (z0 + z1 + z2) / 3.0
             let zi = y_start.to_u64() * tile + x_start.to_u64()
             if z_mid > zbuf[zi] {
                 zbuf[zi] = z_mid
+                if is_seg_mode { seg_buf[zi] = cur_seg }
                 set_px(mut pix, img_w, img_h, ox_i + x_start, oy_i + y_start, shaded)
             }
             continue
@@ -498,12 +513,70 @@ priv fn rasterize_tile(
                     let zi = py.to_u64() * tile + px.to_u64()
                     if z > zbuf[zi] {
                         zbuf[zi] = z
+                        if is_seg_mode { seg_buf[zi] = cur_seg }
                         set_px(mut pix, img_w, img_h, ox_i + px, oy_i + py, shaded)
                     }
                 }
                 px += 1
             }
             py += 1
+        }
+    }
+
+    // In `segments` mode, draw crisp numbered ID badges directly on top of each visible segment!
+    if is_seg_mode && m.seg_count > 0u32 {
+        let max_s = std.num.min(m.seg_count.to_u64(), 120)
+        let sx_sum: Vec<i64> = Vec.with_capacity(max_s + 1)
+        let sy_sum: Vec<i64> = Vec.with_capacity(max_s + 1)
+        let scnt: Vec<u64> = Vec.with_capacity(max_s + 1)
+        for _k in 0..=(max_s) {
+            sx_sum.push(0)
+            sy_sum.push(0)
+            scnt.push(0)
+        }
+        for py_u in 0..tile {
+            for px_u in 0..tile {
+                let s = seg_buf[py_u * tile + px_u].to_u64()
+                if s >= 1 && s <= max_s {
+                    sx_sum[s] = sx_sum[s] + px_u.to_i64()
+                    sy_sum[s] = sy_sum[s] + py_u.to_i64()
+                    scnt[s] = scnt[s] + 1
+                }
+            }
+        }
+        let best_px: Vec<i64> = Vec.with_capacity(max_s + 1)
+        let best_py: Vec<i64> = Vec.with_capacity(max_s + 1)
+        let best_d2: Vec<i64> = Vec.with_capacity(max_s + 1)
+        for _k in 0..=(max_s) {
+            best_px.push(0)
+            best_py.push(0)
+            best_d2.push(1_000_000_000)
+        }
+        for py_u in 0..tile {
+            for px_u in 0..tile {
+                let s = seg_buf[py_u * tile + px_u].to_u64()
+                if s >= 1 && s <= max_s && scnt[s] >= 24 {
+                    let cx = sx_sum[s] / scnt[s].to_i64()
+                    let cy = sy_sum[s] / scnt[s].to_i64()
+                    let dx = px_u.to_i64() - cx
+                    let dy = py_u.to_i64() - cy
+                    let d2 = dx * dx + dy * dy
+                    if d2 < best_d2[s] {
+                        best_d2[s] = d2
+                        best_px[s] = px_u.to_i64()
+                        best_py[s] = py_u.to_i64()
+                    }
+                }
+            }
+        }
+        for s in 1..=(max_s) {
+            if scnt[s] < 24 { continue }
+            let id_txt = "$s"
+            let tw = id_txt.len().to_i64() * 6
+            let bx = ox_i + best_px[s] - tw / 2 - 2
+            let by = oy_i + best_py[s] - 5
+            draw_rect_fill(mut pix, img_w, img_h, bx, by, bx + tw + 3, by + 10, Rgb { r: 8, g: 10, b: 16 }, 220)
+            draw_text(mut pix, img_w, img_h, bx + 2, by + 2, id_txt, Rgb { r: 255, g: 255, b: 255 }, 1)
         }
     }
 

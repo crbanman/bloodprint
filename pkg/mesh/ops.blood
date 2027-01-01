@@ -1357,6 +1357,68 @@ pub fn paint_smart_fill(
                 queue.push(nb.to_u32())
             }
         }
+        // Local watershed-crest snap: advance the painted frontier strictly uphill into the
+        // deepest bottom of the concave valley trough (never crossing over the crest where
+        // valley_score drops back down), eliminating unpainted fringes along tooth/claw bases.
+        let snap_frontier: Vec<u32> = []
+        for qi in 0..queue.len() {
+            let cur = queue[qi].to_u64()
+            if cur != start_ti && valley_closed[cur] {
+                snap_frontier.push(cur.to_u32())
+            }
+        }
+        for _step in 0..2u64 {
+            let next_frontier: Vec<u32> = []
+            for cur_u32 in snap_frontier {
+                let cur = cur_u32.to_u64()
+                let v_cur = m.valley_score[cur]
+                let e0 = m.adj_offsets[cur].to_u64()
+                let e1 = m.adj_offsets[cur + 1].to_u64()
+                for ei in e0..e1 {
+                    let nb = m.adj_neighbors[ei].to_u64()
+                    if visited[nb] { continue }
+                    if only_u8 is .Some(oe) {
+                        if m.colors[nb] != oe { continue }
+                    }
+                    let n_cur = m.normals[cur]
+                    let c_cur = cents[cur]
+                    let n_nb = m.normals[nb]
+                    let c_nb = cents[nb]
+                    if !start_on_bed && n_nb.z <= -0.95 && c_nb.z <= mesh_min_z + 0.35 {
+                        continue
+                    }
+                    let dot_n = v3_dot(n_cur, n_nb)
+                    let is_concave = v3_dot(v3_sub(n_cur, n_nb), v3_sub(c_nb, c_cur)) > 0.0
+                    if is_concave && dot_n < cos_concave {
+                        continue
+                    }
+                    if min_z is .Some(lo_z) {
+                        if c_nb.z < lo_z { continue }
+                    }
+                    if max_z is .Some(hi_z) {
+                        if c_nb.z > hi_z { continue }
+                    }
+                    if r2_opt is .Some(r2) {
+                        if v3_dist_sq(c_nb, seed) > r2 { continue }
+                    }
+                    if !point_in_opt_box(c_nb, bmin, bmax) {
+                        continue
+                    }
+                    // Step strictly deeper into the concave trough (or stay at peak depth).
+                    if m.valley_score[nb] >= v_cur && m.valley_score[nb] >= v_thresh {
+                        visited[nb] = true
+                        m.colors[nb] = target
+                        if !painted_mask[nb] {
+                            painted_mask[nb] = true
+                            total_painted += 1
+                        }
+                        next_frontier.push(nb.to_u32())
+                    }
+                }
+            }
+            if next_frontier.is_empty() { break }
+            snap_frontier = move next_frontier
+        }
     }
 
     // Optional enclosed small-island hole fill (e.g., filling recessed pores or solid eyeballs).
@@ -1422,6 +1484,439 @@ pub fn paint_smart_fill(
     }
 
     total_painted
+}
+
+/// Automatically decomposes a region of interest (box, sphere, component(s), or whole mesh) into
+/// cleanly separated selectable features via concave-valley watershed segmentation (`mode = "organic"`)
+/// or sharp-crease facet segmentation (`mode = "cad"`).
+///
+/// Discovered segment IDs (`1..K`; `0` outside ROI) are cached on `m.seg_ids` so agents can render
+/// a numbered `contact_sheet(shading: "segments")` and immediately paint selected IDs via `paint_segments`.
+pub fn segment_region(
+    mut m: MeshData,
+    mode_in: str,
+    bmin: Option<Vec3>,
+    bmax: Option<Vec3>,
+    center: Option<Vec3>,
+    radius: Option<f64>,
+    comp_filter: [u64],
+    valley_thresh_in: Option<f64>,
+    concave_deg_in: Option<f64>,
+    convex_deg_in: Option<f64>,
+    min_tris_in: u64,
+    limit_in: u64,
+) -> Vec<SegmentSummary> {
+    let nt = m.tris.len()
+    if nt == 0 {
+        m.seg_ids = []
+        m.seg_count = 0
+        return []
+    }
+    ensure_normals(mut m)
+    ensure_adjacency(mut m)
+    ensure_concavity(mut m)
+    if !comp_filter.is_empty() {
+        ensure_components(mut m)
+    }
+
+    let mode = std.text.ascii_lower_str(mode_in.trim())
+    let is_cad = mode == "cad" || mode == "creases" || mode == "mechanical"
+    let v_thresh = std.num.clamp(valley_thresh_in ?? (if is_cad { 0.20 } else { 0.11 }), 0.03, 2.0)
+    let conc_deg = std.num.clamp(concave_deg_in ?? (if is_cad { 22.0 } else { 20.0 }), 2.0, 179.0)
+    let conv_deg = std.num.clamp(convex_deg_in ?? (if is_cad { 28.0 } else { 55.0 }), 5.0, 179.0)
+    let cos_concave = cos_deg(conc_deg)
+    let cos_convex = cos_deg(conv_deg)
+    let min_tris = std.num.max(min_tris_in, 4)
+    let limit = std.num.clamp(limit_in, 1, 120)
+
+    let r2_opt: Option<f64> = match radius {
+        .Some(r) => if r > 0.0 { .Some(r * r) } else { .None }
+        .None => .None
+    }
+
+    // 1. Precompute centroids, areas, mesh bottom Z, and ROI membership.
+    let cents: Vec<Vec3> = Vec.with_capacity(nt)
+    let areas: Vec<f64> = Vec.with_capacity(nt)
+    let in_roi: Vec<bool> = Vec.with_capacity(nt)
+    let mesh_min_z = 1e30
+    for i in 0..nt {
+        let c = tri_centroid(m.verts.view_of(), m.tris[i])
+        if c.z < mesh_min_z {
+            mesh_min_z = c.z
+        }
+        let (_n, a) = tri_normal_and_area(m.verts.view_of(), m.tris[i])
+        cents.push(c)
+        areas.push(a)
+        let ok_comp = matches_comp_filter(m, i, comp_filter)
+        let ok_box = point_in_opt_box(c, bmin, bmax)
+        let ok_sph = match (center, r2_opt) {
+            (.Some(ctr), .Some(r2)) => v3_dist_sq(c, ctr) <= r2
+            _ => true
+        }
+        in_roi.push(ok_comp && ok_box && ok_sph)
+    }
+
+    // 2. Build morphological pinhole-closed concave valley barrier mask (for organic mode).
+    let is_valley: Vec<bool> = Vec.with_capacity(nt)
+    for i in 0..nt {
+        is_valley.push(!is_cad && m.valley_score[i] >= v_thresh)
+    }
+    let valley_closed = is_valley.clone()
+    if !is_cad {
+        for i in 0..nt {
+            if valley_closed[i] || !in_roi[i] { continue }
+            let e0 = m.adj_offsets[i].to_u64()
+            let e1 = m.adj_offsets[i + 1].to_u64()
+            let v_nbrs: u64 = 0
+            for ei in e0..e1 {
+                if is_valley[m.adj_neighbors[ei].to_u64()] {
+                    v_nbrs += 1
+                }
+            }
+            if v_nbrs >= 2 {
+                valley_closed[i] = true
+            }
+        }
+    }
+
+    // 3. Stage 1: Flood non-barrier convex/flat basins inside the ROI.
+    let raw_seg: Vec<u32> = Vec.with_capacity(nt)
+    for _i in 0..nt {
+        raw_seg.push(0u32)
+    }
+    let raw_sizes: Vec<u64> = [0u64] // 1-indexed basin sizes
+    let queue: Vec<u32> = Vec.with_capacity(2048)
+
+    for start in 0..nt {
+        if !in_roi[start] || raw_seg[start] != 0u32 || valley_closed[start] {
+            continue
+        }
+        let sid = raw_sizes.len().to_u32()
+        let start_on_bed = m.normals[start].z <= -0.95 && cents[start].z <= mesh_min_z + 0.35
+        queue.clear()
+        raw_seg[start] = sid
+        queue.push(start.to_u32())
+        let qh: u64 = 0
+        while qh < queue.len() {
+            let cur = queue[qh].to_u64()
+            qh += 1
+            let n_cur = m.normals[cur]
+            let c_cur = cents[cur]
+            let e0 = m.adj_offsets[cur].to_u64()
+            let e1 = m.adj_offsets[cur + 1].to_u64()
+            for ei in e0..e1 {
+                let nb = m.adj_neighbors[ei].to_u64()
+                if !in_roi[nb] || raw_seg[nb] != 0u32 || valley_closed[nb] {
+                    continue
+                }
+                let n_nb = m.normals[nb]
+                let c_nb = cents[nb]
+                let nb_on_bed = n_nb.z <= -0.95 && c_nb.z <= mesh_min_z + 0.35
+                if start_on_bed != nb_on_bed {
+                    continue
+                }
+                let dot_n = v3_dot(n_cur, n_nb)
+                let is_concave = v3_dot(v3_sub(n_cur, n_nb), v3_sub(c_nb, c_cur)) > 0.0
+                if is_concave {
+                    if dot_n < cos_concave { continue }
+                } else {
+                    if dot_n < cos_convex { continue }
+                }
+                raw_seg[nb] = sid
+                queue.push(nb.to_u32())
+            }
+        }
+        raw_sizes.push(queue.len())
+    }
+
+    // Clear tiny noise basins (< min_tris) so they absorb cleanly into neighboring basins during watershed.
+    for i in 0..nt {
+        let s = raw_seg[i].to_u64()
+        if s > 0 && raw_sizes[s] < min_tris {
+            raw_seg[i] = 0u32
+        }
+    }
+
+    // 4. Stage 2: Simultaneous multi-source watershed expansion across all unassigned valley/noise
+    //    triangles inside the ROI (bucketed by valley_score ascending so neighboring basins meet
+    //    dead-center at the deepest concave crease with ZERO unpainted purple fringe!).
+    let frontier: Vec<u32> = Vec.with_capacity(4096)
+    let in_front: Vec<bool> = Vec.with_capacity(nt)
+    for _i in 0..nt {
+        in_front.push(false)
+    }
+    for i in 0..nt {
+        if !in_roi[i] || raw_seg[i] == 0u32 { continue }
+        let e0 = m.adj_offsets[i].to_u64()
+        let e1 = m.adj_offsets[i + 1].to_u64()
+        for ei in e0..e1 {
+            let nb = m.adj_neighbors[ei].to_u64()
+            if in_roi[nb] && raw_seg[nb] == 0u32 && !in_front[i] {
+                in_front[i] = true
+                frontier.push(i.to_u32())
+                break
+            }
+        }
+    }
+
+    // Expand in ascending valley_score waves (gentlest slope first -> exact deepest crease meeting line).
+    let wave_caps: Vec<f64> = [0.14, 0.22, 0.34, 0.55, 10.0]
+    for cap_v in wave_caps {
+        let round: u64 = 0
+        while !frontier.is_empty() && round < 48 {
+            round += 1
+            let next_front: Vec<u32> = []
+            let claimed_any = false
+            for cur_u32 in frontier {
+                let cur = cur_u32.to_u64()
+                let sid = raw_seg[cur]
+                let e0 = m.adj_offsets[cur].to_u64()
+                let e1 = m.adj_offsets[cur + 1].to_u64()
+                let has_higher_unassigned = false
+                for ei in e0..e1 {
+                    let nb = m.adj_neighbors[ei].to_u64()
+                    if !in_roi[nb] || raw_seg[nb] != 0u32 { continue }
+                    if m.valley_score[nb] <= cap_v {
+                        let dot_n = v3_dot(m.normals[cur], m.normals[nb])
+                        let is_concave = v3_dot(v3_sub(m.normals[cur], m.normals[nb]), v3_sub(cents[nb], cents[cur])) > 0.0
+                        if is_concave && dot_n < cos_concave {
+                            continue
+                        }
+                        raw_seg[nb] = sid
+                        next_front.push(nb.to_u32())
+                        claimed_any = true
+                    } else {
+                        has_higher_unassigned = true
+                    }
+                }
+                if has_higher_unassigned {
+                    next_front.push(cur_u32)
+                }
+            }
+            frontier = move next_front
+            if !claimed_any {
+                break
+            }
+        }
+    }
+
+    // 4b. Fallback for coarse 1-ring features whose every triangle touched a sharp crease:
+    //     segment any still-unlabeled ROI triangles using pure signed dihedral edge rules.
+    for start in 0..nt {
+        if !in_roi[start] || raw_seg[start] != 0u32 {
+            continue
+        }
+        let sid = raw_sizes.len().to_u32()
+        let start_on_bed = m.normals[start].z <= -0.95 && cents[start].z <= mesh_min_z + 0.35
+        queue.clear()
+        raw_seg[start] = sid
+        queue.push(start.to_u32())
+        let qh: u64 = 0
+        while qh < queue.len() {
+            let cur = queue[qh].to_u64()
+            qh += 1
+            let n_cur = m.normals[cur]
+            let c_cur = cents[cur]
+            let e0 = m.adj_offsets[cur].to_u64()
+            let e1 = m.adj_offsets[cur + 1].to_u64()
+            for ei in e0..e1 {
+                let nb = m.adj_neighbors[ei].to_u64()
+                if !in_roi[nb] || raw_seg[nb] != 0u32 {
+                    continue
+                }
+                let n_nb = m.normals[nb]
+                let c_nb = cents[nb]
+                let nb_on_bed = n_nb.z <= -0.95 && c_nb.z <= mesh_min_z + 0.35
+                if start_on_bed != nb_on_bed {
+                    continue
+                }
+                let dot_n = v3_dot(n_cur, n_nb)
+                let is_concave = v3_dot(v3_sub(n_cur, n_nb), v3_sub(c_nb, c_cur)) > 0.0
+                if is_concave {
+                    if dot_n < cos_concave { continue }
+                } else {
+                    if dot_n < cos_convex { continue }
+                }
+                raw_seg[nb] = sid
+                queue.push(nb.to_u32())
+            }
+        }
+        raw_sizes.push(queue.len())
+    }
+
+    // 5. Light majority-vote seam polish (1 pass inside ROI) for razor-crisp boundaries.
+    let polished = raw_seg.clone()
+    for i in 0..nt {
+        if !in_roi[i] || raw_seg[i] == 0u32 { continue }
+        let e0 = m.adj_offsets[i].to_u64()
+        let e1 = m.adj_offsets[i + 1].to_u64()
+        let deg = e1 - e0
+        if deg < 2 { continue }
+        let s_self = raw_seg[i]
+        let same: u64 = 0
+        let other1 = 0u32
+        let other1_cnt: u64 = 0
+        for ei in e0..e1 {
+            let nb_s = raw_seg[m.adj_neighbors[ei].to_u64()]
+            if nb_s == s_self {
+                same += 1
+            } else if nb_s != 0u32 {
+                if other1 == 0u32 || other1 == nb_s {
+                    other1 = nb_s
+                    other1_cnt += 1
+                }
+            }
+        }
+        if same == 0 && other1 != 0u32 && other1_cnt >= 2 {
+            polished[i] = other1
+        }
+    }
+
+    // 6. Gather stats per surviving segment and renumber 1..K sorted by descending tri_count.
+    let raw_count = raw_sizes.len()
+    let tri_cnt: Vec<u64> = Vec.with_capacity(raw_count)
+    let area_sum: Vec<f64> = Vec.with_capacity(raw_count)
+    let cx_sum: Vec<f64> = Vec.with_capacity(raw_count)
+    let cy_sum: Vec<f64> = Vec.with_capacity(raw_count)
+    let cz_sum: Vec<f64> = Vec.with_capacity(raw_count)
+    let nx_sum: Vec<f64> = Vec.with_capacity(raw_count)
+    let ny_sum: Vec<f64> = Vec.with_capacity(raw_count)
+    let nz_sum: Vec<f64> = Vec.with_capacity(raw_count)
+    let v_sum: Vec<f64> = Vec.with_capacity(raw_count)
+    let min_xs: Vec<f64> = Vec.with_capacity(raw_count)
+    let max_xs: Vec<f64> = Vec.with_capacity(raw_count)
+    let min_ys: Vec<f64> = Vec.with_capacity(raw_count)
+    let max_ys: Vec<f64> = Vec.with_capacity(raw_count)
+    let min_zs: Vec<f64> = Vec.with_capacity(raw_count)
+    let max_zs: Vec<f64> = Vec.with_capacity(raw_count)
+    for _s in 0..raw_count {
+        tri_cnt.push(0)
+        area_sum.push(0.0)
+        cx_sum.push(0.0)
+        cy_sum.push(0.0)
+        cz_sum.push(0.0)
+        nx_sum.push(0.0)
+        ny_sum.push(0.0)
+        nz_sum.push(0.0)
+        v_sum.push(0.0)
+        min_xs.push(1e30)
+        max_xs.push(-1e30)
+        min_ys.push(1e30)
+        max_ys.push(-1e30)
+        min_zs.push(1e30)
+        max_zs.push(-1e30)
+    }
+
+    for i in 0..nt {
+        let s = polished[i].to_u64()
+        if s == 0 || s >= raw_count { continue }
+        let c = cents[i]
+        let n = m.normals[i]
+        tri_cnt[s] = tri_cnt[s] + 1
+        area_sum[s] = area_sum[s] + areas[i]
+        cx_sum[s] = cx_sum[s] + c.x
+        cy_sum[s] = cy_sum[s] + c.y
+        cz_sum[s] = cz_sum[s] + c.z
+        nx_sum[s] = nx_sum[s] + n.x
+        ny_sum[s] = ny_sum[s] + n.y
+        nz_sum[s] = nz_sum[s] + n.z
+        v_sum[s] = v_sum[s] + m.valley_score[i]
+        if c.x < min_xs[s] { min_xs[s] = c.x }
+        if c.x > max_xs[s] { max_xs[s] = c.x }
+        if c.y < min_ys[s] { min_ys[s] = c.y }
+        if c.y > max_ys[s] { max_ys[s] = c.y }
+        if c.z < min_zs[s] { min_zs[s] = c.z }
+        if c.z > max_zs[s] { max_zs[s] = c.z }
+    }
+
+    let order: Vec<u64> = []
+    for s in 1..raw_count {
+        if tri_cnt[s] >= min_tris {
+            order.push(s)
+        }
+    }
+    order.sort_by { a, b =>
+        if tri_cnt[a] > tri_cnt[b] { Ordering.Less }
+        else if tri_cnt[a] < tri_cnt[b] { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    let remap: Vec<u32> = Vec.with_capacity(raw_count)
+    for _s in 0..raw_count {
+        remap.push(0u32)
+    }
+    let summaries: Vec<SegmentSummary> = []
+    let new_id: u32 = 0
+    for old_s in order {
+        new_id += 1u32
+        remap[old_s] = new_id
+        if summaries.len() < limit {
+            let cnt_f = tri_cnt[old_s].to_f64()
+            let avg_n = v3_norm(Vec3 { x: nx_sum[old_s], y: ny_sum[old_s], z: nz_sum[old_s] })
+            summaries.push(SegmentSummary {
+                id: new_id.to_u64()
+                tri_count: tri_cnt[old_s]
+                area_mm2: core.round2(area_sum[old_s])
+                centroid: Vec3 {
+                    x: core.round2(cx_sum[old_s] / cnt_f)
+                    y: core.round2(cy_sum[old_s] / cnt_f)
+                    z: core.round2(cz_sum[old_s] / cnt_f)
+                }
+                bounds: MeshBounds {
+                    min_x: core.round2(min_xs[old_s])
+                    max_x: core.round2(max_xs[old_s])
+                    min_y: core.round2(min_ys[old_s])
+                    max_y: core.round2(max_ys[old_s])
+                    min_z: core.round2(min_zs[old_s])
+                    max_z: core.round2(max_zs[old_s])
+                    size_x: core.round2(max_xs[old_s] - min_xs[old_s])
+                    size_y: core.round2(max_ys[old_s] - min_ys[old_s])
+                    size_z: core.round2(max_zs[old_s] - min_zs[old_s])
+                }
+                avg_normal: Vec3 {
+                    x: core.round2(avg_n.x)
+                    y: core.round2(avg_n.y)
+                    z: core.round2(avg_n.z)
+                }
+                mean_concavity: core.round2(v_sum[old_s] / cnt_f)
+            })
+        }
+    }
+
+    let final_ids: Vec<u32> = Vec.with_capacity(nt)
+    for i in 0..nt {
+        let old_s = polished[i].to_u64()
+        let mapped = if old_s < raw_count { remap[old_s] } else { 0u32 }
+        final_ids.push(mapped)
+    }
+    m.seg_ids = move final_ids
+    m.seg_count = new_id
+
+    summaries
+}
+
+/// Paints all triangles belonging to the requested cached `segment_ids` (produced by `segment_region`).
+pub fn paint_segments(mut m: MeshData, segment_ids: [u64], ext: u64, smooth_rings: u64) -> u64 {
+    if m.seg_ids.len() != m.tris.len() || segment_ids.is_empty() {
+        return 0
+    }
+    let target = clamp_ext(ext)
+    let want: Set<u32> = Set.new()
+    for sid in segment_ids {
+        let _ = want.insert(sid.to_u32())
+    }
+    let changed: u64 = 0
+    for i in 0..m.tris.len() {
+        let s = m.seg_ids[i]
+        if s != 0u32 && want.contains(s) {
+            m.colors[i] = target
+            changed += 1
+        }
+    }
+    if smooth_rings > 0 && changed > 0 {
+        let _ = paint_smooth(mut m, smooth_rings)
+    }
+    changed
 }
 
 pub fn paint_dilate(mut m: MeshData, ext: u64, rings: u64) -> u64 {

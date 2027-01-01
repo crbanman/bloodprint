@@ -380,6 +380,43 @@ priv fn execute_one_op(
             affected_triangles: n
             picks: picked_opt
         }
+    } else if kind == "segment_region" {
+        let mode = op.mode ?? "organic"
+        let cf = op.component_ids ?? []
+        let min_t = op.min_tris ?? 12
+        let lim = op.limit ?? 48
+        let segs = segment_region(
+            mut sess.mesh,
+            mode,
+            op.min,
+            op.max,
+            op.center,
+            op.radius,
+            cf.view_of(),
+            op.valley_thresh,
+            op.concave_deg,
+            op.convex_deg,
+            min_t,
+            lim,
+        )
+        return MeshOpOutcome {
+            op: kind
+            summary: "Segmented ROI ($mode) into ${sess.mesh.seg_count} proposed region(s) (returning ${segs.len()})"
+            segments: .Some(segs)
+        }
+    } else if kind == "paint_segments" {
+        let ext = op.extruder ?? 2
+        let sids = op.segment_ids ?? []
+        if sids.is_empty() {
+            fail MeshError { message: "paint_segments requires segment_ids (from segment_region)" }
+        }
+        let sm = op.rings ?? 1
+        let n = paint_segments(mut sess.mesh, sids.view_of(), ext, sm)
+        return MeshOpOutcome {
+            op: kind
+            summary: "Painted $n triangle(s) across ${sids.len()} proposed segment(s) with extruder $ext"
+            affected_triangles: n
+        }
     } else if kind == "paint_dilate" {
         let ext = op.extruder ?? 2
         let rings = op.rings ?? 1

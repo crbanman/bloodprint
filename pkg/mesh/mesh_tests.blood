@@ -197,4 +197,29 @@ test "paint_smart_fill crosses convex tip and stops at concave collar groove" {
     for i in 4..12u64 {
         assert(m.colors[i] == 1u8)
     }
+
+    // Verify segment_region automatically proposes the pyramid vs surrounding plate as separate segments
+    // and paint_segments paints the chosen segment cleanly.
+    let segs = segment_region(
+        mut m,
+        "organic",
+        .None,
+        .None,
+        .None,
+        .None,
+        [],
+        .Some(0.15),
+        .Some(22.0),
+        .Some(90.0),
+        4,
+        10,
+    )
+    assert(segs.len() == 2)
+    // Segment 1 is the 8-tri plate, Segment 2 is the 4-tri pyramid!
+    assert(segs[0].tri_count == 8)
+    assert(segs[1].tri_count == 4)
+    let _ = paint_clear(mut m, .None, 1)
+    let painted2 = paint_segments(mut m, [2u64], 3, 0)
+    assert(painted2 == 4)
+    assert(m.colors[0] == 3u8 && m.colors[4] == 1u8)
 }

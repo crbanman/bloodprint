@@ -165,6 +165,8 @@ pub struct MeshData {
     pub comp_valid: bool = false
     pub valley_score: Vec<f64> = []
     pub concavity_valid: bool = false
+    pub seg_ids: Vec<u32> = []
+    pub seg_count: u32 = 0
 }
 
 pub fn MeshData.invalidate_geometry(mut m: MeshData) {
@@ -177,6 +179,8 @@ pub fn MeshData.invalidate_topology(mut m: MeshData) {
     m.adj_valid = false
     m.comp_valid = false
     m.concavity_valid = false
+    m.seg_ids = []
+    m.seg_count = 0
 }
 
 pub struct MeshSnapshot {
@@ -252,6 +256,17 @@ pub struct SectionResult {
 }
 
 @derive(std.Json)
+pub struct SegmentSummary {
+    pub id: u64 = 0
+    pub tri_count: u64 = 0
+    pub area_mm2: f64 = 0.0
+    pub centroid: Vec3 = Vec3 {}
+    pub bounds: MeshBounds = MeshBounds {}
+    pub avg_normal: Vec3 = Vec3 {}
+    pub mean_concavity: f64 = 0.0
+}
+
+@derive(std.Json)
 pub struct FitBedResult {
     pub applied_rotation_deg: f64 = 0.0
     pub applied_scale: f64 = 1.0
@@ -322,6 +337,9 @@ pub struct MeshOp {
     pub extruder: Option<u64> = .None
     pub from_extruder: Option<u64> = .None
     pub component_ids: Option<Vec<u64>> = .None
+    pub segment_ids: Option<Vec<u64>> = .None
+    pub mode: Option<str> = .None
+    pub min_tris: Option<u64> = .None
     pub min: Option<Vec3> = .None
     pub max: Option<Vec3> = .None
     pub center: Option<Vec3> = .None
@@ -361,6 +379,7 @@ pub struct MeshOpOutcome {
     pub peaks: Option<Vec<PeakSummary>> = .None
     pub section: Option<SectionResult> = .None
     pub picks: Option<Vec<PickHit>> = .None
+    pub segments: Option<Vec<SegmentSummary>> = .None
 }
 
 @derive(std.Json)
