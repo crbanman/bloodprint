@@ -104,12 +104,33 @@ priv fn prepare_job_core(
     state: core.PrinterState,
     safety: core.SafetyState,
     preferred_slot: Option<u64>,
+    ams_slots: [i64],
     bed_leveling: bool,
     flow_cali: bool,
     layer_inspect: bool,
     timelapse: bool,
 ) -> (core.PrintJob, core.PreparePrintSummary) needs { std.sys.Clock, std.sys.Random } fails { ServerError } {
-    let ams_match = core.match_ams_slot(job.filament_type, preferred_slot, state)
+    let eff_slots: Vec<i64> = []
+    if !ams_slots.is_empty() {
+        for s in ams_slots {
+            eff_slots.push(s)
+        }
+    } else if preferred_slot is .Some(ps) {
+        eff_slots.push(ps.to_i64())
+    }
+
+    let req_filaments: Vec<core.FilamentUsage> = if !job.filaments.is_empty() {
+        job.filaments.clone()
+    } else {
+        [
+            core.FilamentUsage {
+                extruder_id: 1
+                filament_type: if job.filament_type.is_empty() { "PLA" } else { job.filament_type.clone() }
+                weight_grams: job.filament_grams
+            }
+        ]
+    }
+    let ams_match = core.match_ams_slots(req_filaments.view_of(), eff_slots.view_of(), state)
     let blockers: Vec<str> = []
     if !safety.plate_clear {
         blockers.push("Build plate is not marked clear")
@@ -132,6 +153,24 @@ priv fn prepare_job_core(
         "prepared"
     }
 
+    let fil_cost = if job.estimated_cost > 0.0 {
+        job.estimated_cost
+    } else if job.filament_grams > 0.0 {
+        core.round2((job.filament_grams / 1000.0) * core.default_filament_cost_per_kg(job.filament_type))
+    } else {
+        0.0
+    }
+    let pwr_cost = if job.estimated_power_cost > 0.0 {
+        job.estimated_power_cost
+    } else {
+        core.estimate_power_cost(job.estimated_time_sec, 0.15)
+    }
+    let tot_cost = if job.total_estimated_cost > 0.0 {
+        job.total_estimated_cost
+    } else {
+        core.round2(fil_cost + pwr_cost)
+    }
+
     let updated_job = core.PrintJob {
         id: job.id.clone()
         name: job.name.clone()
@@ -144,6 +183,13 @@ priv fn prepare_job_core(
         estimated_time_sec: job.estimated_time_sec
         filament_grams: job.filament_grams
         filament_type: job.filament_type.clone()
+        filaments: job.filaments.clone()
+        filament_changes: job.filament_changes
+        flush_waste_grams: job.flush_waste_grams
+        prime_tower_grams: job.prime_tower_grams
+        estimated_cost: fil_cost
+        estimated_power_cost: pwr_cost
+        total_estimated_cost: tot_cost
         confirm_token: token.clone()
         bed_leveling: bed_leveling
         flow_cali: flow_cali
@@ -164,6 +210,13 @@ priv fn prepare_job_core(
         ams_mapping: ams_match.ams_mapping
         ams_match_ok: ams_match.matched
         ams_warnings: ams_match.warnings
+        slot_assignments: ams_match.slot_assignments
+        filament_changes: job.filament_changes
+        flush_waste_grams: job.flush_waste_grams
+        prime_tower_grams: job.prime_tower_grams
+        estimated_filament_cost: fil_cost
+        estimated_power_cost: pwr_cost
+        total_estimated_cost: tot_cost
         plate_clear: safety.plate_clear
         require_manual_approval: safety.require_manual_approval
         thumbnail_url: "/api/jobs/${job.id}/thumbnail"
@@ -174,14 +227,14 @@ priv fn prepare_job_core(
     (updated_job, summary)
 }
 
-/// Step 1 of print start: inspect live AMS + safety state, mint a single-use confirm token,
-/// persist job state, append a `job.updated` event, and return a `PreparePrintSummary`.
-pub fn prepare_job_with_inspect(
+/// Step 1 of print start with full multi-slot AMS mapping support.
+pub fn prepare_job_full(
     cfg: core.AppConfig,
     st: store.Store,
     hub: printer.PrinterHub,
     job_id: str,
     preferred_slot: Option<u64>,
+    ams_slots: [i64],
     bed_leveling: bool,
     flow_cali: bool,
     layer_inspect: bool,
@@ -209,6 +262,7 @@ pub fn prepare_job_with_inspect(
         state,
         safety,
         preferred_slot,
+        ams_slots,
         bed_leveling,
         flow_cali,
         layer_inspect,
@@ -230,6 +284,34 @@ pub fn prepare_job_with_inspect(
     }
 
     summary
+}
+
+/// Step 1 of print start: inspect live AMS + safety state, mint a single-use confirm token,
+/// persist job state, append a `job.updated` event, and return a `PreparePrintSummary`.
+pub fn prepare_job_with_inspect(
+    cfg: core.AppConfig,
+    st: store.Store,
+    hub: printer.PrinterHub,
+    job_id: str,
+    preferred_slot: Option<u64>,
+    bed_leveling: bool,
+    flow_cali: bool,
+    layer_inspect: bool,
+    timelapse: bool,
+) -> core.PreparePrintSummary needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ServerError } {
+    let empty_slots: Vec<i64> = []
+    prepare_job_full(
+        cfg,
+        st,
+        hub,
+        job_id,
+        preferred_slot,
+        empty_slots.view_of(),
+        bed_leveling,
+        flow_cali,
+        layer_inspect,
+        timelapse,
+    )?
 }
 
 pub fn prepare_job(
@@ -329,6 +411,13 @@ priv fn confirm_start_job_core(
         estimated_time_sec: job.estimated_time_sec
         filament_grams: job.filament_grams
         filament_type: job.filament_type.clone()
+        filaments: job.filaments.clone()
+        filament_changes: job.filament_changes
+        flush_waste_grams: job.flush_waste_grams
+        prime_tower_grams: job.prime_tower_grams
+        estimated_cost: job.estimated_cost
+        estimated_power_cost: job.estimated_power_cost
+        total_estimated_cost: job.total_estimated_cost
         confirm_token: ""
         bed_leveling: job.bed_leveling
         flow_cali: job.flow_cali

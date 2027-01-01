@@ -306,7 +306,11 @@ pub fn format_status_text(st: StatusPayload) -> str {
     }
     out.push_str("Temps:    nozzle=${p.nozzle_temp}/${p.nozzle_target_temp}C | bed=${p.bed_temp}/${p.bed_target_temp}C | chamber=${p.chamber_temp}C\n")
     if p.cooldown_active {
-        out.push_str("Cooldown: cooling bed (${p.bed_temp}C -> ${p.cooldown_target_c}C) — wait to remove\n")
+        let eta_suffix = match p.cooldown_eta_min {
+            .Some(m) => ", ~${m}m left"
+            .None => ""
+        }
+        out.push_str("Cooldown: cooling bed (${p.bed_temp}C -> ${p.cooldown_target_c}C$eta_suffix) — wait to remove\n")
     } else if p.ready_to_remove {
         out.push_str("Cooldown: READY TO REMOVE (bed ${p.bed_temp}C <= ${p.cooldown_target_c}C)\n")
     }
@@ -362,7 +366,19 @@ pub fn format_jobs_text(jobs: Vec<core.PrintJob>) -> str {
     }
     let out = std.bytes.Bytes.with_capacity(512)
     for job in jobs {
-        out.push_str("${job.id}  [${job.status}]  ${job.name}  (${job.filament_type}, ${job.filament_grams}g, ${format_duration(job.estimated_time_sec)})\n")
+        let cost_note = if job.total_estimated_cost > 0.0 {
+            ", ~$${job.total_estimated_cost}"
+        } else if job.estimated_cost > 0.0 {
+            ", ~$${job.estimated_cost}"
+        } else {
+            ""
+        }
+        let swap_note = if job.filament_changes > 0 {
+            ", ${job.filament_changes} swaps"
+        } else {
+            ""
+        }
+        out.push_str("${job.id}  [${job.status}]  ${job.name}  (${job.filament_type}, ${job.filament_grams}g, ${format_duration(job.estimated_time_sec)}$cost_note$swap_note)\n")
     }
     out.into_str_lossy().trim()
 }
@@ -373,7 +389,19 @@ pub fn format_prepare_text(s: core.PreparePrintSummary) -> str {
     out.push_str("  Confirm token:   ${s.confirm_token}\n")
     out.push_str("  Estimated time:  ${format_duration(s.estimated_time_sec)}\n")
     out.push_str("  Filament:        ${s.filament_type} (${s.filament_grams}g)\n")
+    if s.filament_changes > 0 {
+        let waste_g = core.round2(s.flush_waste_grams + s.prime_tower_grams)
+        out.push_str("  Multicolor:      ${s.filament_changes} swaps, ${waste_g}g waste (flush ${s.flush_waste_grams}g + tower ${s.prime_tower_grams}g)\n")
+    }
+    if s.total_estimated_cost > 0.0 {
+        out.push_str("  Est. cost:       $${s.total_estimated_cost} ($${s.estimated_filament_cost} filament + $${s.estimated_power_cost} power)\n")
+    }
     out.push_str("  AMS match ok:    ${s.ams_match_ok}\n")
+    for a in s.slot_assignments {
+        let slot_txt = if a.assigned_slot >= 0 { "slot ${a.assigned_slot}" } else { "unmatched" }
+        let rem_txt = if a.tray_remain_pct >= 0 { " (${a.tray_remain_pct}% left)" } else { "" }
+        out.push_str("    - Ext ${a.extruder_id}: ${a.required_type} ${a.required_grams}g -> $slot_txt$rem_txt\n")
+    }
     for w in s.ams_warnings {
         out.push_str("  AMS warning:     $w\n")
     }

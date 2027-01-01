@@ -392,6 +392,82 @@ fn make_ams_payload(state: core.PrinterState) -> str {
     out.into_str_lossy()
 }
 
+priv fn ln_pos(x_in: f64) -> f64 {
+    if x_in <= 0.0 {
+        return 0.0
+    }
+    let ln2 = 0.6931471805599453
+    let x = x_in
+    let k: i64 = 0
+    while x > 1.5 {
+        x = x * 0.5
+        k += 1
+    }
+    while x < 0.75 {
+        x = x * 2.0
+        k -= 1
+    }
+    let y = (x - 1.0) / (x + 1.0)
+    let y2 = y * y
+    let term = y
+    let sum = y
+    term = term * y2
+    sum = sum + term / 3.0
+    term = term * y2
+    sum = sum + term / 5.0
+    term = term * y2
+    sum = sum + term / 7.0
+    term = term * y2
+    sum = sum + term / 9.0
+    (k.to_f64() * ln2) + (2.0 * sum)
+}
+
+/// Estimates minutes remaining until the X1C bed cools from `bed_temp_c` down to `target_c`
+/// using Newton's law of cooling (observed decay once >=2 min and >=2C drop, else X1C Textured PEI
+/// closed-chamber prior tau=26.5 min calibrated to 54C->35C in ~27 min).
+pub fn estimate_cooldown_eta_min(
+    bed_temp_c: f64,
+    target_c: f64,
+    chamber_temp_c: f64,
+    start_temp_c: f64,
+    elapsed_ms: u64,
+) -> Option<u64> {
+    if bed_temp_c <= 0.0 {
+        return .None
+    }
+    if bed_temp_c <= target_c {
+        return .Some(0)
+    }
+    let ambient = if chamber_temp_c >= 15.0 && chamber_temp_c <= target_c - 3.0 {
+        chamber_temp_c
+    } else {
+        24.0
+    }
+    let denom = target_c - ambient
+    if denom <= 0.5 {
+        return .Some(1)
+    }
+    let ratio_rem = (bed_temp_c - ambient) / denom
+    if ratio_rem <= 1.0 {
+        return .Some(0)
+    }
+    let ln_rem = ln_pos(ratio_rem)
+    let eta_min: f64 = if elapsed_ms >= 120_000 && start_temp_c - bed_temp_c >= 2.0 {
+        let ratio_obs = (start_temp_c - ambient) / (bed_temp_c - ambient)
+        let ln_obs = ln_pos(ratio_obs)
+        if ln_obs > 0.005 {
+            let elapsed_min = elapsed_ms.to_f64() / 60_000.0
+            elapsed_min * (ln_rem / ln_obs)
+        } else {
+            26.5 * ln_rem
+        }
+    } else {
+        26.5 * ln_rem
+    }
+    let rounded = (eta_min + 0.5).to_u64()
+    .Some(std.num.clamp(rounded, 1, 180))
+}
+
 priv fn safe_removal_temp_for(state: core.PrinterState) -> f64 {
     if state.ams_active_tray >= 0 {
         if core.find_ams_tray(state, state.ams_active_tray.to_u64()) is .Some(t) {
@@ -560,6 +636,11 @@ pub fn merge_report_json(
     }
 
     state.last_updated_ms = now_ms
+    if (state.gcode_state == "RUNNING" || state.gcode_state == "PREPARE") && state.remaining_min > 0 {
+        state.estimated_finish_ms = now_ms + (state.remaining_min * 60_000)
+    } else {
+        state.estimated_finish_ms = 0
+    }
 
     // Emit semantic transition events
     let was_running_like = prev_gcode_state == "RUNNING" || prev_gcode_state == "PREPARE" || prev_gcode_state == "PAUSE"
@@ -567,6 +648,9 @@ pub fn merge_report_json(
 
     if !was_running_like && now_running_like {
         state.cooldown_active = false
+        state.cooldown_started_ms = 0
+        state.cooldown_start_temp_c = 0.0
+        state.cooldown_eta_min = .None
         state.ready_to_remove = false
         state.cooldown_dismissed = false
         let label = if state.subtask_name.is_empty() { state.gcode_file.clone() } else { state.subtask_name.clone() }
@@ -610,18 +694,32 @@ pub fn merge_report_json(
         let target_c = safe_removal_temp_for(state)
         state.cooldown_target_c = target_c
         state.cooldown_dismissed = false
+        let initial_eta: Option<u64> = if state.bed_target_temp <= 0.1 && state.bed_temp > target_c {
+            state.cooldown_active = true
+            state.cooldown_started_ms = now_ms
+            state.cooldown_start_temp_c = state.bed_temp
+            state.ready_to_remove = false
+            let eta = estimate_cooldown_eta_min(state.bed_temp, target_c, state.chamber_temp, state.bed_temp, 0)
+            state.cooldown_eta_min = eta
+            eta
+        } else {
+            .None
+        }
+        let finish_base = if state.subtask_name.is_empty() { "Print finished" } else { "Print finished: ${state.subtask_name}" }
+        let finish_summary = match initial_eta {
+            .Some(m) => "$finish_base (bed ${state.bed_temp}C -> ${target_c}C, ~${m}m cooldown)"
+            .None => finish_base
+        }
         events.push(core.PrintEvent {
             seq: 0
             kind: "print.finished"
             ts_ms: now_ms
-            summary: if state.subtask_name.is_empty() { "Print finished" } else { "Print finished: ${state.subtask_name}" }
+            summary: finish_summary
             payload_json: make_state_payload(state)
         })
-        if state.bed_target_temp <= 0.1 && state.bed_temp > target_c {
-            state.cooldown_active = true
-            state.ready_to_remove = false
-        } else if state.bed_target_temp <= 0.1 && state.bed_temp > 0.0 && state.bed_temp <= target_c {
+        if state.bed_target_temp <= 0.1 && state.bed_temp > 0.0 && state.bed_temp <= target_c {
             state.cooldown_active = false
+            state.cooldown_eta_min = .None
             state.ready_to_remove = true
             events.push(core.PrintEvent {
                 seq: 0
@@ -638,17 +736,31 @@ pub fn merge_report_json(
         if !state.cooldown_active && !state.ready_to_remove && state.bed_temp > state.cooldown_target_c {
             state.cooldown_target_c = safe_removal_temp_for(state)
             state.cooldown_active = true
+            state.cooldown_started_ms = now_ms
+            state.cooldown_start_temp_c = state.bed_temp
         }
-        if state.cooldown_active && state.bed_temp > 0.0 && state.bed_temp <= state.cooldown_target_c {
-            state.cooldown_active = false
-            state.ready_to_remove = true
-            events.push(core.PrintEvent {
-                seq: 0
-                kind: "print.ready_to_remove"
-                ts_ms: now_ms
-                summary: "Bed cooled to ${state.bed_temp}C (<= ${state.cooldown_target_c}C) — safe to remove print"
-                payload_json: make_state_payload(state)
-            })
+        if state.cooldown_active {
+            if state.bed_temp > 0.0 && state.bed_temp <= state.cooldown_target_c {
+                state.cooldown_active = false
+                state.cooldown_eta_min = .None
+                state.ready_to_remove = true
+                events.push(core.PrintEvent {
+                    seq: 0
+                    kind: "print.ready_to_remove"
+                    ts_ms: now_ms
+                    summary: "Bed cooled to ${state.bed_temp}C (<= ${state.cooldown_target_c}C) — safe to remove print"
+                    payload_json: make_state_payload(state)
+                })
+            } else {
+                let elapsed = if now_ms > state.cooldown_started_ms { now_ms - state.cooldown_started_ms } else { 0 }
+                state.cooldown_eta_min = estimate_cooldown_eta_min(
+                    state.bed_temp,
+                    state.cooldown_target_c,
+                    state.chamber_temp,
+                    state.cooldown_start_temp_c,
+                    elapsed,
+                )
+            }
         }
     }
 

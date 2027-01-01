@@ -441,6 +441,40 @@ test "ftps_validates_missing_file_and_redacts_secret" {
     assert(compute_ftps_timeout_ns(500_000_000) == 1_800_000_000_000)
 }
 
+test "cooldown_eta_prior_and_observed_newton_cooling" {
+    // At finish (54C -> 35C, 24C ambient), prior should predict ~25-29 min.
+    let eta0 = estimate_cooldown_eta_min(54.0, 35.0, 24.0, 54.0, 0)
+    assert(eta0 is .Some(m0) && m0 >= 24 && m0 <= 30)
+
+    // After 10 min of cooling (54C -> 44C), observed decay should give ~12-16 min left.
+    let eta1 = estimate_cooldown_eta_min(44.0, 35.0, 24.0, 54.0, 600_000)
+    assert(eta1 is .Some(m1) && m1 >= 10 && m1 <= 20)
+
+    // Already cooled -> 0 min.
+    let eta_done = estimate_cooldown_eta_min(34.5, 35.0, 24.0, 54.0, 1_500_000)
+    assert(eta_done == .Some(0))
+
+    // Live state transition RUNNING -> FINISH should populate cooldown_eta_min & finish summary.
+    let st = core.PrinterState {
+        connected: true
+        gcode_state: "RUNNING"
+        subtask_name: "dragon"
+        bed_temp: 55.0
+        bed_target_temp: 55.0
+        chamber_temp: 26.0
+    }
+    let evs = merge_report_json(
+        mut st,
+        "{\"print\":{\"gcode_state\":\"FINISH\",\"bed_temper\":54.0,\"bed_target_temper\":0.0,\"chamber_temper\":26.0}}",
+        1_000_000,
+    )
+    assert(st.cooldown_active)
+    assert(st.cooldown_eta_min.is_some())
+    assert(evs.len() >= 1)
+    assert(evs[0].kind == "print.finished")
+    assert(evs[0].summary.contains("cooldown"))
+}
+
 test "tls_ffi_compiles_and_reports_empty_host_error" {
     provide { TlsSys, std.sys.Clock.Live } {
         let h: u64 = provide { std.mem.Arena } {

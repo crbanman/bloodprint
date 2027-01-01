@@ -128,6 +128,7 @@ priv struct SliceModelArgs {
     pub printer_profile: Option<str> = .None
     pub process_profile: Option<str> = .None
     pub filament_profile: Option<str> = .None
+    pub filament_profiles: Option<Vec<str>> = .None
     pub layer_height: Option<f64> = .None
     pub infill_pct: Option<u64> = .None
     pub wall_loops: Option<u64> = .None
@@ -145,6 +146,7 @@ priv struct SliceModelArgs {
 priv struct PreparePrintArgs {
     pub job_id: str
     pub ams_slot: Option<u64> = .None
+    pub ams_slots: Option<Vec<i64>> = .None
     pub bed_leveling: Option<bool> = .None
     pub flow_cali: Option<bool> = .None
     pub layer_inspect: Option<bool> = .None
@@ -319,16 +321,16 @@ pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
         )?,
         make_tool(
             "slice_model",
-            "Slice a 3D model (.stl, .3mf, or .step) via OrcaSlicer — or import a pre-sliced .gcode.3mf — save a PrintJob, and return the job JSON, full post-slice ModelInfo (dimensions, first-layer time, effective speed/wall/infill settings, X1C advisories), and preview image.",
-            r#"{"type":"object","properties":{"input_path":{"type":"string","description":"Path to the input .stl, .3mf, .step, or pre-sliced .gcode.3mf file."},"printer_profile":{"type":"string","description":"OrcaSlicer printer profile name."},"process_profile":{"type":"string","description":"OrcaSlicer process profile name (default '0.20mm Standard @BBL X1C')."},"filament_profile":{"type":"string","description":"OrcaSlicer filament profile name (default 'Bambu PLA Basic @BBL X1C')."},"layer_height":{"type":"number","description":"Optional layer height override in mm."},"infill_pct":{"type":"integer","minimum":0,"maximum":100,"description":"Optional sparse infill percentage (e.g. 10-15 for decorative/articulated models)."},"wall_loops":{"type":"integer","minimum":1,"maximum":12,"description":"Optional wall loop count (2 is typical for decorative/articulated models; 3-4 for functional parts)."},"infill_pattern":{"type":"string","description":"Optional sparse infill pattern (e.g. gyroid, cubic, adaptivecubic, lightning, grid)."},"first_layer_height":{"type":"number","description":"Optional first-layer height in mm (X1C 0.4mm standard is 0.20mm)."},"first_layer_speed":{"type":"number","description":"Optional first-layer perimeter speed in mm/s (X1C Textured PEI standard is 50; cautious articulated 25-35)."},"first_layer_infill_speed":{"type":"number","description":"Optional first-layer infill speed in mm/s (X1C Textured PEI standard is 105; cautious articulated 45-60)."},"process_overrides_json":{"type":"string","description":"Optional JSON object string of additional OrcaSlicer process profile overrides (e.g. '{\"top_shell_layers\":\"4\",\"bottom_shell_layers\":\"3\"}')."},"supports":{"type":"boolean","description":"Enable support structures (default false)."},"brim":{"type":"boolean","description":"Enable outer brim (default false)."},"name":{"type":"string","description":"Optional friendly job name."}},"required":["input_path"],"additionalProperties":false}"#,
+            "Slice a 3D model (.stl, .3mf, or .step) via OrcaSlicer — or import a pre-sliced .gcode.3mf — save a PrintJob, and return the job JSON, full post-slice ModelInfo (dimensions, first-layer time, multicolor/flush waste, cost breakdown, effective speed/wall/infill settings, X1C advisories), and preview image.",
+            r#"{"type":"object","properties":{"input_path":{"type":"string","description":"Path to the input .stl, .3mf, .step, or pre-sliced .gcode.3mf file."},"printer_profile":{"type":"string","description":"OrcaSlicer printer profile name."},"process_profile":{"type":"string","description":"OrcaSlicer process profile name (default '0.20mm Standard @BBL X1C')."},"filament_profile":{"type":"string","description":"Single OrcaSlicer filament profile name (default 'Bambu PLA Basic @BBL X1C')."},"filament_profiles":{"type":"array","items":{"type":"string"},"description":"Optional ordered list of OrcaSlicer filament profiles for multi-color/multi-material .3mf slicing (extruder 1, 2, ...)."},"layer_height":{"type":"number","description":"Optional layer height override in mm."},"infill_pct":{"type":"integer","minimum":0,"maximum":100,"description":"Optional sparse infill percentage (e.g. 10-15 for decorative/articulated models)."},"wall_loops":{"type":"integer","minimum":1,"maximum":12,"description":"Optional wall loop count (2 is typical for decorative/articulated models; 3-4 for functional parts)."},"infill_pattern":{"type":"string","description":"Optional sparse infill pattern (e.g. gyroid, cubic, adaptivecubic, lightning, grid)."},"first_layer_height":{"type":"number","description":"Optional first-layer height in mm (X1C 0.4mm standard is 0.20mm)."},"first_layer_speed":{"type":"number","description":"Optional first-layer perimeter speed in mm/s (X1C Textured PEI standard is 50; cautious articulated 25-35)."},"first_layer_infill_speed":{"type":"number","description":"Optional first-layer infill speed in mm/s (X1C Textured PEI standard is 105; cautious articulated 45-60)."},"process_overrides_json":{"type":"string","description":"Optional JSON object string of additional OrcaSlicer process profile overrides (e.g. '{\"top_shell_layers\":\"4\",\"bottom_shell_layers\":\"3\"}')."},"supports":{"type":"boolean","description":"Enable support structures (default false)."},"brim":{"type":"boolean","description":"Enable outer brim (default false)."},"name":{"type":"string","description":"Optional friendly job name."}},"required":["input_path"],"additionalProperties":false}"#,
             false,
             false,
             false,
         )?,
         make_tool(
             "prepare_print",
-            "Step 1 of 2-step print start confirmation. Matches AMS filament, checks build plate safety and approval blockers, mints a single-use confirm_token, and returns PreparePrintSummary JSON (plus plate thumbnail image if available on disk).",
-            r#"{"type":"object","properties":{"job_id":{"type":"string","description":"ID of the sliced print job to prepare."},"ams_slot":{"type":"integer","minimum":0,"maximum":254,"description":"Optional preferred AMS slot index (0-15) or 254 for external spool."},"bed_leveling":{"type":"boolean","default":true,"description":"Enable automatic bed leveling before printing."},"flow_cali":{"type":"boolean","default":true,"description":"Enable Micro LiDAR flow dynamics calibration (default true)."},"layer_inspect":{"type":"boolean","default":true,"description":"Enable Micro LiDAR first-layer inspection (default true)."},"timelapse":{"type":"boolean","default":false,"description":"Enable timelapse recording."}},"required":["job_id"],"additionalProperties":false}"#,
+            "Step 1 of 2-step print start confirmation. Matches single or multi-color AMS filaments (with spool-margin checks and cost/waste summary), checks build plate safety and approval blockers, mints a single-use confirm_token, and returns PreparePrintSummary JSON (plus plate thumbnail image).",
+            r#"{"type":"object","properties":{"job_id":{"type":"string","description":"ID of the sliced print job to prepare."},"ams_slot":{"type":"integer","minimum":0,"maximum":254,"description":"Optional single preferred AMS slot index (0-15) or 254 for external spool."},"ams_slots":{"type":"array","items":{"type":"integer","minimum":-1,"maximum":254},"description":"Optional per-extruder AMS slot mapping for multicolor prints (e.g. [0, 3] maps extruder 1->slot 0, extruder 2->slot 3; use -1 to auto-match an extruder)."},"bed_leveling":{"type":"boolean","default":true,"description":"Enable automatic bed leveling before printing."},"flow_cali":{"type":"boolean","default":true,"description":"Enable Micro LiDAR flow dynamics calibration (default true)."},"layer_inspect":{"type":"boolean","default":true,"description":"Enable Micro LiDAR first-layer inspection (default true)."},"timelapse":{"type":"boolean","default":false,"description":"Enable timelapse recording."}},"required":["job_id"],"additionalProperties":false}"#,
             false,
             false,
             false,
@@ -798,6 +800,7 @@ priv fn handle_tool_slice_model(
             .Some(v) => if v.trim().is_empty() { defaults.filament_profile } else { v.trim() }
             .None => defaults.filament_profile
         },
+        filament_profiles: args.filament_profiles ?? [],
         layer_height: args.layer_height,
         infill_pct: args.infill_pct,
         wall_loops: args.wall_loops,
@@ -861,6 +864,13 @@ priv fn handle_tool_slice_model(
         estimated_time_sec: res.estimated_time_sec
         filament_grams: res.filament_grams
         filament_type: res.filament_type.clone()
+        filaments: res.filaments.clone()
+        filament_changes: res.filament_changes
+        flush_waste_grams: res.flush_waste_grams
+        prime_tower_grams: res.prime_tower_grams
+        estimated_cost: res.estimated_cost
+        estimated_power_cost: res.estimated_power_cost
+        total_estimated_cost: res.total_estimated_cost
         confirm_token: ""
         bed_leveling: true
         flow_cali: true
@@ -923,12 +933,14 @@ priv fn handle_tool_prepare_print(
     let layer_inspect = args.layer_inspect ?? true
     let timelapse = args.timelapse ?? false
 
-    let summary = server.prepare_job_with_inspect(
+    let ams_slots = args.ams_slots ?? []
+    let summary = server.prepare_job_full(
         cfg,
         st,
         hub,
         job_id,
         args.ams_slot,
+        ams_slots.view_of(),
         bed_leveling,
         flow_cali,
         layer_inspect,

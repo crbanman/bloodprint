@@ -256,7 +256,8 @@ function render() {
       ready ? 'Ready to remove' : p.gcode_state === 'FAILED' ? 'Print failed' :
       p.gcode_state === 'UNKNOWN' ? 'Waiting for printer' : 'Printer idle';
     const note = !online ? 'Check connection settings' :
-      cooling ? 'Wait for the bed to cool to ' + p.cooldown_target_c + '°C before removal' :
+      cooling ? 'Wait for the bed to cool to ' + p.cooldown_target_c + '°C before removal' +
+        (p.cooldown_eta_min != null ? ' (~' + p.cooldown_eta_min + 'm left)' : '') :
       ready ? 'Remove print and mark plate clear' : safety.plate_clear ? 'Build plate marked clear' : 'Build plate not marked clear';
     const stage = byId('stage');
     if (stage.textContent !== note) stage.replaceChildren(button(note, () => openPanel(online ? 'controls' : 'settings'), 'link'));

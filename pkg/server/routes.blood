@@ -133,10 +133,11 @@ priv struct SliceRequest {
     pub options: core.SliceOptions = core.SliceOptions {}
 }
 
-@derive(std.Json, Copy)
+@derive(std.Json)
 priv struct PrepareJobRequest {
     pub preferred_slot: Option<u64> = .None
     pub ams_slot: Option<u64> = .None
+    pub ams_slots: Vec<i64> = []
     pub bed_leveling: bool = true
     pub flow_cali: bool = true
     pub layer_inspect: bool = true
@@ -671,6 +672,13 @@ priv fn handle_slice(
         estimated_time_sec: res.estimated_time_sec
         filament_grams: res.filament_grams
         filament_type: res.filament_type.clone()
+        filaments: res.filaments.clone()
+        filament_changes: res.filament_changes
+        flush_waste_grams: res.flush_waste_grams
+        prime_tower_grams: res.prime_tower_grams
+        estimated_cost: res.estimated_cost
+        estimated_power_cost: res.estimated_power_cost
+        total_estimated_cost: res.total_estimated_cost
         confirm_token: ""
         bed_leveling: true
         flow_cali: true
@@ -1154,12 +1162,13 @@ pub fn handle_api_request_with_bridge(
             }
             try {
                 let chosen_slot = if body.ams_slot.is_some() { body.ams_slot } else { body.preferred_slot }
-                let summary = prepare_job_with_inspect(
+                let summary = prepare_job_full(
                     cfg,
                     st,
                     hub,
                     id,
                     chosen_slot,
+                    body.ams_slots.view_of(),
                     body.bed_leveling,
                     body.flow_cali,
                     body.layer_inspect,

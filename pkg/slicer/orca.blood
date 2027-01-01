@@ -531,7 +531,22 @@ pub fn slice_model(
     } else {
         find_profile_json(cfg.slicer_datadir, "process", opts.process_profile)
     }
-    let filament_json = find_profile_json(cfg.slicer_datadir, "filament", opts.filament_profile)
+    let filament_jsons: Vec<str> = []
+    if !opts.filament_profiles.is_empty() {
+        for fp_name in opts.filament_profiles {
+            let trimmed = fp_name.trim()
+            if !trimmed.is_empty() {
+                if find_profile_json(cfg.slicer_datadir, "filament", trimmed) is .Some(found_fp) {
+                    filament_jsons.push(found_fp)
+                }
+            }
+        }
+    }
+    if filament_jsons.is_empty() {
+        if find_profile_json(cfg.slicer_datadir, "filament", opts.filament_profile) is .Some(found_fp) {
+            filament_jsons.push(found_fp)
+        }
+    }
 
     let cmd = if cfg.slicer_mode == "docker" {
         let abs_input_dir = std.path.parent(abs_input) catch { NotFound {} => abs_work.clone() }
@@ -563,9 +578,13 @@ pub fn slice_model(
             args.push("--load-settings")
             args.push(std.text.join(settings_parts, ";"))
         }
-        if filament_json is .Some(fp) {
+        if !filament_jsons.is_empty() {
+            let c_fils: Vec<str> = []
+            for fp in filament_jsons {
+                c_fils.push(container_profile_path(abs_datadir, fp))
+            }
             args.push("--load-filaments")
-            args.push(container_profile_path(abs_datadir, fp))
+            args.push(std.text.join(c_fils, ";"))
         }
 
         args.push("--arrange")
@@ -601,9 +620,13 @@ pub fn slice_model(
             args.push("--load-settings")
             args.push(std.text.join(settings_parts, ";"))
         }
-        if filament_json is .Some(fp) {
+        if !filament_jsons.is_empty() {
+            let n_fils: Vec<str> = []
+            for fp in filament_jsons {
+                n_fils.push(std.sys.Fs.resolve(fp) catch { std.sys.IoError { .. } => fp.clone() })
+            }
             args.push("--load-filaments")
-            args.push(std.sys.Fs.resolve(fp) catch { std.sys.IoError { .. } => fp })
+            args.push(std.text.join(n_fils, ";"))
         }
 
         args.push("--arrange")

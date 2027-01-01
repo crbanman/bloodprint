@@ -10,6 +10,12 @@ priv struct ParsedMeta {
     max_z_mm: f64 = 0.0
     filament_type: str = ""
     supports_used: bool = false
+    filament_changes: u64 = 0
+    model_grams: f64 = 0.0
+    support_grams: f64 = 0.0
+    prime_tower_grams: f64 = 0.0
+    flush_waste_grams: f64 = 0.0
+    filaments: Vec<core.FilamentUsage> = []
     settings: SliceSettingsSummary = SliceSettingsSummary {}
 }
 
@@ -165,6 +171,11 @@ priv fn parse_slice_info_xml(xml: str, mut meta: ParsedMeta) {
                 if g > 0.0 {
                     meta.filament_grams += g
                 }
+            } else if key == "first_layer_time" && meta.first_layer_time_sec == 0 {
+                let sec_f = std.num.parse_f64(vtrim) catch { std.Malformed { .. } => 0.0 }
+                if sec_f > 0.0 {
+                    meta.first_layer_time_sec = (sec_f + 0.5).to_u64()
+                }
             } else if key == "layer_count" || key == "total_layer_number" {
                 let layers = std.num.parse_u64(vtrim) catch {
                     std.Malformed { .. } => 0
@@ -175,25 +186,209 @@ priv fn parse_slice_info_xml(xml: str, mut meta: ParsedMeta) {
                 }
             }
         } else if trimmed.starts_with("filament ") || trimmed.starts_with("filament\t") {
-            if meta.filament_type.is_empty() {
-                if extract_xml_attr(trimmed, "type") is .Some(ft) {
-                    let ftrim = ft.trim()
-                    if !ftrim.is_empty() {
-                        meta.filament_type = ftrim
-                    }
+            let ext_id: u64 = match extract_xml_attr(trimmed, "id") {
+                .Some(id_s) => std.num.parse_u64(id_s.trim()) catch {
+                    std.Malformed { .. } => meta.filaments.len() + 1
+                    std.Overflow { .. } => meta.filaments.len() + 1
                 }
+                .None => meta.filaments.len() + 1
             }
-            if extract_xml_attr(trimmed, "used_g") is .Some(ug) {
-                let g = std.num.parse_f64(ug.trim()) catch { std.Malformed { .. } => 0.0 }
-                if g > 0.0 {
-                    used_g_fallback += g
-                }
+            let ftype = match extract_xml_attr(trimmed, "type") {
+                .Some(ft) => ft.trim()
+                .None => ""
+            }
+            if meta.filament_type.is_empty() && !ftype.is_empty() {
+                meta.filament_type = ftype.clone()
+            }
+            let color_hex = match extract_xml_attr(trimmed, "color") {
+                .Some(c) => c.trim()
+                .None => ""
+            }
+            let used_g: f64 = match extract_xml_attr(trimmed, "used_g") {
+                .Some(ug) => std.num.parse_f64(ug.trim()) catch { std.Malformed { .. } => 0.0 }
+                .None => 0.0
+            }
+            let used_m: f64 = match extract_xml_attr(trimmed, "used_m") {
+                .Some(um) => std.num.parse_f64(um.trim()) catch { std.Malformed { .. } => 0.0 }
+                .None => 0.0
+            }
+            if used_g > 0.0 {
+                used_g_fallback += used_g
+            }
+            if used_g > 0.0 || used_m > 0.0 || !ftype.is_empty() {
+                meta.filaments.push(core.FilamentUsage {
+                    extruder_id: if ext_id == 0 { 1 } else { ext_id }
+                    filament_type: if ftype.is_empty() { "PLA" } else { ftype }
+                    color_hex: color_hex
+                    weight_grams: core.round2(used_g)
+                    model_grams: core.round2(used_g)
+                    length_meters: core.round2(used_m)
+                })
             }
         }
     }
     if meta.filament_grams <= 0.0 && used_g_fallback > 0.0 {
         meta.filament_grams = used_g_fallback
     }
+}
+
+priv fn stat_num_f64(obj: view std.json.Value, key: str) -> f64 {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_f64() is .Some(f) {
+            return f
+        }
+        if v.as_u64() is .Some(u) {
+            return u.to_f64()
+        }
+    }
+    0.0
+}
+
+priv fn stat_nested_weight(obj: view std.json.Value, key: str) -> f64 {
+    if obj.get_view(key) is .Some(sub) {
+        return stat_num_f64(sub, "weight")
+    }
+    0.0
+}
+
+/// Parses OrcaSlicer's `Metadata/plate_1.statistics.json` for exact per-extruder model, support,
+/// prime tower, flush/poop waste weights, filament change counts, and cost.
+priv fn parse_plate_statistics_json(raw_json: str, mut meta: ParsedMeta) {
+    let root = std.json.Value.parse(raw_json) catch {
+        std.json.Bad { .. } => return
+    }
+    let .Some(summary) = root.get_view("summary") else {
+        return
+    }
+    let changes = stat_num_f64(summary, "filament_changes").to_u64()
+    if changes > 0 {
+        meta.filament_changes = changes
+    }
+    let total_cost = stat_num_f64(summary, "filament_cost")
+    if total_cost > 0.0 && meta.estimated_cost <= 0.0 {
+        meta.estimated_cost = core.round2(total_cost)
+    }
+    let total_w = stat_num_f64(summary, "weight")
+    if total_w > 0.0 && meta.filament_grams <= 0.0 {
+        meta.filament_grams = core.round2(total_w)
+    }
+    let total_t = stat_num_f64(summary, "time")
+    if total_t > 0.0 && meta.estimated_time_sec == 0 {
+        meta.estimated_time_sec = (total_t + 0.5).to_u64()
+    }
+    let layers = stat_num_f64(summary, "layer_count").to_u64()
+    if layers > 0 && meta.layer_count == 0 {
+        meta.layer_count = layers
+    }
+
+    let .Some(fils_val) = summary.get_view("filaments") else {
+        return
+    }
+    if fils_val is std.json.Value.List { items } {
+        let sum_model: f64 = 0.0
+        let sum_support: f64 = 0.0
+        let sum_tower: f64 = 0.0
+        let sum_flush: f64 = 0.0
+        let n_items = items.len()
+        for ii in 0..n_items {
+            let item = items[ii]
+            let ext_id = stat_num_f64(item, "id").to_u64()
+            let id = if ext_id == 0 { 1 } else { ext_id }
+            let w = stat_num_f64(item, "weight")
+            let len_mm = stat_num_f64(item, "length")
+            let cost = stat_num_f64(item, "cost")
+            let model_w = stat_nested_weight(item, "model")
+            let support_w = stat_nested_weight(item, "support")
+            let tower_w = stat_nested_weight(item, "prime_tower")
+            let flush_w = stat_nested_weight(item, "flush")
+
+            sum_model += model_w
+            sum_support += support_w
+            sum_tower += tower_w
+            sum_flush += flush_w
+
+            let merged = false
+            for idx in 0..meta.filaments.len() {
+                if meta.filaments[idx].extruder_id == id {
+                    if w > 0.0 { meta.filaments[idx].weight_grams = core.round2(w) }
+                    meta.filaments[idx].model_grams = core.round2(model_w)
+                    meta.filaments[idx].support_grams = core.round2(support_w)
+                    meta.filaments[idx].prime_tower_grams = core.round2(tower_w)
+                    meta.filaments[idx].flush_grams = core.round2(flush_w)
+                    if len_mm > 0.0 { meta.filaments[idx].length_meters = core.round2(len_mm / 1000.0) }
+                    if cost > 0.0 { meta.filaments[idx].cost = core.round2(cost) }
+                    merged = true
+                    break
+                }
+            }
+            if !merged && w > 0.0 {
+                meta.filaments.push(core.FilamentUsage {
+                    extruder_id: id
+                    filament_type: if meta.filament_type.is_empty() { "PLA" } else { meta.filament_type.clone() }
+                    color_hex: ""
+                    weight_grams: core.round2(w)
+                    model_grams: core.round2(model_w)
+                    support_grams: core.round2(support_w)
+                    prime_tower_grams: core.round2(tower_w)
+                    flush_grams: core.round2(flush_w)
+                    length_meters: core.round2(len_mm / 1000.0)
+                    cost: core.round2(cost)
+                })
+            }
+        }
+        meta.model_grams = core.round2(sum_model)
+        meta.support_grams = core.round2(sum_support)
+        meta.prime_tower_grams = core.round2(sum_tower)
+        meta.flush_waste_grams = core.round2(sum_flush)
+        if sum_support > 0.0 {
+            meta.supports_used = true
+        }
+    }
+}
+
+priv fn finalize_meta_costs_and_filaments(mut meta: ParsedMeta) -> (f64, f64, f64, f64) {
+    let default_mat = if meta.filament_type.is_empty() { "PLA" } else { meta.filament_type.clone() }
+    if meta.filaments.is_empty() && meta.filament_grams > 0.0 {
+        let fallback_cost = if meta.estimated_cost > 0.0 {
+            meta.estimated_cost
+        } else {
+            core.round2((meta.filament_grams / 1000.0) * core.default_filament_cost_per_kg(default_mat))
+        }
+        meta.filaments.push(core.FilamentUsage {
+            extruder_id: 1
+            filament_type: default_mat.clone()
+            color_hex: ""
+            weight_grams: core.round2(meta.filament_grams)
+            model_grams: core.round2(meta.filament_grams)
+            length_meters: core.round2(meta.filament_meters)
+            cost: fallback_cost
+        })
+    } else {
+        for idx in 0..meta.filaments.len() {
+            if meta.filaments[idx].cost <= 0.0 && meta.filaments[idx].weight_grams > 0.0 {
+                let rate = core.default_filament_cost_per_kg(meta.filaments[idx].filament_type)
+                meta.filaments[idx].cost = core.round2((meta.filaments[idx].weight_grams / 1000.0) * rate)
+            }
+        }
+    }
+    if meta.model_grams <= 0.0 && meta.filament_grams > 0.0 {
+        let waste = meta.prime_tower_grams + meta.flush_waste_grams + meta.support_grams
+        meta.model_grams = core.round2(std.num.max(0.0, meta.filament_grams - waste))
+    }
+
+    let fil_cost: f64 = if meta.estimated_cost > 0.0 {
+        core.round2(meta.estimated_cost)
+    } else {
+        let total: f64 = 0.0
+        for f in meta.filaments {
+            total += f.cost
+        }
+        core.round2(total)
+    }
+    let power_kwh = core.estimate_power_kwh(meta.estimated_time_sec)
+    let power_cost = core.estimate_power_cost(meta.estimated_time_sec, 0.15)
+    let total_cost = core.round2(fil_cost + power_cost)
+    (fil_cost, power_kwh, power_cost, total_cost)
 }
 
 priv fn parse_csv_f64_sum(raw: str) -> f64 {
@@ -422,6 +617,7 @@ pub fn inspect_3mf(
 
     let thumb_entry = ""
     let gcode_entry = ""
+    let stats_entry = ""
     let has_slice_info = false
     let gcode_plates: u64 = 0
 
@@ -430,6 +626,9 @@ pub fn inspect_3mf(
         let lower = std.text.ascii_lower_str(ep)
         if ep == "Metadata/slice_info.config" {
             has_slice_info = true
+        }
+        if ep == "Metadata/plate_1.statistics.json" || (stats_entry.is_empty() && ep.starts_with("Metadata/plate_") && lower.ends_with(".statistics.json")) {
+            stats_entry = ep.clone()
         }
         if ep == "Metadata/plate_1.png" {
             thumb_entry = ep.clone()
@@ -480,6 +679,14 @@ pub fn inspect_3mf(
         }
     }
 
+    if !stats_entry.is_empty() {
+        let st_res = try archive.bytes(stats_entry, opts)
+        if st_res is .Ok(st_bytes) && !st_bytes.is_empty() {
+            let st_json = std.text.from_utf8_lossy(st_bytes.view_of())
+            parse_plate_statistics_json(st_json, mut meta)
+        }
+    }
+
     let gcode_full_text = ""
     if !gcode_entry.is_empty() {
         let gcode_res = try archive.bytes(gcode_entry, opts)
@@ -516,9 +723,10 @@ pub fn inspect_3mf(
     let filament_type = if meta.filament_type.is_empty() {
         "PLA"
     } else {
-        meta.filament_type
+        meta.filament_type.clone()
     }
     let plate_count = if gcode_plates > 0 { gcode_plates } else { 1 }
+    let (fil_cost, _power_kwh, power_cost, total_cost) = finalize_meta_costs_and_filaments(mut meta)
 
     core.SliceResult {
         id: stem
@@ -526,10 +734,17 @@ pub fn inspect_3mf(
         output_3mf_path: path.clone()
         thumbnail_path: thumbnail_path
         estimated_time_sec: meta.estimated_time_sec
-        filament_grams: meta.filament_grams
+        filament_grams: core.round2(meta.filament_grams)
         layer_count: meta.layer_count
         filament_type: filament_type
         plate_count: plate_count
+        filaments: meta.filaments
+        filament_changes: meta.filament_changes
+        flush_waste_grams: meta.flush_waste_grams
+        prime_tower_grams: meta.prime_tower_grams
+        estimated_cost: fil_cost
+        estimated_power_cost: power_cost
+        total_estimated_cost: total_cost
     }
 }
 
@@ -579,7 +794,17 @@ pub struct ModelInfo {
     pub filament_type: str = "PLA"
     pub filament_grams: f64 = 0.0
     pub filament_meters: f64 = 0.0
+    pub model_grams: f64 = 0.0
+    pub support_grams: f64 = 0.0
+    pub prime_tower_grams: f64 = 0.0
+    pub flush_waste_grams: f64 = 0.0
+    pub waste_pct: f64 = 0.0
+    pub filament_changes: u64 = 0
+    pub filaments: Vec<core.FilamentUsage> = []
     pub estimated_cost: f64 = 0.0
+    pub estimated_power_kwh: f64 = 0.0
+    pub estimated_power_cost: f64 = 0.0
+    pub total_estimated_cost: f64 = 0.0
     pub estimated_time_sec: u64 = 0
     pub first_layer_time_sec: u64 = 0
     pub settings: SliceSettingsSummary = SliceSettingsSummary {}
@@ -587,7 +812,7 @@ pub struct ModelInfo {
 }
 
 /// Evaluates X1C-specific sanity advisories from parsed slice metrics and effective settings so
-/// agents catch slow first layers, heavy filament usage, or bed exclusion overlap before printing.
+/// agents catch slow first layers, heavy filament usage, multicolor waste, or bed exclusion overlap.
 pub fn build_x1c_advisories(info: ModelInfo, has_bounds: bool) -> Vec<str> {
     let notes: Vec<str> = []
     let s = info.settings
@@ -608,6 +833,12 @@ pub fn build_x1c_advisories(info: ModelInfo, has_bounds: bool) -> Vec<str> {
             "High filament usage (${info.filament_grams}g): review wall_loops=${s.wall_loops}, top_shell_layers=${s.top_shell_layers}, infill=${s.infill_density} ${s.infill_pattern} — decorative/articulated models usually only need 2 walls, 3-4 top layers, and 10-15% gyroid or lightning infill.",
         )
     }
+    let purge_g = core.round2(info.flush_waste_grams + info.prime_tower_grams)
+    if info.filament_changes > 50 || info.waste_pct >= 25.0 {
+        notes.push(
+            "High multicolor purge waste (${purge_g}g = ${info.waste_pct}% of total across ${info.filament_changes} filament swaps): check if painting fewer vertical layers or printing multi-part saves filament and time.",
+        )
+    }
     if info.estimated_time_sec >= 28_800 {
         let hrs = info.estimated_time_sec / 3600
         notes.push("Long print (~${hrs}h+): confirm duration with the user or check if lighter settings / 0.20mm Standard save hours.")
@@ -624,7 +855,7 @@ pub fn build_x1c_advisories(info: ModelInfo, has_bounds: bool) -> Vec<str> {
 }
 
 /// Parses bounding dimensions (mm), layer count, supports usage, effective settings, first-layer
-/// time, and X1C advisories from a `.gcode.3mf`.
+/// time, multicolor/waste stats, cost breakdown, and X1C advisories from a `.gcode.3mf`.
 pub fn inspect_model_info(
     path: str,
 ) -> ModelInfo needs { std.sys.Fs } fails { SlicerError } {
@@ -637,6 +868,7 @@ pub fn inspect_model_info(
     }
 
     let gcode_entry = ""
+    let stats_entry = ""
     let has_slice_info = false
     let gcode_plates: u64 = 0
     for entry in archive.entries() {
@@ -644,6 +876,9 @@ pub fn inspect_model_info(
         let lower = std.text.ascii_lower_str(ep)
         if ep == "Metadata/slice_info.config" {
             has_slice_info = true
+        }
+        if ep == "Metadata/plate_1.statistics.json" || (stats_entry.is_empty() && ep.starts_with("Metadata/plate_") && lower.ends_with(".statistics.json")) {
+            stats_entry = ep.clone()
         }
         if ep.starts_with("Metadata/plate_") && lower.ends_with(".gcode") {
             gcode_plates += 1
@@ -661,6 +896,17 @@ pub fn inspect_model_info(
             let xml = std.text.from_utf8_lossy(info_bytes.view_of())
             parse_slice_info_xml(xml, mut meta)
             if xml.contains("key=\"support_used\" value=\"true\"") {
+                supports_used = true
+            }
+        }
+    }
+
+    if !stats_entry.is_empty() {
+        let st_res = try archive.bytes(stats_entry, opts)
+        if st_res is .Ok(st_bytes) && !st_bytes.is_empty() {
+            let st_json = std.text.from_utf8_lossy(st_bytes.view_of())
+            parse_plate_statistics_json(st_json, mut meta)
+            if meta.supports_used {
                 supports_used = true
             }
         }
@@ -702,21 +948,39 @@ pub fn inspect_model_info(
         }
     }
 
+    let (fil_cost, power_kwh, power_cost, total_cost) = finalize_meta_costs_and_filaments(mut meta)
+    let waste_g = meta.flush_waste_grams + meta.prime_tower_grams
+    let waste_pct = if meta.filament_grams > 0.0 && waste_g > 0.0 {
+        core.round2((waste_g / meta.filament_grams) * 100.0)
+    } else {
+        0.0
+    }
+
     let info = ModelInfo {
-        size_x_mm: size_x
-        size_y_mm: size_y
-        size_z_mm: size_z
-        min_x_mm: min_x
-        max_x_mm: max_x
-        min_y_mm: min_y
-        max_y_mm: max_y
+        size_x_mm: core.round2(size_x)
+        size_y_mm: core.round2(size_y)
+        size_z_mm: core.round2(size_z)
+        min_x_mm: core.round2(min_x)
+        max_x_mm: core.round2(max_x)
+        min_y_mm: core.round2(min_y)
+        max_y_mm: core.round2(max_y)
         layer_count: meta.layer_count
         plate_count: if gcode_plates > 0 { gcode_plates } else { 1 }
         supports_used: supports_used
         filament_type: if meta.filament_type.is_empty() { "PLA" } else { meta.filament_type }
-        filament_grams: meta.filament_grams
-        filament_meters: meta.filament_meters
-        estimated_cost: meta.estimated_cost
+        filament_grams: core.round2(meta.filament_grams)
+        filament_meters: core.round2(meta.filament_meters)
+        model_grams: meta.model_grams
+        support_grams: meta.support_grams
+        prime_tower_grams: meta.prime_tower_grams
+        flush_waste_grams: meta.flush_waste_grams
+        waste_pct: waste_pct
+        filament_changes: meta.filament_changes
+        filaments: meta.filaments
+        estimated_cost: fil_cost
+        estimated_power_kwh: power_kwh
+        estimated_power_cost: power_cost
+        total_estimated_cost: total_cost
         estimated_time_sec: meta.estimated_time_sec
         first_layer_time_sec: meta.first_layer_time_sec
         settings: meta.settings

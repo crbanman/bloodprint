@@ -97,8 +97,12 @@ pub struct PrinterState {
     pub hms_alerts: Vec<HmsAlert> = []
     pub cooldown_active: bool = false
     pub cooldown_target_c: f64 = 35.0
+    pub cooldown_started_ms: u64 = 0
+    pub cooldown_start_temp_c: f64 = 0.0
+    pub cooldown_eta_min: Option<u64> = .None
     pub ready_to_remove: bool = false
     pub cooldown_dismissed: bool = false
+    pub estimated_finish_ms: u64 = 0
     pub last_updated_ms: u64 = 0
 }
 
@@ -111,10 +115,84 @@ pub struct SafetyState {
 }
 
 @derive(std.Json)
+pub struct FilamentUsage {
+    pub extruder_id: u64 = 1
+    pub filament_type: str = "PLA"
+    pub color_hex: str = ""
+    pub weight_grams: f64 = 0.0
+    pub model_grams: f64 = 0.0
+    pub support_grams: f64 = 0.0
+    pub prime_tower_grams: f64 = 0.0
+    pub flush_grams: f64 = 0.0
+    pub length_meters: f64 = 0.0
+    pub cost: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct AmsSlotAssignment {
+    pub extruder_id: u64 = 1
+    pub required_type: str = "PLA"
+    pub required_color_hex: str = ""
+    pub required_grams: f64 = 0.0
+    pub assigned_slot: i64 = -1
+    pub assigned_type: str = ""
+    pub assigned_color_hex: str = ""
+    pub tray_remain_pct: i64 = -1
+    pub spool_usage_pct: f64 = 0.0
+    pub matched: bool = false
+}
+
+/// Rounds `v` to 2 decimal places (currency / grams display).
+pub fn round2(v: f64) -> f64 {
+    if v <= 0.0 {
+        return 0.0
+    }
+    ((v * 100.0 + 0.5).to_u64()).to_f64() / 100.0
+}
+
+/// Default filament price per kg (USD) used when OrcaSlicer profile cost is 0.
+pub fn default_filament_cost_per_kg(filament_type: str) -> f64 {
+    let m = std.text.ascii_lower_str(filament_type.trim())
+    if m.contains("tpu") {
+        32.0
+    } else if m.contains("pa") || m.contains("nylon") || m.contains("cf") {
+        45.0
+    } else if m.contains("pc") {
+        35.0
+    } else if m.contains("abs") || m.contains("asa") {
+        24.0
+    } else if m.contains("petg") {
+        22.0
+    } else {
+        20.0
+    }
+}
+
+/// Estimates X1C electricity consumption in kWh (~0.045 kWh initial heatup + ~0.12 kW average print draw).
+pub fn estimate_power_kwh(estimated_time_sec: u64) -> f64 {
+    if estimated_time_sec == 0 {
+        return 0.0
+    }
+    let hours = estimated_time_sec.to_f64() / 3600.0
+    round2(0.045 + hours * 0.12)
+}
+
+/// Estimates X1C electricity cost (USD) at `kwh_rate` (default $0.15/kWh).
+pub fn estimate_power_cost(estimated_time_sec: u64, kwh_rate: f64) -> f64 {
+    if estimated_time_sec == 0 || kwh_rate <= 0.0 {
+        return 0.0
+    }
+    let hours = estimated_time_sec.to_f64() / 3600.0
+    let kwh = 0.045 + hours * 0.12
+    round2(kwh * kwh_rate)
+}
+
+@derive(std.Json)
 pub struct SliceOptions {
     pub printer_profile: str = "Bambu Lab X1 Carbon 0.4 nozzle"
     pub process_profile: str = "0.20mm Standard @BBL X1C"
     pub filament_profile: str = "Bambu PLA Basic @BBL X1C"
+    pub filament_profiles: Vec<str> = []
     pub layer_height: Option<f64> = .None
     pub infill_pct: Option<u64> = .None
     pub wall_loops: Option<u64> = .None
@@ -139,6 +217,13 @@ pub struct SliceResult {
     pub layer_count: u64 = 0
     pub filament_type: str = "PLA"
     pub plate_count: u64 = 1
+    pub filaments: Vec<FilamentUsage> = []
+    pub filament_changes: u64 = 0
+    pub flush_waste_grams: f64 = 0.0
+    pub prime_tower_grams: f64 = 0.0
+    pub estimated_cost: f64 = 0.0
+    pub estimated_power_cost: f64 = 0.0
+    pub total_estimated_cost: f64 = 0.0
 }
 
 @derive(std.Json)
@@ -154,6 +239,13 @@ pub struct PrintJob {
     pub estimated_time_sec: u64 = 0
     pub filament_grams: f64 = 0.0
     pub filament_type: str = "PLA"
+    pub filaments: Vec<FilamentUsage> = []
+    pub filament_changes: u64 = 0
+    pub flush_waste_grams: f64 = 0.0
+    pub prime_tower_grams: f64 = 0.0
+    pub estimated_cost: f64 = 0.0
+    pub estimated_power_cost: f64 = 0.0
+    pub total_estimated_cost: f64 = 0.0
     pub confirm_token: str = ""
     pub bed_leveling: bool = true
     pub flow_cali: bool = true
@@ -194,6 +286,13 @@ pub struct PreparePrintSummary {
     pub ams_mapping: Vec<i64> = []
     pub ams_match_ok: bool = false
     pub ams_warnings: Vec<str> = []
+    pub slot_assignments: Vec<AmsSlotAssignment> = []
+    pub filament_changes: u64 = 0
+    pub flush_waste_grams: f64 = 0.0
+    pub prime_tower_grams: f64 = 0.0
+    pub estimated_filament_cost: f64 = 0.0
+    pub estimated_power_cost: f64 = 0.0
+    pub total_estimated_cost: f64 = 0.0
     pub plate_clear: bool = false
     pub require_manual_approval: bool = false
     pub thumbnail_url: str = ""

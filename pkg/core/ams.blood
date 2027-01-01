@@ -4,6 +4,251 @@ pub struct AmsMatchResult {
     pub ams_mapping: Vec<i64>
     pub matched: bool
     pub warnings: Vec<str>
+    pub slot_assignments: Vec<AmsSlotAssignment> = []
+}
+
+fn hex_val(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u64())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10).to_u64())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10).to_u64())
+    } else {
+        .None
+    }
+}
+
+fn parse_rgb_hex(raw: str) -> Option<(i64, i64, i64)> {
+    let s = raw.trim()
+    let clean = if s.starts_with("#") { s[1..s.len()].clone() } else { s }
+    if clean.len() < 6 {
+        return .None
+    }
+    let .Some(r1) = hex_val(clean.byte(0)) else { return .None }
+    let .Some(r2) = hex_val(clean.byte(1)) else { return .None }
+    let .Some(g1) = hex_val(clean.byte(2)) else { return .None }
+    let .Some(g2) = hex_val(clean.byte(3)) else { return .None }
+    let .Some(b1) = hex_val(clean.byte(4)) else { return .None }
+    let .Some(b2) = hex_val(clean.byte(5)) else { return .None }
+    .Some((((r1 << 4) | r2).to_i64(), ((g1 << 4) | g2).to_i64(), ((b1 << 4) | b2).to_i64()))
+}
+
+fn abs_i64(v: i64) -> i64 {
+    if v < 0 { -v } else { v }
+}
+
+/// Manhattan RGB distance between two hex colors (0 = exact match, 765 = opposite, 9999 = unparseable).
+pub fn hex_color_distance(a: str, b: str) -> i64 {
+    let .Some((ra, ga, ba)) = parse_rgb_hex(a) else { return 9999 }
+    let .Some((rb, gb, bb)) = parse_rgb_hex(b) else { return 9999 }
+    abs_i64(ra - rb) + abs_i64(ga - gb) + abs_i64(ba - bb)
+}
+
+fn material_matches(want_raw: str, have_raw: str) -> bool {
+    let want = ascii_upper(want_raw.trim())
+    let have = ascii_upper(have_raw.trim())
+    want.is_empty() || have.is_empty() || have.contains(want) || want.contains(have)
+}
+
+fn append_spool_margin_warning(
+    slot_label: str,
+    tray: AmsTray,
+    required_grams: f64,
+    mut warnings: Vec<str>,
+) {
+    if tray.remain_pct >= 0 {
+        let est_remain_g = (tray.remain_pct * 10).to_f64()
+        if required_grams > 0.0 && required_grams > est_remain_g {
+            warnings.push("$slot_label needs ~${round2(required_grams)}g but spool reports only ~${tray.remain_pct}% (~${est_remain_g}g)")
+        } else if required_grams > 0.0 && required_grams > est_remain_g * 0.85 {
+            warnings.push("$slot_label is tight on filament: needs ~${round2(required_grams)}g vs ~${tray.remain_pct}% (~${est_remain_g}g) remaining")
+        } else if tray.remain_pct < 10 {
+            warnings.push("$slot_label is low on filament (${tray.remain_pct}%)")
+        }
+    }
+}
+
+/// Matches one or more sliced extruders (`filaments`) against loaded AMS trays, honoring any
+/// explicit `preferred_slots` (indexed by `extruder_id - 1`; `-1` means auto-select).
+/// Auto-selection prefers matching material + closest RGB color, then highest remaining %.
+pub fn match_ams_slots(
+    filaments: [FilamentUsage],
+    preferred_slots: [i64],
+    state: PrinterState,
+) -> AmsMatchResult {
+    if filaments.is_empty() {
+        let single_pref: Option<u64> = if !preferred_slots.is_empty() && preferred_slots[0] >= 0 {
+            .Some(preferred_slots[0].to_u64())
+        } else {
+            .None
+        }
+        return match_ams_slot("PLA", single_pref, state)
+    }
+
+    let max_ext: u64 = 1
+    for f in filaments {
+        if f.extruder_id > max_ext {
+            max_ext = f.extruder_id
+        }
+    }
+    let mapping: Vec<i64> = Vec.with_capacity(max_ext)
+    for _i in 0..max_ext {
+        mapping.push(-1)
+    }
+
+    let warnings: Vec<str> = []
+    let assignments: Vec<AmsSlotAssignment> = []
+    let used_slots: Vec<i64> = []
+    let all_matched = true
+
+    for f in filaments {
+        let ext_id = if f.extruder_id == 0 { 1 } else { f.extruder_id }
+        let idx = ext_id - 1
+        let want = ascii_upper(f.filament_type.trim())
+        let usage_pct = if f.weight_grams > 0.0 { round2(f.weight_grams / 10.0) } else { 0.0 }
+
+        let pref_slot: Option<u64> = if idx < preferred_slots.len() && preferred_slots[idx] >= 0 {
+            .Some(preferred_slots[idx].to_u64())
+        } else {
+            .None
+        }
+
+        if pref_slot is .Some(slot) {
+            if find_ams_tray(state, slot) is .Some(tray) {
+                let have = ascii_upper(tray.tray_type.trim())
+                let mat_ok = material_matches(want, have)
+                mapping[idx] = slot.to_i64()
+                used_slots.push(slot.to_i64())
+                if !mat_ok {
+                    all_matched = false
+                    warnings.push("Extruder $ext_id mapped to AMS slot $slot ('$have'), but slice expects '$want'")
+                } else {
+                    append_spool_margin_warning("Extruder $ext_id (slot $slot)", tray, f.weight_grams, mut warnings)
+                }
+                assignments.push(AmsSlotAssignment {
+                    extruder_id: ext_id
+                    required_type: if want.is_empty() { "PLA" } else { want }
+                    required_color_hex: f.color_hex.clone()
+                    required_grams: round2(f.weight_grams)
+                    assigned_slot: slot.to_i64()
+                    assigned_type: have
+                    assigned_color_hex: tray.color_hex.clone()
+                    tray_remain_pct: tray.remain_pct
+                    spool_usage_pct: usage_pct
+                    matched: mat_ok
+                })
+            } else {
+                all_matched = false
+                warnings.push("Extruder $ext_id preferred AMS slot $slot is empty or not reported")
+                assignments.push(AmsSlotAssignment {
+                    extruder_id: ext_id
+                    required_type: if want.is_empty() { "PLA" } else { want }
+                    required_color_hex: f.color_hex.clone()
+                    required_grams: round2(f.weight_grams)
+                    assigned_slot: -1
+                    spool_usage_pct: usage_pct
+                    matched: false
+                })
+            }
+            continue
+        }
+
+        // Auto-select best loaded tray matching material: prefer unused tray, closest color, highest remain_pct.
+        let best_tray: Option<AmsTray> = .None
+        let best_unused = false
+        let best_dist: i64 = 99999
+        let best_remain: i64 = -2
+
+        for u in state.ams_units {
+            for t in u.trays {
+                if !t.present {
+                    continue
+                }
+                if !material_matches(want, t.tray_type) {
+                    continue
+                }
+                let is_unused = !used_slots.contains(t.slot_index.to_i64())
+                let dist = if !f.color_hex.is_empty() && !t.color_hex.is_empty() {
+                    hex_color_distance(f.color_hex, t.color_hex)
+                } else {
+                    5000
+                }
+                let better = if best_tray.is_none() {
+                    true
+                } else if is_unused != best_unused {
+                    is_unused
+                } else if dist != best_dist {
+                    dist < best_dist
+                } else {
+                    t.remain_pct > best_remain
+                }
+                if better {
+                    best_tray = .Some(t.clone())
+                    best_unused = is_unused
+                    best_dist = dist
+                    best_remain = t.remain_pct
+                }
+            }
+        }
+
+        if best_tray is .Some(tray) {
+            let slot_i = tray.slot_index.to_i64()
+            mapping[idx] = slot_i
+            if !best_unused {
+                warnings.push("Extruder $ext_id shares AMS slot $slot_i with another extruder; pass ams_slots to assign a distinct spool")
+            }
+            used_slots.push(slot_i)
+            append_spool_margin_warning("Extruder $ext_id (slot $slot_i)", tray, f.weight_grams, mut warnings)
+            assignments.push(AmsSlotAssignment {
+                extruder_id: ext_id
+                required_type: if want.is_empty() { "PLA" } else { want }
+                required_color_hex: f.color_hex.clone()
+                required_grams: round2(f.weight_grams)
+                assigned_slot: slot_i
+                assigned_type: ascii_upper(tray.tray_type.trim())
+                assigned_color_hex: tray.color_hex.clone()
+                tray_remain_pct: tray.remain_pct
+                spool_usage_pct: usage_pct
+                matched: true
+            })
+        } else if filaments.len() == 1 && state.external_spool is .Some(ext) && ext.present && material_matches(want, ext.tray_type) {
+            mapping[idx] = 254
+            warnings.push("Using external spool (slot 254)")
+            assignments.push(AmsSlotAssignment {
+                extruder_id: ext_id
+                required_type: if want.is_empty() { "PLA" } else { want }
+                required_color_hex: f.color_hex.clone()
+                required_grams: round2(f.weight_grams)
+                assigned_slot: 254
+                assigned_type: ascii_upper(ext.tray_type.trim())
+                assigned_color_hex: ext.color_hex.clone()
+                tray_remain_pct: ext.remain_pct
+                spool_usage_pct: usage_pct
+                matched: true
+            })
+        } else {
+            all_matched = false
+            let color_note = if f.color_hex.is_empty() { "" } else { " (${f.color_hex})" }
+            warnings.push("Extruder $ext_id needs '$want'$color_note (${round2(f.weight_grams)}g) — no matching AMS slot loaded")
+            assignments.push(AmsSlotAssignment {
+                extruder_id: ext_id
+                required_type: if want.is_empty() { "PLA" } else { want }
+                required_color_hex: f.color_hex.clone()
+                required_grams: round2(f.weight_grams)
+                assigned_slot: -1
+                spool_usage_pct: usage_pct
+                matched: false
+            })
+        }
+    }
+
+    AmsMatchResult {
+        ams_mapping: mapping
+        matched: all_matched
+        warnings: warnings
+        slot_assignments: assignments
+    }
 }
 
 fn ascii_upper(s: str) -> str {

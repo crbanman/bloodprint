@@ -165,6 +165,11 @@ async function previewJob(job) {
     if (selected !== job) return;
     if (model.size_x_mm > 0) info.append('\n' + [model.size_x_mm,model.size_y_mm,model.size_z_mm].map(n => n.toFixed(1)).join(' × ') + ' mm');
     if (model.layer_count) info.append('\n' + model.layer_count + ' layers · ' + (model.supports_used ? 'Supports' : 'No supports'));
+    if (model.first_layer_time_sec) info.append('\nFirst layer: ' + minutes(Math.ceil(model.first_layer_time_sec / 60)));
+    if (model.total_estimated_cost > 0) info.append('\nEst. cost: $' + model.total_estimated_cost.toFixed(2) +
+      ' ($' + (model.estimated_cost || 0).toFixed(2) + ' filament + $' + (model.estimated_power_cost || 0).toFixed(2) + ' power)');
+    if (model.filament_changes > 0) info.append('\nMulticolor: ' + model.filament_changes + ' swaps · ' +
+      ((model.flush_waste_grams || 0) + (model.prime_tower_grams || 0)).toFixed(1) + ' g waste (' + (model.waste_pct || 0).toFixed(1) + '%)');
   } catch {
     if (selected === job) info.append('\nModel details unavailable');
   }

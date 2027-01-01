@@ -473,3 +473,63 @@ test "build_process_override_json_includes_new_slicing_overrides" {
     assert(raw.contains("\"initial_layer_speed\":\"35"))
     assert(raw.contains("\"initial_layer_infill_speed\":\"70"))
 }
+
+test "inspect_model_info_parses_multicolor_statistics_json_and_waste_advisory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sliced")?
+        let slice_xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<config><plate>
+  <metadata key="prediction" value="14400"/>
+  <metadata key="weight" value="120.0"/>
+  <metadata key="first_layer_time" value="240.0"/>
+  <filament id="1" type="PLA" color="#482960" used_m="30.0" used_g="90.0"/>
+  <filament id="2" type="PLA" color="#FFFFFF" used_m="10.0" used_g="30.0"/>
+</plate></config>
+"""
+        let stats_json = """
+{
+  "summary": {
+    "time": 14400.0,
+    "layer_count": 120,
+    "weight": 120.0,
+    "filament_cost": 2.40,
+    "filament_changes": 64,
+    "filaments": [
+      {
+        "id": 1, "length": 30000.0, "weight": 90.0, "cost": 1.80,
+        "model": {"weight": 62.0}, "support": {"weight": 0.0},
+        "prime_tower": {"weight": 8.0}, "flush": {"weight": 20.0}
+      },
+      {
+        "id": 2, "length": 10000.0, "weight": 30.0, "cost": 0.60,
+        "model": {"weight": 12.0}, "support": {"weight": 0.0},
+        "prime_tower": {"weight": 6.0}, "flush": {"weight": 12.0}
+      }
+    ]
+  }
+}
+"""
+        let arch = zip.Archive.new()
+        arch.put("Metadata/slice_info.config", std.bytes.of_str(slice_xml).view_of(), .Deflated)?
+        arch.put("Metadata/plate_1.statistics.json", std.bytes.of_str(stats_json).view_of(), .Deflated)?
+        arch.put("Metadata/plate_1.gcode", std.bytes.of_str("; LAYER_CHANGE\nG1 Z0.2\nG1 X50 Y50 E0\nG1 X120 Y120 E5\n").view_of(), .Deflated)?
+        let archive_bytes = arch.to_bytes()
+        std.sys.Fs.write("/sliced/multicolor.gcode.3mf", archive_bytes)?
+
+        let info = inspect_model_info("/sliced/multicolor.gcode.3mf")?
+        assert(info.filaments.len() == 2)
+        assert(info.filaments[0].color_hex == "#482960")
+        assert(info.filaments[1].color_hex == "#FFFFFF")
+        assert(info.filament_changes == 64)
+        assert(info.model_grams > 73.9 && info.model_grams < 74.1)
+        assert(info.flush_waste_grams > 31.9 && info.flush_waste_grams < 32.1)
+        assert(info.prime_tower_grams > 13.9 && info.prime_tower_grams < 14.1)
+        assert(info.waste_pct > 38.0 && info.waste_pct < 39.0)
+        assert(info.estimated_cost > 2.39 && info.estimated_cost < 2.41)
+        assert(info.estimated_power_cost > 0.0)
+        assert(info.total_estimated_cost > info.estimated_cost)
+        let joined = std.text.join(info.advisories, "\n")
+        assert(joined.contains("High multicolor purge waste"))
+    }
+}
