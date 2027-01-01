@@ -344,11 +344,25 @@ dialog.inspector[data-expanded=true] .viewer-stage{min-height:520px}
 .inspector-side fieldset{margin:2px 0;padding:8px 10px}
 .inspector-side #options .row{margin:6px 0}
 .inspector-side .job-actions{margin:4px 0 0}
+.hint-touch{display:none}
+@media(pointer:coarse){.hint-mouse{display:none}.hint-touch{display:inline}}
 @media(max-width:860px){
-  dialog.inspector{width:96vw;max-height:94vh;padding:14px}
-  .inspector-grid{grid-template-columns:1fr;overflow-y:auto}
-  .viewer-stage{min-height:260px;flex:none;height:300px}
-  .inspector-side{overflow:visible;padding-right:0}
+  dialog.inspector{width:96vw;max-height:94dvh;padding:14px}
+  .inspector-head{margin:0 34px 10px 0;gap:8px}
+  .inspector-head h2{font-size:16px}
+  #viewer-expand{display:none}
+  .inspector-grid{display:flex;flex-direction:column;gap:12px;flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch}
+  .viewer-pane{flex:none;min-height:auto;gap:8px}
+  .viewer-bar{gap:6px}
+  .viewer-bar button,.scrubber-row button{min-height:30px}
+  dialog.inspector .feat-chip{min-height:26px;padding:0 7px}
+  .cam-btns{margin-left:0}
+  .viewer-stage{flex:none;min-height:0;height:270px}
+  #layer-controls{padding:8px 10px;gap:7px}
+  .scrubber-row{gap:6px}
+  .scrubber-row button{padding:0 8px;min-height:30px}
+  #layer-readout{min-width:0;font-size:11px}
+  .inspector-side{flex:none;overflow:visible;padding-right:0;min-height:auto}
 }
 "##
 }

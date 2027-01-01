@@ -94,7 +94,7 @@ priv fn dashboard_dialogs() -> str {
         <canvas id="viewer-canvas"></canvas>
         <div id="preview-image" class="thumb viewer-thumb" hidden></div>
         <div id="viewer-overlay" hidden>Loading 3D preview…</div>
-        <div class="viewer-hint">Drag: orbit · Right-drag: pan · Scroll: zoom</div>
+        <div class="viewer-hint"><span class="hint-mouse">Drag: orbit · Right-drag: pan · Scroll: zoom</span><span class="hint-touch">Drag: orbit · Pinch: zoom &amp; pan</span></div>
       </div>
       <div id="layer-controls" hidden>
         <div class="scrubber-row">
