@@ -45,7 +45,175 @@ async function loadJobs() {
 
 const preview = byId('preview'), options = byId('options');
 const flags = ['bed_leveling','flow_cali','layer_inspect','timelapse'];
-let selected, prepared, busy = false;
+let selected, selectedModel, prepared, busy = false;
+let viewer = null, viewerJobId = '', viewerMeshLoaded = false, viewerToolpathLoaded = false;
+let viewerMode = 'model', viewerReqSeq = 0;
+function ensureViewer() {
+  if (!viewer) {
+    viewer = new PrintViewer3D(byId('viewer-canvas'));
+    new ResizeObserver(() => { if (preview.open) viewer?.requestRender(); }).observe(byId('viewer-canvas'));
+  }
+  return viewer;
+}
+function setViewerOverlay(text) {
+  const ov = byId('viewer-overlay');
+  ov.textContent = text || '';
+  ov.hidden = !text;
+}
+function updateLayerReadout() {
+  const v = viewer;
+  if (!v || !v.layerCount) { byId('layer-readout').textContent = ''; return; }
+  const idx = Math.max(1, Math.min(v.layerCount, v.maxLayer));
+  const ly = v.layers[idx - 1];
+  const zStr = ly ? ly.z.toFixed(2) + ' mm' : '';
+  byId('layer-readout').textContent = 'L' + idx + '/' + v.layerCount + (zStr ? ' · ' + zStr : '');
+}
+function renderFeatureLegend(featCounts) {
+  const leg = byId('feature-legend');
+  leg.replaceChildren();
+  for (const f of FEAT_META) {
+    if (featCounts && featCounts[f.id] === 0 && f.id !== 4 && f.id !== 9) continue;
+    const on = ((viewer.featMask >> f.id) & 1) !== 0;
+    const btn = element('button', '', 'feat-chip');
+    btn.type = 'button';
+    btn.setAttribute('aria-pressed', String(on));
+    const dot = element('span', '', 'feat-dot');
+    dot.style.setProperty('--c', f.color);
+    btn.append(dot, f.name);
+    if (featCounts && featCounts[f.id] === 0) btn.title = 'Not present in this slice';
+    btn.onclick = () => {
+      viewer.featMask ^= (1 << f.id);
+      btn.setAttribute('aria-pressed', String(((viewer.featMask >> f.id) & 1) !== 0));
+      viewer.requestRender();
+    };
+    leg.append(btn);
+  }
+}
+async function ensureMeshLoaded(job, reqSeq) {
+  if (viewerMeshLoaded && viewerJobId === job.id) return true;
+  setViewerOverlay('Loading 3D model…');
+  try {
+    const r = await fetch(jobUrl(job) + '/mesh.bin');
+    if (viewerReqSeq !== reqSeq || selected !== job) return false;
+    if (!r.ok) throw Error('Mesh unavailable');
+    const buf = await r.arrayBuffer();
+    if (viewerReqSeq !== reqSeq || selected !== job) return false;
+    viewer.loadMeshBin(buf);
+    viewerMeshLoaded = true;
+    setViewerOverlay('');
+    return true;
+  } catch {
+    if (viewerReqSeq === reqSeq && selected === job) setViewerOverlay('');
+    return false;
+  }
+}
+async function ensureToolpathLoaded(job, reqSeq) {
+  if (viewerToolpathLoaded && viewerJobId === job.id) return true;
+  setViewerOverlay('Parsing sliced layers…');
+  try {
+    const r = await fetch(jobUrl(job) + '/toolpath.bin');
+    if (viewerReqSeq !== reqSeq || selected !== job) return false;
+    if (!r.ok) throw Error('Toolpath unavailable');
+    const buf = await r.arrayBuffer();
+    if (viewerReqSeq !== reqSeq || selected !== job) return false;
+    const stats = viewer.loadToolpathBin(buf);
+    viewerToolpathLoaded = true;
+    const slider = byId('layer-slider');
+    slider.min = '1';
+    slider.max = String(Math.max(1, stats.layers));
+    slider.value = String(Math.max(1, stats.layers));
+    updateLayerReadout();
+    renderFeatureLegend(stats.featCounts);
+    setViewerOverlay('');
+    return true;
+  } catch {
+    if (viewerReqSeq === reqSeq && selected === job) setViewerOverlay('Sliced layer data unavailable');
+    return false;
+  }
+}
+async function setViewerMode(mode) {
+  const v = ensureViewer();
+  viewerMode = v.ok ? mode : 'thumb';
+  byId('tab-model').setAttribute('aria-selected', String(viewerMode === 'model'));
+  byId('tab-layers').setAttribute('aria-selected', String(viewerMode === 'layers'));
+  byId('tab-thumb').setAttribute('aria-selected', String(viewerMode === 'thumb'));
+  byId('viewer-canvas').hidden = viewerMode === 'thumb';
+  byId('preview-image').hidden = viewerMode !== 'thumb';
+  byId('viewer-submode').hidden = viewerMode === 'thumb';
+  byId('layer-controls').hidden = viewerMode !== 'layers';
+  document.querySelector('.viewer-hint').hidden = viewerMode === 'thumb';
+  const subA = byId('sub-a'), subB = byId('sub-b');
+  if (viewerMode === 'model') {
+    subA.textContent = 'Colors'; subB.textContent = 'Overhangs';
+    subA.setAttribute('aria-pressed', String(v.modelShade === 'colors'));
+    subB.setAttribute('aria-pressed', String(v.modelShade === 'overhangs'));
+    v.mode = 'model';
+    if (selected) {
+      const seq = ++viewerReqSeq;
+      const ok = await ensureMeshLoaded(selected, seq);
+      if (!ok && viewerReqSeq === seq && selected) {
+        // Fallback to layers or 2D thumbnail if job has no mesh geometry.
+        const okTp = await ensureToolpathLoaded(selected, seq);
+        if (okTp && viewerReqSeq === seq) { setViewerMode('layers'); return; }
+        if (viewerReqSeq === seq) { setViewerMode('thumb'); return; }
+      }
+      v.requestRender();
+    }
+  } else if (viewerMode === 'layers') {
+    subA.textContent = 'Features'; subB.textContent = 'Filaments';
+    subA.setAttribute('aria-pressed', String(v.layerColor === 'features'));
+    subB.setAttribute('aria-pressed', String(v.layerColor === 'filaments'));
+    v.mode = 'layers';
+    if (selected) {
+      const seq = ++viewerReqSeq;
+      await ensureToolpathLoaded(selected, seq);
+      v.requestRender();
+    }
+  } else {
+    setViewerOverlay('');
+  }
+}
+byId('tab-model').onclick = () => setViewerMode('model');
+byId('tab-layers').onclick = () => setViewerMode('layers');
+byId('tab-thumb').onclick = () => setViewerMode('thumb');
+byId('sub-a').onclick = () => {
+  const v = ensureViewer();
+  if (viewerMode === 'model') v.modelShade = 'colors';
+  else v.layerColor = 'features';
+  byId('sub-a').setAttribute('aria-pressed', 'true');
+  byId('sub-b').setAttribute('aria-pressed', 'false');
+  v.requestRender();
+};
+byId('sub-b').onclick = () => {
+  const v = ensureViewer();
+  if (viewerMode === 'model') v.modelShade = 'overhangs';
+  else v.layerColor = 'filaments';
+  byId('sub-a').setAttribute('aria-pressed', 'false');
+  byId('sub-b').setAttribute('aria-pressed', 'true');
+  v.requestRender();
+};
+for (const b of preview.querySelectorAll('[data-cam]')) {
+  b.onclick = () => ensureViewer().setPreset(b.dataset.cam);
+}
+byId('viewer-expand').onclick = () => {
+  const exp = preview.dataset.expanded !== 'true';
+  preview.dataset.expanded = String(exp);
+  byId('viewer-expand').textContent = exp ? 'Compact' : 'Expand';
+  viewer?.requestRender();
+};
+function setLayerValue(n) {
+  if (!viewer || !viewer.layerCount) return;
+  const clamped = Math.max(1, Math.min(viewer.layerCount, n));
+  viewer.maxLayer = clamped;
+  byId('layer-slider').value = String(clamped);
+  updateLayerReadout();
+  viewer.requestRender();
+}
+byId('layer-slider').oninput = e => setLayerValue(Number(e.target.value));
+byId('layer-l1').onclick = () => setLayerValue(1);
+byId('layer-prev').onclick = () => setLayerValue((viewer?.maxLayer || 1) - 1);
+byId('layer-next').onclick = () => setLayerValue((viewer?.maxLayer || 1) + 1);
+
 function matchesMaterial(t, type) {
   const have = t.tray_type.trim().toUpperCase(), want = type.trim().toUpperCase();
   return t.present && (!want || have.includes(want) || want.includes(have));
@@ -67,6 +235,11 @@ function renderProfiles() {
 const slotChoices = byId('slot-choices');
 function chosenSlot() {
   return slotChoices.querySelector(':checked')?.value ?? '';
+}
+function chosenMultiSlots() {
+  const sels = [...byId('filament-breakdown').querySelectorAll('select[data-ext]')];
+  if (sels.length <= 1) return null;
+  return sels.map(s => Number(s.value));
 }
 function renderSlots(value) {
   const material = selected.filament_type;
@@ -103,9 +276,102 @@ function renderSlots(value) {
   if (!current) slotChoices.querySelector('input').checked = true;
   if (focus) slotChoices.querySelector(':checked').focus({preventScroll:true});
 }
+function renderFilamentBreakdown(filaments) {
+  const box = byId('filament-breakdown');
+  const multi = filaments && filaments.length > 1;
+  options.querySelector('fieldset').hidden = multi;
+  if (!filaments || !filaments.length) { box.hidden = true; box.replaceChildren(); return; }
+  box.hidden = false;
+  box.replaceChildren(element('h3', multi ? 'Filaments & AMS mapping' : 'Filament breakdown'));
+  const loaded = trays.filter(t => t.present);
+  filaments.forEach((f, idx) => {
+    const row = element('div', '', 'fil-row');
+    const sw = element('span', '', 'swatch');
+    if (f.color_hex) sw.style.setProperty('--color', f.color_hex);
+    const meta = element('div', '', 'fil-meta');
+    const title = 'Ext ' + (f.extruder_id || (idx + 1)) + ' · ' + (f.filament_type || selected?.filament_type || 'PLA');
+    const subParts = [(f.weight_grams || 0).toFixed(1) + ' g'];
+    if (f.model_grams > 0) subParts.push('model ' + f.model_grams.toFixed(1) + 'g');
+    if (f.flush_grams > 0 || f.prime_tower_grams > 0) subParts.push('waste ' + ((f.flush_grams||0)+(f.prime_tower_grams||0)).toFixed(1) + 'g');
+    if (f.cost > 0) subParts.push('$' + f.cost.toFixed(2));
+    meta.append(document.createTextNode(title), element('small', subParts.join(' · ')));
+    row.append(sw, meta);
+    if (multi) {
+      const sel = element('select');
+      sel.dataset.ext = String(idx);
+      sel.onchange = resetPreparation;
+      const optAuto = element('option', 'Auto');
+      optAuto.value = '-1';
+      sel.append(optAuto);
+      for (const t of loaded) {
+        const o = element('option', slotName(t.slot_index) + ' · ' + (t.tray_type || '?') + ' (' + amount(t) + ')');
+        o.value = String(t.slot_index);
+        if (selected?.ams_mapping?.[idx] === t.slot_index) o.selected = true;
+        sel.append(o);
+      }
+      row.append(sel);
+    }
+    box.append(row);
+  });
+}
+function renderInspectorDetails(job, model) {
+  const advBox = byId('advisories');
+  const advs = model?.advisories || [];
+  advBox.hidden = !advs.length;
+  advBox.replaceChildren(...advs.map(txt => {
+    const cls = /exclusion|cooldown|insufficient|exceeds|mismatch/i.test(txt) ? 'adv warn-red' : 'adv';
+    return element('div', txt, cls);
+  }));
+
+  const grid = byId('metrics-grid');
+  grid.replaceChildren();
+  const addMetric = (lbl, val, sub) => {
+    const m = element('div', '', 'metric');
+    m.append(element('small', lbl), element('strong', val));
+    if (sub) m.append(element('span', sub));
+    grid.append(m);
+  };
+  const totalTimeSec = model?.estimated_time_sec || job.estimated_time_sec || 0;
+  const flSec = model?.first_layer_time_sec || 0;
+  addMetric('Print time', totalTimeSec ? minutes(Math.ceil(totalTimeSec / 60)) : '—',
+    flSec ? 'Layer 1: ' + minutes(Math.ceil(flSec / 60)) : '');
+  const totalG = model?.filament_grams || job.filament_grams || 0;
+  const wasteG = (model?.flush_waste_grams || 0) + (model?.prime_tower_grams || 0);
+  addMetric('Filament', totalG > 0 ? totalG.toFixed(1) + ' g' : '—',
+    wasteG > 0 ? 'Waste: ' + wasteG.toFixed(1) + 'g (' + (model.waste_pct || 0).toFixed(1) + '%)' :
+    (model?.support_grams > 0 ? 'Supports: ' + model.support_grams.toFixed(1) + 'g' : job.filament_type));
+  const dims = (model?.size_x_mm > 0)
+    ? [model.size_x_mm, model.size_y_mm, model.size_z_mm].map(n => n.toFixed(1)).join('×') + ' mm' : '—';
+  addMetric('Size & layers', dims,
+    model?.layer_count ? model.layer_count + ' layers · ' + (model.supports_used ? 'Supports ON' : 'No supports') : '');
+  const cost = model?.total_estimated_cost || job.total_estimated_cost || 0;
+  addMetric('Est. cost', cost > 0 ? '$' + cost.toFixed(2) : '—',
+    model?.filament_changes > 0 ? model.filament_changes + ' AMS swaps' :
+    (cost > 0 ? '$' + (model?.estimated_cost||0).toFixed(2) + ' mat + $' + (model?.estimated_power_cost||0).toFixed(2) + ' pwr' : ''));
+
+  const chips = byId('settings-chips');
+  chips.replaceChildren();
+  const s = model?.settings;
+  const addChip = t => { if (t) chips.append(element('span', t, 'chip')); };
+  if (s) {
+    if (s.layer_height_mm > 0) addChip(s.layer_height_mm.toFixed(2) + 'mm layers');
+    if (s.wall_loops > 0) addChip(s.wall_loops + ' walls');
+    if (s.infill_density) addChip(s.infill_density + ' ' + (s.infill_pattern || 'infill'));
+    if (s.first_layer_speed_mms > 0) addChip('L1 ' + Math.round(s.first_layer_speed_mms) + '/' + Math.round(s.first_layer_infill_speed_mms || 0) + ' mm/s');
+    if (s.brim_type) addChip(s.brim_type === 'no_brim' ? 'No brim' : 'Brim: ' + s.brim_type);
+    if (s.plate_type) addChip(s.plate_type);
+  }
+
+  const fils = (model?.filaments && model.filaments.length) ? model.filaments : (job.filaments || []);
+  renderFilamentBreakdown(fils);
+}
 function refreshPickers() {
   renderProfiles();
-  if (selected && !busy) renderSlots(chosenSlot());
+  if (selected && !busy) {
+    renderSlots(chosenSlot());
+    const fils = (selectedModel?.filaments?.length ? selectedModel.filaments : selected.filaments) || [];
+    if (fils.length > 1) renderFilamentBreakdown(fils);
+  }
 }
 function resetPreparation() {
   prepared = null;
@@ -146,32 +412,40 @@ function updateApproval() {
     !prepared.plate_clear || !prepared.ams_match_ok || !plate;
 }
 options.onchange = resetPreparation;
-preview.onclose = () => { selected = null; resetPreparation(); };
+preview.onclose = () => {
+  selected = null; selectedModel = null;
+  preview.dataset.expanded = 'false';
+  byId('viewer-expand').textContent = 'Expand';
+  viewerReqSeq++;
+  resetPreparation();
+};
 preview.oncancel = e => { if (busy) e.preventDefault(); };
 async function previewJob(job) {
   selected = job;
+  selectedModel = null;
   resetPreparation();
   byId('preview-name').textContent = job.name;
+  byId('preview-status').textContent = label(job.status);
   thumbnail(byId('preview-image'), job);
   byId('required-type').textContent = 'Requires ' + job.filament_type;
   renderSlots(String(job.ams_mapping[0] ?? ''));
   for (const key of flags) options.elements[key].checked = job[key];
-  const info = byId('info');
-  info.textContent = [label(job.status), job.filament_type + ' · ' + job.filament_grams.toFixed(1) + ' g',
-    job.estimated_time_sec ? minutes(Math.ceil(job.estimated_time_sec / 60)) : '', job.error].filter(Boolean).join('\n');
+  renderInspectorDetails(job, null);
+  if (viewerJobId !== job.id) {
+    ensureViewer().clearData();
+    viewerJobId = job.id;
+    viewerMeshLoaded = false;
+    viewerToolpathLoaded = false;
+  }
   openPanel('preview');
+  setViewerMode('model');
   try {
     const model = await request(jobUrl(job) + '/info');
     if (selected !== job) return;
-    if (model.size_x_mm > 0) info.append('\n' + [model.size_x_mm,model.size_y_mm,model.size_z_mm].map(n => n.toFixed(1)).join(' × ') + ' mm');
-    if (model.layer_count) info.append('\n' + model.layer_count + ' layers · ' + (model.supports_used ? 'Supports' : 'No supports'));
-    if (model.first_layer_time_sec) info.append('\nFirst layer: ' + minutes(Math.ceil(model.first_layer_time_sec / 60)));
-    if (model.total_estimated_cost > 0) info.append('\nEst. cost: $' + model.total_estimated_cost.toFixed(2) +
-      ' ($' + (model.estimated_cost || 0).toFixed(2) + ' filament + $' + (model.estimated_power_cost || 0).toFixed(2) + ' power)');
-    if (model.filament_changes > 0) info.append('\nMulticolor: ' + model.filament_changes + ' swaps · ' +
-      ((model.flush_waste_grams || 0) + (model.prime_tower_grams || 0)).toFixed(1) + ' g waste (' + (model.waste_pct || 0).toFixed(1) + '%)');
+    selectedModel = model;
+    renderInspectorDetails(job, model);
   } catch {
-    if (selected === job) info.append('\nModel details unavailable');
+    // Keep basic metrics rendered from job metadata.
   }
 }
 async function jobAction(message, action) {
@@ -202,8 +476,13 @@ byId('prepare').onclick = () => jobAction('Preparing print…', async job => {
   resetPreparation();
   const body = {};
   for (const key of flags) body[key] = options.elements[key].checked;
-  const slot = chosenSlot();
-  if (slot !== '') body.ams_slot = Number(slot);
+  const multi = chosenMultiSlots();
+  if (multi) {
+    body.ams_slots = multi;
+  } else {
+    const slot = chosenSlot();
+    if (slot !== '') body.ams_slot = Number(slot);
+  }
   const reviewed = loadedMaterials();
   const result = await post(jobUrl(job) + '/prepare', body);
   if (reviewed !== loadedMaterials()) {

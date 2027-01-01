@@ -786,3 +786,115 @@ pub fn export_stl(m: MeshData, out_path: str) -> u64 needs { std.sys.Fs } fails 
     }
     sz
 }
+
+priv fn hex_nibble_u8(ch: u8) -> u8 {
+    if ch >= '0' && ch <= '9' {
+        ch - '0'
+    } else if ch >= 'A' && ch <= 'F' {
+        ch - 'A' + 10u8
+    } else if ch >= 'a' && ch <= 'f' {
+        ch - 'a' + 10u8
+    } else {
+        0u8
+    }
+}
+
+priv fn parse_palette_rgb(hex: str, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
+    let s = hex.trim()
+    let off: u64 = if s.starts_with("#") { 1 } else { 0 }
+    if s.len() < off + 6 {
+        return fallback
+    }
+    let r = (hex_nibble_u8(s.byte(off)) << 4) | hex_nibble_u8(s.byte(off + 1))
+    let g = (hex_nibble_u8(s.byte(off + 2)) << 4) | hex_nibble_u8(s.byte(off + 3))
+    let b = (hex_nibble_u8(s.byte(off + 4)) << 4) | hex_nibble_u8(s.byte(off + 5))
+    (r, g, b)
+}
+
+priv fn default_palette_rgb(idx: u64) -> (u8, u8, u8) {
+    match idx % 8 {
+        0 => (59u8, 130u8, 246u8)
+        1 => (244u8, 244u8, 245u8)
+        2 => (239u8, 68u8, 68u8)
+        3 => (34u8, 197u8, 94u8)
+        4 => (245u8, 158u8, 11u8)
+        5 => (168u8, 85u8, 247u8)
+        6 => (236u8, 72u8, 153u8)
+        _ => (20u8, 184u8, 166u8)
+    }
+}
+
+/// Encodes `m` into the compact `BPM1` binary mesh format for WebGL2 interactive previews:
+/// - Magic `"BPM1"` (4 bytes)
+/// - `vert_count: u32_le`, `tri_count: u32_le`, `palette_len: u32_le`
+/// - `palette`: `palette_len * 3` RGB bytes (for extruders 1..N)
+/// - `verts`: `vert_count * 3` IEEE-754 `f32_le`
+/// - `tris`: `tri_count * 3` `u32_le`
+/// - `colors`: `tri_count` `u8` (1-based extruder ID)
+pub fn encode_mesh_bin(m: MeshData, palette_hex: [str]) -> Vec<u8> {
+    let nv = m.verts.len()
+    let nt = m.tris.len()
+    let pal_len: u64 = std.num.clamp(std.num.max(palette_hex.len(), 4), 4, 16)
+    let total_bytes = 16 + pal_len * 3 + nv * 12 + nt * 12 + nt
+    let out = std.bytes.Bytes.with_capacity(total_bytes)
+    out.push_str("BPM1")
+    out.push_u32_le(nv.to_u32())
+    out.push_u32_le(nt.to_u32())
+    out.push_u32_le(pal_len.to_u32())
+    for i in 0..pal_len {
+        let fb = default_palette_rgb(i)
+        let (r, g, b) = if i < palette_hex.len() {
+            parse_palette_rgb(palette_hex[i], fb)
+        } else {
+            fb
+        }
+        out.push_byte(r)
+        out.push_byte(g)
+        out.push_byte(b)
+    }
+    for v in m.verts {
+        push_f32_le(mut out, v.x)
+        push_f32_le(mut out, v.y)
+        push_f32_le(mut out, v.z)
+    }
+    for t in m.tris {
+        out.push_u32_le(t.v0)
+        out.push_u32_le(t.v1)
+        out.push_u32_le(t.v2)
+    }
+    for c in m.colors {
+        let clamped: u8 = if c == 0u8 { 1u8 } else { c }
+        out.push_byte(clamped)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Loads `model_path` (`.stl`, `.3mf`, or `.gcode.3mf`), encodes `BPM1`, and caches at `cache_path`.
+pub fn ensure_mesh_bin_cache(
+    model_path: str,
+    cache_path: str,
+    palette_hex: [str],
+) -> Vec<u8> needs { std.sys.Fs } fails { MeshError } {
+    if !cache_path.is_empty() {
+        let cached_res = try std.sys.Fs.read(cache_path)
+        if cached_res is .Ok(bytes) && bytes.len() >= 16 && bytes[0] == 'B' && bytes[1] == 'P' && bytes[2] == 'M' && bytes[3] == '1' {
+            return bytes
+        }
+    }
+    let m = load_mesh(model_path)?
+    let bytes = encode_mesh_bin(m, palette_hex)
+    if !cache_path.is_empty() {
+        let parent_res = try std.path.parent(cache_path)
+        if parent_res is .Ok(parent) {
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent) catch {
+                    std.sys.IoError { .. } => ()
+                }
+            }
+        }
+        std.sys.Fs.write(cache_path, bytes.clone()) catch {
+            std.sys.IoError { .. } => ()
+        }
+    }
+    bytes
+}

@@ -86,6 +86,7 @@ priv fn render_dashboard_html(status: StatusResponse) -> str {
     page.push(snapshot)
     page.push("</script><script>\n")
     page.push(dashboard_script())
+    page.push(viewer_script())
     page.push(job_script())
     page.push("</script></body></html>")
     page

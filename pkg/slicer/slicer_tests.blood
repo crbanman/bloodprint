@@ -547,3 +547,16 @@ test "inspect_model_info_parses_multicolor_statistics_json_and_waste_advisory" {
         assert(joined.contains("High multicolor purge waste"))
     }
 }
+
+test "build_toolpath_bin_from_gcode_encodes_BPT1_layers_features_and_extruders" {
+    let gcode = "; CHANGE_LAYER\n; Z_HEIGHT: 0.2\nM620 S0A\n; FEATURE: Outer wall\nG1 X10 Y10 Z0.2 E0\nG1 X30 Y10 E1.0\n; FEATURE: Support\nG1 X30 Y20 E0.5\n; FEATURE: Support interface\nG1 X40 Y20 E0.5\n; CHANGE_LAYER\n; Z_HEIGHT: 0.4\nM620 S1A\n; FEATURE: Prime tower\nG1 X100 Y100 E0\nG1 X120 Y100 E1.0\n; FEATURE: Overhang wall\nG1 X120 Y110 E0.5\n"
+    let pal: Vec<str> = ["#482960", "#FFFFFF"]
+    let bin = build_toolpath_bin_from_gcode(gcode, pal.view_of())
+    assert(bin.len() > 40)
+    assert(bin[0] == 'B' && bin[1] == 'P' && bin[2] == 'T' && bin[3] == '1')
+    // layer_count (u32 LE at offset 4) == 2
+    let layers = bin[4].to_u32() | (bin[5].to_u32() << 8) | (bin[6].to_u32() << 16) | (bin[7].to_u32() << 24)
+    let segs = bin[8].to_u32() | (bin[9].to_u32() << 8) | (bin[10].to_u32() << 16) | (bin[11].to_u32() << 24)
+    assert(layers == 2u32)
+    assert(segs >= 5u32)
+}

@@ -1,0 +1,538 @@
+namespace slicer
+
+// Feature type IDs for interactive WebGL2 toolpath viewer (BPT1 binary format).
+pub const FEAT_OUTER_WALL: u8 = 0
+pub const FEAT_INNER_WALL: u8 = 1
+pub const FEAT_TOP_BOTTOM: u8 = 2
+pub const FEAT_INFILL: u8 = 3
+pub const FEAT_SUPPORT: u8 = 4
+pub const FEAT_SUPPORT_IF: u8 = 5
+pub const FEAT_BRIM: u8 = 6
+pub const FEAT_PRIME_TOWER: u8 = 7
+pub const FEAT_OVERHANG: u8 = 8
+pub const FEAT_TRAVEL: u8 = 9
+
+@derive(Copy)
+priv struct ViewerSeg {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub z: f64
+    pub feat: u8
+    pub ext: u8
+}
+
+@derive(Copy)
+priv struct ViewerLayer {
+    pub z_mm: f64
+    pub seg_start: u32
+    pub seg_count: u32
+}
+
+priv fn viewer_push_f32_le(mut out: std.bytes.Bytes, v: f64) {
+    if v == 0.0 {
+        out.push_u32_le(0u32)
+        return
+    }
+    let sign: u32 = if v < 0.0 { 0x8000_0000u32 } else { 0u32 }
+    let av = if v < 0.0 { -v } else { v }
+    if av >= 3.4028234e38 {
+        out.push_u32_le(sign | 0x7F80_0000u32)
+        return
+    }
+    if av < 1.1754944e-38 {
+        out.push_u32_le(sign)
+        return
+    }
+    let exp: i64 = 0
+    let mant = av
+    while mant >= 2.0 {
+        mant = mant * 0.5
+        exp += 1
+    }
+    while mant < 1.0 {
+        mant = mant * 2.0
+        exp -= 1
+    }
+    let biased = (exp + 127).to_u32()
+    let frac = ((mant - 1.0) * 8388608.0 + 0.5).to_u32()
+    let bits = if frac >= 0x0080_0000u32 {
+        sign | ((biased + 1u32) << 23)
+    } else {
+        sign | (biased << 23) | (frac & 0x007F_FFFFu32)
+    }
+    out.push_u32_le(bits)
+}
+
+priv fn viewer_hex_nib(ch: u8) -> u8 {
+    if ch >= '0' && ch <= '9' {
+        ch - '0'
+    } else if ch >= 'A' && ch <= 'F' {
+        ch - 'A' + 10u8
+    } else if ch >= 'a' && ch <= 'f' {
+        ch - 'a' + 10u8
+    } else {
+        0u8
+    }
+}
+
+priv fn viewer_parse_rgb(hex: str, fb: (u8, u8, u8)) -> (u8, u8, u8) {
+    let s = hex.trim()
+    let off: u64 = if s.starts_with("#") { 1 } else { 0 }
+    if s.len() < off + 6 {
+        return fb
+    }
+    let r = (viewer_hex_nib(s.byte(off)) << 4) | viewer_hex_nib(s.byte(off + 1))
+    let g = (viewer_hex_nib(s.byte(off + 2)) << 4) | viewer_hex_nib(s.byte(off + 3))
+    let b = (viewer_hex_nib(s.byte(off + 4)) << 4) | viewer_hex_nib(s.byte(off + 5))
+    (r, g, b)
+}
+
+priv fn viewer_default_rgb(idx: u64) -> (u8, u8, u8) {
+    match idx % 8 {
+        0 => (59u8, 130u8, 246u8)
+        1 => (244u8, 244u8, 245u8)
+        2 => (239u8, 68u8, 68u8)
+        3 => (34u8, 197u8, 94u8)
+        4 => (245u8, 158u8, 11u8)
+        5 => (168u8, 85u8, 247u8)
+        6 => (236u8, 72u8, 153u8)
+        _ => (20u8, 184u8, 166u8)
+    }
+}
+
+priv fn classify_viewer_feature(line: str, cur: u8) -> u8 {
+    let lower = std.text.ascii_lower_str(line)
+    if !lower.starts_with("; feature:") && !lower.starts_with("; type:") {
+        return cur
+    }
+    if lower.contains("support interface") || lower.contains("support transition") {
+        return FEAT_SUPPORT_IF
+    }
+    if lower.contains("support") {
+        return FEAT_SUPPORT
+    }
+    if lower.contains("prime tower") || lower.contains("wipe tower") {
+        return FEAT_PRIME_TOWER
+    }
+    if lower.contains("brim") || lower.contains("skirt") {
+        return FEAT_BRIM
+    }
+    if lower.contains("overhang") || lower.contains("bridge") {
+        return FEAT_OVERHANG
+    }
+    if lower.contains("sparse infill") || lower.contains("gap infill") {
+        return FEAT_INFILL
+    }
+    if lower.contains("top surface") || lower.contains("bottom surface") || lower.contains("internal solid infill") || lower.contains("solid infill") {
+        return FEAT_TOP_BOTTOM
+    }
+    if lower.contains("inner wall") {
+        return FEAT_INNER_WALL
+    }
+    if lower.contains("outer wall") {
+        return FEAT_OUTER_WALL
+    }
+    cur
+}
+
+priv fn parse_toolchange_ext(line: str, cur_ext: u8) -> u8 {
+    // Bambu X1C AMS toolchange: "M620 S<slot>A" (0..15)
+    if line.starts_with("M620 S") {
+        let i: u64 = 6
+        let val: u64 = 0
+        let digits: u64 = 0
+        while i < line.len() {
+            let b = line.byte(i)
+            if b >= '0' && b <= '9' {
+                val = val * 10 + (b - '0').to_u64()
+                digits += 1
+                i += 1
+            } else {
+                break
+            }
+        }
+        if digits > 0 && val < 16 {
+            return (val + 1).to_u8()
+        }
+        return cur_ext
+    }
+    // Standard Marlin/Prusa/Orca toolchange: "T0".."T15" (ignore Bambu T255/T1000/T1100!)
+    if line.starts_with("T") && line.len() >= 2 {
+        let b1 = line.byte(1)
+        if b1 >= '0' && b1 <= '9' {
+            let i: u64 = 1
+            let val: u64 = 0
+            while i < line.len() {
+                let b = line.byte(i)
+                if b >= '0' && b <= '9' {
+                    val = val * 10 + (b - '0').to_u64()
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            if val < 16 {
+                return (val + 1).to_u8()
+            }
+        }
+    }
+    cur_ext
+}
+
+/// Parses `gcode` into the compact `BPT1` binary toolpath format for 60 FPS WebGL2 layer scrubbing:
+/// - Magic `"BPT1"` (4 bytes)
+/// - `layer_count: u32_le`, `seg_count: u32_le`, `palette_len: u32_le`
+/// - `palette`: `palette_len * 3` RGB bytes (for extruders 1..N)
+/// - `layers`: `layer_count * 12` bytes (`z_mm: f32_le`, `seg_start: u32_le`, `seg_count: u32_le`)
+/// - `segs`: `seg_count * 20` bytes (`x0,y0,x1,y1: f32_le`, `z_cmm: u16_le`, `feat: u8`, `ext: u8`)
+pub fn build_toolpath_bin_from_gcode(gcode: str, palette_hex: [str]) -> Vec<u8> {
+    let len = gcode.len()
+    let has_layer_marker = gcode.contains("; CHANGE_LAYER") || gcode.contains("; LAYER_CHANGE")
+    let in_layers = !has_layer_marker
+    let in_custom = false
+
+    // Adaptive collinear/micro-segment merge threshold so gigantic >30 MiB G-codes stay fast & sleek
+    // while smaller G-codes keep near-100% raw segment fidelity.
+    let merge_min_len: f64 = if len > 80_000_000 {
+        0.55
+    } else if len > 25_000_000 {
+        0.35
+    } else if len > 8_000_000 {
+        0.20
+    } else {
+        0.08
+    }
+    let merge_max_span: f64 = if len > 80_000_000 { 3.5 } else { 2.0 }
+    let include_travel = len < 40_000_000
+
+    let rel_xyz = false
+    let rel_e = true
+    let cur_x = 0.0
+    let cur_y = 0.0
+    let cur_z = 0.0
+    let cur_e = 0.0
+    let cur_feat: u8 = FEAT_OUTER_WALL
+    let cur_ext: u8 = 1u8
+
+    let layers: Vec<ViewerLayer> = Vec.with_capacity(512)
+    let segs: Vec<ViewerSeg> = Vec.with_capacity(65536)
+    let cur_layer_start: u32 = 0u32
+    let cur_layer_z = 0.0
+    let have_layer = false
+    let cur_layer_seg_count: u32 = 0u32
+
+    let pos: u64 = 0
+    while pos < len {
+        let nl = gcode.find_from("\n", pos) catch { NotFound {} => len }
+        let end = if nl > pos && gcode.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let line = gcode[pos..end]
+        pos = if nl < len { nl + 1 } else { len }
+
+        if line.is_empty() { continue }
+        let b0 = line.byte(0)
+        if b0 == ';' {
+            if line.starts_with("; CHANGE_LAYER") || line.starts_with("; LAYER_CHANGE") {
+                if have_layer && cur_layer_seg_count > 0u32 {
+                    layers.push(ViewerLayer {
+                        z_mm: cur_layer_z
+                        seg_start: cur_layer_start
+                        seg_count: cur_layer_seg_count
+                    })
+                }
+                in_layers = true
+                in_custom = false
+                have_layer = true
+                cur_layer_start = segs.len().to_u32()
+                cur_layer_seg_count = 0u32
+                continue
+            }
+            if line.starts_with("; Z_HEIGHT:") {
+                let tail = line[11..line.len()].trim()
+                let zv = std.num.parse_f64(tail) catch { std.Malformed { .. } => cur_z }
+                if zv > 0.0 && zv < 500.0 {
+                    cur_layer_z = zv
+                    cur_z = zv
+                }
+                continue
+            }
+            if line.starts_with("; EXECUTABLE_BLOCK_END") {
+                break
+            }
+            if line.starts_with("; FEATURE: Custom") || line.starts_with("; TYPE: Custom") {
+                in_custom = true
+                continue
+            }
+            if line.starts_with("; FEATURE:") || line.starts_with("; TYPE:") {
+                in_custom = false
+                cur_feat = classify_viewer_feature(line, cur_feat)
+            }
+            continue
+        }
+
+        if b0 == 'M' {
+            if line.starts_with("M82") {
+                rel_e = false
+            } else if line.starts_with("M83") {
+                rel_e = true
+            } else if line.starts_with("M620 S") {
+                cur_ext = parse_toolchange_ext(line, cur_ext)
+            }
+            continue
+        }
+        if b0 == 'T' {
+            cur_ext = parse_toolchange_ext(line, cur_ext)
+            continue
+        }
+        if b0 != 'G' { continue }
+
+        if line.starts_with("G90") {
+            rel_xyz = false
+            continue
+        }
+        if line.starts_with("G91") {
+            rel_xyz = true
+            continue
+        }
+        if line.starts_with("G92") {
+            if parse_axis_after(line, 'E') is .Some(ev) {
+                cur_e = ev
+            }
+            continue
+        }
+
+        let is_g0 = line.starts_with("G0 ") || line.starts_with("G0\t")
+        let is_g1 = line.starts_with("G1 ") || line.starts_with("G1\t")
+        if !is_g0 && !is_g1 { continue }
+
+        let nx = match parse_axis_after(line, 'X') {
+            .Some(v) => if rel_xyz { cur_x + v } else { v }
+            .None => cur_x
+        }
+        let ny = match parse_axis_after(line, 'Y') {
+            .Some(v) => if rel_xyz { cur_y + v } else { v }
+            .None => cur_y
+        }
+        let nz = match parse_axis_after(line, 'Z') {
+            .Some(v) => if rel_xyz { cur_z + v } else { v }
+            .None => cur_z
+        }
+
+        let de = 0.0
+        if parse_axis_after(line, 'E') is .Some(ev) {
+            if rel_e {
+                de = ev
+                cur_e += ev
+            } else {
+                de = ev - cur_e
+                cur_e = ev
+            }
+        }
+
+        let is_extrude = is_g1 && de > 0.00001
+        if in_layers && !in_custom {
+            // If no explicit ; CHANGE_LAYER markers exist, start a new layer whenever Z rises on extrusion.
+            if !has_layer_marker && is_extrude && (!have_layer || nz > cur_layer_z + 0.04) {
+                if have_layer && cur_layer_seg_count > 0u32 {
+                    layers.push(ViewerLayer {
+                        z_mm: cur_layer_z
+                        seg_start: cur_layer_start
+                        seg_count: cur_layer_seg_count
+                    })
+                }
+                have_layer = true
+                cur_layer_z = nz
+                cur_layer_start = segs.len().to_u32()
+                cur_layer_seg_count = 0u32
+            }
+
+            let dx = nx - cur_x
+            let dy = ny - cur_y
+            let d2 = dx * dx + dy * dy
+            let in_bed = cur_x >= -2.0 && cur_x <= 258.0 && cur_y >= -2.0 && cur_y <= 258.0
+                && nx >= -2.0 && nx <= 258.0 && ny >= -2.0 && ny <= 258.0
+
+            if in_bed && d2 > 0.0001 {
+                if is_extrude {
+                    if !have_layer {
+                        have_layer = true
+                        cur_layer_z = nz
+                        cur_layer_start = segs.len().to_u32()
+                        cur_layer_seg_count = 0u32
+                    }
+                    if cur_layer_z <= 0.0 && nz > 0.0 {
+                        cur_layer_z = nz
+                    }
+                    let merged = false
+                    if cur_layer_seg_count > 0u32 && segs.len() > 0 {
+                        let last_idx = segs.len() - 1
+                        let prev = segs[last_idx]
+                        if prev.feat == cur_feat && prev.ext == cur_ext {
+                            let pdx = prev.x1 - prev.x0
+                            let pdy = prev.y1 - prev.y0
+                            let cdx = cur_x - prev.x1
+                            let cdy = cur_y - prev.y1
+                            if cdx * cdx + cdy * cdy < 0.0004 {
+                                let ndx = nx - prev.x0
+                                let ndy = ny - prev.y0
+                                let span2 = ndx * ndx + ndy * ndy
+                                if d2 < merge_min_len * merge_min_len && span2 <= merge_max_span * merge_max_span {
+                                    segs[last_idx] = ViewerSeg {
+                                        x0: prev.x0
+                                        y0: prev.y0
+                                        x1: nx
+                                        y1: ny
+                                        z: cur_layer_z
+                                        feat: prev.feat
+                                        ext: prev.ext
+                                    }
+                                    merged = true
+                                } else if span2 <= merge_max_span * merge_max_span {
+                                    let p_len2 = pdx * pdx + pdy * pdy
+                                    let dot = pdx * dx + pdy * dy
+                                    if dot > 0.0 && dot * dot > 0.98 * p_len2 * d2 {
+                                        segs[last_idx] = ViewerSeg {
+                                            x0: prev.x0
+                                            y0: prev.y0
+                                            x1: nx
+                                            y1: ny
+                                            z: cur_layer_z
+                                            feat: prev.feat
+                                            ext: prev.ext
+                                        }
+                                        merged = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !merged {
+                        segs.push(ViewerSeg {
+                            x0: cur_x
+                            y0: cur_y
+                            x1: nx
+                            y1: ny
+                            z: cur_layer_z
+                            feat: cur_feat
+                            ext: cur_ext
+                        })
+                        cur_layer_seg_count += 1u32
+                    }
+                } else if include_travel && d2 > 2.25 && have_layer {
+                    // Record significant travel jumps (>1.5mm) for optional travel overlay.
+                    segs.push(ViewerSeg {
+                        x0: cur_x
+                        y0: cur_y
+                        x1: nx
+                        y1: ny
+                        z: cur_layer_z
+                        feat: FEAT_TRAVEL
+                        ext: cur_ext
+                    })
+                    cur_layer_seg_count += 1u32
+                }
+            }
+        }
+
+        cur_x = nx
+        cur_y = ny
+        cur_z = nz
+    }
+
+    if have_layer && cur_layer_seg_count > 0u32 {
+        layers.push(ViewerLayer {
+            z_mm: cur_layer_z
+            seg_start: cur_layer_start
+            seg_count: cur_layer_seg_count
+        })
+    }
+
+    let pal_len: u64 = std.num.clamp(std.num.max(palette_hex.len(), 4), 4, 16)
+    let total_bytes = 16 + pal_len * 3 + layers.len() * 12 + segs.len() * 20
+    let out = std.bytes.Bytes.with_capacity(total_bytes)
+    out.push_str("BPT1")
+    out.push_u32_le(layers.len().to_u32())
+    out.push_u32_le(segs.len().to_u32())
+    out.push_u32_le(pal_len.to_u32())
+
+    for i in 0..pal_len {
+        let fb = viewer_default_rgb(i)
+        let (r, g, b) = if i < palette_hex.len() {
+            viewer_parse_rgb(palette_hex[i], fb)
+        } else {
+            fb
+        }
+        out.push_byte(r)
+        out.push_byte(g)
+        out.push_byte(b)
+    }
+
+    for ly in layers {
+        viewer_push_f32_le(mut out, ly.z_mm)
+        out.push_u32_le(ly.seg_start)
+        out.push_u32_le(ly.seg_count)
+    }
+
+    for s in segs {
+        viewer_push_f32_le(mut out, s.x0)
+        viewer_push_f32_le(mut out, s.y0)
+        viewer_push_f32_le(mut out, s.x1)
+        viewer_push_f32_le(mut out, s.y1)
+        let z_clamped = std.num.clamp(s.z, 0.0, 650.0)
+        let z_cmm = (z_clamped * 100.0 + 0.5).to_u16()
+        out.push_u16_le(z_cmm)
+        out.push_byte(s.feat)
+        out.push_byte(s.ext)
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Extracts `Metadata/plate_1.gcode` from a `.gcode.3mf` archive and builds `BPT1` binary toolpath data.
+pub fn build_toolpath_bin(
+    threemf_path: str,
+    palette_hex: [str],
+) -> Vec<u8> needs { std.sys.Fs } fails { SlicerError } {
+    let raw = std.sys.Fs.read(threemf_path) catch {
+        err => fail io_err("failed to read 3mf for toolpath", err)
+    }
+    let zopts = threemf_zip_options()
+    let archive = zip.Archive.from_bytes_with(raw.view_of(), zopts) catch {
+        err => fail SlicerError { message: "failed to parse 3mf zip for toolpath: ${std.text.show(err)}" }
+    }
+    let gcode_bytes = archive.bytes("Metadata/plate_1.gcode", zopts) catch {
+        err => fail SlicerError { message: "no Metadata/plate_1.gcode in archive: ${std.text.show(err)}" }
+    }
+    let gcode = std.text.from_utf8_lossy(gcode_bytes.view_of())
+    build_toolpath_bin_from_gcode(gcode, palette_hex)
+}
+
+/// Returns cached `BPT1` binary toolpath data if present on disk, otherwise builds and caches it.
+pub fn ensure_toolpath_bin_cache(
+    threemf_path: str,
+    cache_path: str,
+    palette_hex: [str],
+) -> Vec<u8> needs { std.sys.Fs } fails { SlicerError } {
+    if !cache_path.is_empty() {
+        let cached_res = try std.sys.Fs.read(cache_path)
+        if cached_res is .Ok(bytes) && bytes.len() >= 16 && bytes[0] == 'B' && bytes[1] == 'P' && bytes[2] == 'T' && bytes[3] == '1' {
+            return bytes
+        }
+    }
+    let bytes = build_toolpath_bin(threemf_path, palette_hex)?
+    if !cache_path.is_empty() {
+        let parent_res = try std.path.parent(cache_path)
+        if parent_res is .Ok(parent) {
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent) catch {
+                    std.sys.IoError { .. } => ()
+                }
+            }
+        }
+        std.sys.Fs.write(cache_path, bytes.clone()) catch {
+            std.sys.IoError { .. } => ()
+        }
+    }
+    bytes
+}

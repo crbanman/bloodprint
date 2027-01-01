@@ -65,24 +65,71 @@ priv fn dashboard_dialogs() -> str {
     <button class="accent">Upload &amp; slice</button><output></output>
   </form>
 </dialog>
-<dialog id="preview" class="large" aria-labelledby="preview-name">
-  <h2 id="preview-name" tabindex="-1" autofocus></h2>
-  <div class="details"><div id="preview-image" class="thumb"></div><div id="info"></div></div>
-  <form id="options">
-    <fieldset><legend>AMS spool <small id="required-type"></small></legend>
-      <div id="slot-choices"></div>
-    </fieldset>
-    <div class="row">
-      <label><input type="checkbox" name="bed_leveling">Bed leveling</label>
-      <label><input type="checkbox" name="flow_cali">Flow calibration</label>
-      <label><input type="checkbox" name="layer_inspect">LiDAR first layer</label>
-      <label><input type="checkbox" name="timelapse">Timelapse</label>
+<dialog id="preview" class="inspector" aria-labelledby="preview-name">
+  <div class="inspector-head">
+    <h2 id="preview-name" tabindex="-1" autofocus></h2>
+    <span id="preview-status" class="pill"></span>
+    <button type="button" id="viewer-expand" class="icon-btn" title="Toggle fullscreen">Expand</button>
+  </div>
+  <div class="inspector-grid">
+    <div class="viewer-pane">
+      <div class="viewer-bar">
+        <div class="seg" role="tablist" aria-label="Preview mode">
+          <button type="button" id="tab-model" role="tab" aria-selected="true">Model 3D</button>
+          <button type="button" id="tab-layers" role="tab" aria-selected="false">Sliced Layers</button>
+          <button type="button" id="tab-thumb" role="tab" aria-selected="false">2D</button>
+        </div>
+        <div class="seg" id="viewer-submode">
+          <button type="button" id="sub-a" aria-pressed="true">Colors</button>
+          <button type="button" id="sub-b" aria-pressed="false">Overhangs</button>
+        </div>
+        <div class="cam-btns">
+          <button type="button" data-cam="iso">Iso</button>
+          <button type="button" data-cam="top">Top</button>
+          <button type="button" data-cam="front">Front</button>
+          <button type="button" data-cam="side">Side</button>
+        </div>
+      </div>
+      <div class="viewer-stage">
+        <canvas id="viewer-canvas"></canvas>
+        <div id="preview-image" class="thumb viewer-thumb" hidden></div>
+        <div id="viewer-overlay" hidden>Loading 3D preview…</div>
+        <div class="viewer-hint">Drag: orbit · Right-drag: pan · Scroll: zoom</div>
+      </div>
+      <div id="layer-controls" hidden>
+        <div class="scrubber-row">
+          <button type="button" id="layer-l1" title="Jump to Layer 1">L1</button>
+          <button type="button" id="layer-prev" aria-label="Previous layer">−</button>
+          <input type="range" id="layer-slider" min="1" max="1" value="1" aria-label="Layer scrubber">
+          <button type="button" id="layer-next" aria-label="Next layer">+</button>
+          <span id="layer-readout" class="mono"></span>
+        </div>
+        <div id="feature-legend"></div>
+      </div>
     </div>
-  </form>
-  <output id="prepared"></output>
-  <div id="job-reason"><span></span><button class="link accent" data-open="controls" hidden>Check plate</button></div>
-  <output id="job-progress"></output>
-  <div class="row job-actions"><button id="prepare">Prepare</button><button id="start" class="accent" disabled>Approve &amp; start</button><button id="remove" class="danger push">Remove job</button></div>
+    <div class="inspector-side">
+      <div id="advisories" hidden></div>
+      <div id="metrics-grid"></div>
+      <div id="settings-chips"></div>
+      <div id="filament-breakdown" hidden></div>
+      <div id="info" hidden></div>
+      <form id="options">
+        <fieldset><legend>AMS spool <small id="required-type"></small></legend>
+          <div id="slot-choices"></div>
+        </fieldset>
+        <div class="row">
+          <label><input type="checkbox" name="bed_leveling">Bed leveling</label>
+          <label><input type="checkbox" name="flow_cali">Flow calibration</label>
+          <label><input type="checkbox" name="layer_inspect">LiDAR first layer</label>
+          <label><input type="checkbox" name="timelapse">Timelapse</label>
+        </div>
+      </form>
+      <output id="prepared"></output>
+      <div id="job-reason"><span></span><button class="link accent" data-open="controls" hidden>Check plate</button></div>
+      <output id="job-progress"></output>
+      <div class="row job-actions"><button id="prepare">Prepare</button><button id="start" class="accent" disabled>Approve &amp; start</button><button id="remove" class="danger push">Remove job</button></div>
+    </div>
+  </div>
 </dialog>
 "##
 }

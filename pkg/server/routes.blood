@@ -40,6 +40,8 @@ priv const RT_SD_LIST: u32 = 35
 priv const RT_SD_DELETE: u32 = 36
 priv const RT_FONT_SANS: u32 = 37
 priv const RT_FONT_MONO: u32 = 38
+priv const RT_JOB_MESH_BIN: u32 = 39
+priv const RT_JOB_TOOLPATH_BIN: u32 = 40
 
 @derive(std.Json)
 priv struct ApiErrorBody {
@@ -356,6 +358,8 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Delete, "/api/jobs/{id}", RT_DELETE_JOB)?
     b.add(.Get, "/api/jobs/{id}/info", RT_JOB_INFO)?
     b.add(.Get, "/api/jobs/{id}/thumbnail", RT_JOB_THUMBNAIL)?
+    b.add(.Get, "/api/jobs/{id}/mesh.bin", RT_JOB_MESH_BIN)?
+    b.add(.Get, "/api/jobs/{id}/toolpath.bin", RT_JOB_TOOLPATH_BIN)?
     b.add(.Post, "/api/jobs/{id}/prepare", RT_PREPARE_JOB)?
     b.add(.Post, "/api/jobs/{id}/start", RT_START_JOB)?
     b.add(.Get, "/api/events", RT_LIST_EVENTS)?
@@ -740,6 +744,11 @@ priv fn handle_delete_job(
     let sliced_dir = std.path.join(cfg.data_dir, "sliced")
     remove_file_if_inside(sliced_dir, job.sliced_3mf_path)
     remove_file_if_inside(sliced_dir, job.thumbnail_path)
+    let safe_id = sanitize_filename(job_id) catch { ServerError { .. } => "" }
+    if !safe_id.is_empty() {
+        remove_file_if_inside(sliced_dir, std.path.join(sliced_dir, "$safe_id.mesh.bin"))
+        remove_file_if_inside(sliced_dir, std.path.join(sliced_dir, "$safe_id.toolpath.bin"))
+    }
     let _ = try {
         let _ev = st.append_event("job.deleted", "Removed job: ${job.name}", "{\"id\":\"$job_id\"}", now_ms())?
         ()
@@ -833,6 +842,92 @@ priv fn handle_job_thumbnail(
         "image/png"
     }
     http.Response.bytes(200, move bytes).with_content_type(ct)
+}
+
+priv fn job_palette_colors(job: core.PrintJob) -> Vec<str> needs { std.sys.Fs } {
+    let cols: Vec<str> = []
+    if !job.filaments.is_empty() {
+        for f in job.filaments {
+            let hx = f.color_hex.trim()
+            if !hx.is_empty() {
+                cols.push(hx)
+            } else {
+                cols.push("#94A3B8")
+            }
+        }
+        return cols
+    }
+    if !job.sliced_3mf_path.is_empty() {
+        if (try slicer.inspect_model_info(job.sliced_3mf_path)) is .Ok(info) {
+            for f in info.filaments {
+                let hx = f.color_hex.trim()
+                if !hx.is_empty() {
+                    cols.push(hx)
+                } else {
+                    cols.push("#94A3B8")
+                }
+            }
+        }
+    }
+    cols
+}
+
+priv fn handle_job_mesh_bin(
+    cfg: core.AppConfig,
+    st: store.Store,
+    job_id: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let maybe_job = try {
+        st.get_job(job_id)?
+    } catch {
+        store.StoreError { message } => return json_error(500, message)
+    }
+    let .Some(job) = maybe_job else {
+        return json_error(404, "Job not found")
+    }
+    let model_path = if !job.sliced_3mf_path.is_empty() && (std.sys.Fs.exists(job.sliced_3mf_path) catch { std.sys.IoError { .. } => false }) {
+        job.sliced_3mf_path.clone()
+    } else if !job.source_path.is_empty() && (std.sys.Fs.exists(job.source_path) catch { std.sys.IoError { .. } => false }) {
+        job.source_path.clone()
+    } else {
+        return json_error(404, "Job has no mesh file available")
+    }
+    let palette = job_palette_colors(job)
+    let safe_id = sanitize_filename(job_id) catch { ServerError { .. } => "" }
+    let cache_path = if safe_id.is_empty() { "" } else { std.path.join(std.path.join(cfg.data_dir, "sliced"), "$safe_id.mesh.bin") }
+    let bytes = mesh.ensure_mesh_bin_cache(model_path, cache_path, palette.view_of()) catch {
+        mesh.MeshError { message } => return json_error(422, "3D mesh preview unavailable: $message")
+    }
+    http.Response.bytes(200, move bytes)
+        .with_content_type("application/octet-stream")
+        .with_header("Cache-Control", "public, max-age=3600")
+}
+
+priv fn handle_job_toolpath_bin(
+    cfg: core.AppConfig,
+    st: store.Store,
+    job_id: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let maybe_job = try {
+        st.get_job(job_id)?
+    } catch {
+        store.StoreError { message } => return json_error(500, message)
+    }
+    let .Some(job) = maybe_job else {
+        return json_error(404, "Job not found")
+    }
+    if job.sliced_3mf_path.is_empty() {
+        return json_error(404, "Job has no sliced toolpath")
+    }
+    let palette = job_palette_colors(job)
+    let safe_id = sanitize_filename(job_id) catch { ServerError { .. } => "" }
+    let cache_path = if safe_id.is_empty() { "" } else { std.path.join(std.path.join(cfg.data_dir, "sliced"), "$safe_id.toolpath.bin") }
+    let bytes = slicer.ensure_toolpath_bin_cache(job.sliced_3mf_path, cache_path, palette.view_of()) catch {
+        slicer.SlicerError { message } => return json_error(422, "Sliced toolpath preview unavailable: $message")
+    }
+    http.Response.bytes(200, move bytes)
+        .with_content_type("application/octet-stream")
+        .with_header("Cache-Control", "public, max-age=3600")
 }
 
 priv fn handle_events_stream(
@@ -1150,6 +1245,14 @@ pub fn handle_api_request_with_bridge(
         RT_JOB_THUMBNAIL => {
             let id = req.param(0) ?? ""
             handle_job_thumbnail(cfg, st, id)
+        }
+        RT_JOB_MESH_BIN => {
+            let id = req.param(0) ?? ""
+            handle_job_mesh_bin(cfg, st, id)
+        }
+        RT_JOB_TOOLPATH_BIN => {
+            let id = req.param(0) ?? ""
+            handle_job_toolpath_bin(cfg, st, id)
         }
         RT_PREPARE_JOB => {
             let id = req.param(0) ?? ""
