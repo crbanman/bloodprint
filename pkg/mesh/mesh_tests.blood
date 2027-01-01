@@ -1,0 +1,131 @@
+namespace mesh
+
+priv fn make_test_cube_mesh() -> MeshData {
+    // 20x20x10 cube with two sharp "horns" on top (4x4x10 each) to test flood fill, peaks, and 3MF export.
+    let verts: Vec<Vec3> = [
+        // Base cube (0..7)
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        Vec3 { x: 20.0, y: 0.0, z: 0.0 }
+        Vec3 { x: 20.0, y: 20.0, z: 0.0 }
+        Vec3 { x: 0.0, y: 20.0, z: 0.0 }
+        Vec3 { x: 0.0, y: 0.0, z: 10.0 }
+        Vec3 { x: 20.0, y: 0.0, z: 10.0 }
+        Vec3 { x: 20.0, y: 20.0, z: 10.0 }
+        Vec3 { x: 0.0, y: 20.0, z: 10.0 }
+        // Detached peak pyramid ("horn") at Z=10..20 (8..12)
+        Vec3 { x: 6.0, y: 8.0, z: 10.0 }
+        Vec3 { x: 10.0, y: 8.0, z: 10.0 }
+        Vec3 { x: 10.0, y: 12.0, z: 10.0 }
+        Vec3 { x: 6.0, y: 12.0, z: 10.0 }
+        Vec3 { x: 8.0, y: 10.0, z: 22.0 }
+    ]
+    let tris: Vec<Tri> = [
+        // Base cube (12 tris)
+        Tri { v0: 0, v1: 2, v2: 1 }, Tri { v0: 0, v1: 3, v2: 2 }
+        Tri { v0: 4, v1: 5, v2: 6 }, Tri { v0: 4, v1: 6, v2: 7 }
+        Tri { v0: 0, v1: 1, v2: 5 }, Tri { v0: 0, v1: 5, v2: 4 }
+        Tri { v0: 1, v1: 2, v2: 6 }, Tri { v0: 1, v1: 6, v2: 5 }
+        Tri { v0: 2, v1: 3, v2: 7 }, Tri { v0: 2, v1: 7, v2: 6 }
+        Tri { v0: 3, v1: 0, v2: 4 }, Tri { v0: 3, v1: 4, v2: 7 }
+        // Horn pyramid (6 tris)
+        Tri { v0: 8, v1: 10, v2: 9 }, Tri { v0: 8, v1: 11, v2: 10 }
+        Tri { v0: 8, v1: 9, v2: 12 }, Tri { v0: 9, v1: 10, v2: 12 }
+        Tri { v0: 10, v1: 11, v2: 12 }, Tri { v0: 11, v1: 8, v2: 12 }
+    ]
+    let colors: Vec<u8> = []
+    for _i in 0..tris.len() {
+        colors.push(1u8)
+    }
+    MeshData { name: "test_cube", verts: move verts, tris: move tris, colors: move colors }
+}
+
+test "paint_color_encode_and_decode_roundtrip" {
+    assert(encode_paint_color(1) == "4")
+    assert(encode_paint_color(2) == "8")
+    assert(encode_paint_color(3) == "0C")
+    assert(encode_paint_color(4) == "1C")
+    assert(decode_paint_color("4") == 1)
+    assert(decode_paint_color("8") == 2)
+    assert(decode_paint_color("0C") == 3)
+    assert(decode_paint_color("1C") == 4)
+}
+
+test "stl_and_3mf_roundtrip_preserves_geometry_and_paint_colors" {
+    provide { std.sys.MemFs } {
+        let m = make_test_cube_mesh()
+        // Paint the 6 horn triangles as extruder 2
+        for i in 12..18u64 {
+            m.colors[i] = 2u8
+        }
+        let sz_3mf = export_3mf(m, "/work/painted.3mf", ["#482960", "#FFFFFF"])?
+        assert(sz_3mf > 100)
+
+        let reloaded = load_mesh("/work/painted.3mf")?
+        assert(reloaded.tris.len() == 18)
+        let ext2_count: u64 = 0
+        for c in reloaded.colors {
+            if c == 2u8 { ext2_count += 1 }
+        }
+        assert(ext2_count == 6)
+
+        let sz_stl = export_stl(m, "/work/cube.stl")?
+        assert(sz_stl == 84 + 18 * 50)
+        let from_stl = load_mesh("/work/cube.stl")?
+        assert(from_stl.tris.len() == 18)
+        assert(from_stl.verts.len() == 13) // vertex welding restores shared vertices
+    }
+}
+
+test "warm_session_transforms_paint_flood_contact_sheet_and_rollback" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let m = make_test_cube_mesh()
+        let _ = export_stl(m, "/in/horn_cube.stl")?
+
+        let hub = MeshHub.new()
+        defer hub.release()
+
+        let (summary, insp) = hub.open_session("demo", "/in/horn_cube.stl", ["#482960", "#FFFFFF"])?
+        assert(summary.session == "demo")
+        assert(insp.triangle_count == 18)
+        assert(insp.component_count == 2)
+
+        // Run fit_bed + query_peaks + paint_flood on horn + contact_sheet + export_3mf in one batch!
+        let run1 = hub.run_ops(
+            "demo",
+            [
+                MeshOp { op: "fit_bed", max_scale: .Some(2.0), clear_lidar: .Some(true), clear_cutter: .Some(true) }
+                MeshOp { op: "snapshot_save", name: .Some("fitted") }
+                MeshOp { op: "query_peaks", limit: .Some(5) }
+                MeshOp { op: "paint_z_range", min_z: .Some(21.0), max_z: .Some(100.0), extruder: .Some(2) }
+                MeshOp { op: "contact_sheet", shading: .Some("filament"), tile_size: .Some(240), out_path: .Some("/out/sheet.png") }
+                MeshOp { op: "export_3mf", out_path: .Some("/out/painted.3mf") }
+            ],
+            false,
+            "/out",
+        )?
+        assert(!run1.rolled_back)
+        assert(run1.preview_paths.len() == 1)
+        assert(std.sys.Fs.exists("/out/sheet.png")?)
+        assert(std.sys.Fs.exists("/out/painted.3mf")?)
+        assert(run1.final_inspect.fits_bed)
+        assert(run1.final_inspect.clears_cutter_zone)
+        assert(run1.final_inspect.clears_lidar_strip)
+        assert(run1.final_inspect.extruders.len() == 2)
+
+        // Verify atomic rollback on bad op leaves session intact.
+        let bad = try hub.run_ops(
+            "demo",
+            [
+                MeshOp { op: "paint_clear", extruder: .Some(1) }
+                MeshOp { op: "nonexistent_op" }
+            ],
+            false,
+            "/out",
+        )
+        assert(bad.is_err())
+
+        let after_err = hub.run_ops("demo", [MeshOp { op: "inspect" }], true, "/out")?
+        assert(after_err.final_inspect.extruders.len() == 2) // paint_clear was rolled back!
+        assert(hub.close_session("demo")?)
+    }
+}

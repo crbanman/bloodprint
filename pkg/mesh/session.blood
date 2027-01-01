@@ -1,0 +1,479 @@
+namespace mesh
+
+priv struct MeshSession {
+    pub name: str
+    pub source_path: str
+    pub mesh: MeshData
+    pub filament_colors: Vec<str>
+    pub snapshots: Map<str, MeshSnapshot>
+    pub last_used_ms: u64
+}
+
+priv struct MeshHubInner {
+    pub sessions: Map<str, MeshSession>
+}
+
+/// Shareable warm in-memory mesh workbench hub (Baku-style named sessions with snapshots and atomic rollback).
+pub linear struct MeshHub {
+    priv inner: std.sync.Shared<std.sync.Mutex<MeshHubInner>>
+}
+
+pub fn MeshHub.new() -> MeshHub {
+    MeshHub {
+        inner: std.sync.Shared.new_mutex(MeshHubInner {
+            sessions: Map.new()
+        })
+    }
+}
+
+pub fn MeshHub.share(h: MeshHub) -> MeshHub {
+    MeshHub { inner: h.inner.share() }
+}
+
+pub fn MeshHub.release(move h: MeshHub) {
+    let MeshHub { inner } = move h
+    let _ = std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn take_snapshot(m: MeshData) -> MeshSnapshot {
+    MeshSnapshot {
+        verts: m.verts.clone()
+        tris: m.tris.clone()
+        colors: m.colors.clone()
+    }
+}
+
+priv fn apply_snapshot(mut m: MeshData, snap: MeshSnapshot) {
+    m.verts = snap.verts.clone()
+    m.tris = snap.tris.clone()
+    m.colors = snap.colors.clone()
+    m.invalidate_topology()
+}
+
+priv fn now_ms_safe() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+priv fn normalize_session_name(raw: str) -> str fails { MeshError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        return "default"
+    }
+    if s.len() > 64 {
+        fail MeshError { message: "Session name too long (max 64 chars)" }
+    }
+    s
+}
+
+/// Opens (or replaces) a named warm mesh session from any `.stl` or `.3mf` file and runs an initial inspection.
+pub fn MeshHub.open_session(
+    h: MeshHub,
+    session_name_in: str,
+    input_path: str,
+    filament_colors: [str],
+) -> (SessionSummary, MeshInspectResult) needs { std.sys.Fs, std.sys.Clock } fails { MeshError } {
+    let sname = normalize_session_name(session_name_in)?
+    let loaded = load_mesh(input_path)?
+    let colors: Vec<str> = if filament_colors.is_empty() {
+        ["#482960", "#FFFFFF", "#FEC600", "#F55A74"]
+    } else {
+        let out: Vec<str> = []
+        for c in filament_colors {
+            out.push(c.clone())
+        }
+        out
+    }
+
+    let insp = inspect_mesh(mut loaded, colors.view_of())
+    let base_snap = take_snapshot(loaded)
+    let snaps: Map<str, MeshSnapshot> = Map.new()
+    snaps.insert("initial", move base_snap)
+
+    let summary = SessionSummary {
+        session: sname.clone()
+        source_path: input_path.clone()
+        vertex_count: loaded.verts.len()
+        triangle_count: loaded.tris.len()
+        snapshots: ["initial"]
+        filament_colors: colors.clone()
+    }
+
+    let ts = now_ms_safe()
+    std.sync.Shared.with_mutex(h.inner, { mut inner =>
+        inner.sessions.insert(
+            sname.clone(),
+            MeshSession {
+                name: sname
+                source_path: input_path.clone()
+                mesh: move loaded
+                filament_colors: move colors
+                snapshots: move snaps
+                last_used_ms: ts
+            },
+        )
+    })
+
+    (summary, insp)
+}
+
+pub fn MeshHub.list_sessions(h: MeshHub) -> Vec<SessionSummary> {
+    std.sync.Shared.with_mutex(h.inner, { inner =>
+        let out: Vec<SessionSummary> = []
+        for k in inner.sessions.keys_view() {
+            if inner.sessions.get_view(k) is .Some(sess) {
+                let snap_names: Vec<str> = []
+                for sk in sess.snapshots.keys_view() {
+                    snap_names.push(sk.clone())
+                }
+                out.push(SessionSummary {
+                    session: sess.name.clone()
+                    source_path: sess.source_path.clone()
+                    vertex_count: sess.mesh.verts.len()
+                    triangle_count: sess.mesh.tris.len()
+                    snapshots: snap_names
+                    filament_colors: sess.filament_colors.clone()
+                })
+            }
+        }
+        out
+    })
+}
+
+pub fn MeshHub.close_session(h: MeshHub, session_name_in: str) -> bool fails { MeshError } {
+    let sname = normalize_session_name(session_name_in)?
+    std.sync.Shared.with_mutex(h.inner, { mut inner =>
+        inner.sessions.remove(sname).is_some()
+    })
+}
+
+priv fn execute_one_op(
+    mut sess: MeshSession,
+    op: MeshOp,
+    scratch_dir: str,
+    round_ts: u64,
+    op_idx: u64,
+    mut preview_paths: Vec<str>,
+) -> MeshOpOutcome needs { std.sys.Fs } fails { MeshError } {
+    let kind = std.text.ascii_lower_str(op.op.trim())
+    if kind == "inspect" {
+        let insp = inspect_mesh(mut sess.mesh, sess.filament_colors.view_of())
+        return MeshOpOutcome {
+            op: kind
+            summary: "${insp.triangle_count} tris, ${insp.component_count} shells, ${insp.bounds.size_x}x${insp.bounds.size_y}x${insp.bounds.size_z}mm"
+            inspect: .Some(insp)
+        }
+    } else if kind == "set_colors" {
+        if op.filament_colors is .Some(cols) {
+            sess.filament_colors = cols.clone()
+        }
+        return MeshOpOutcome {
+            op: kind
+            summary: "Updated session filament palette (${sess.filament_colors.len()} colors)"
+        }
+    } else if kind == "snapshot_save" {
+        let snap_name = (op.name ?? "snap_$op_idx").trim()
+        sess.snapshots.insert(snap_name.clone(), take_snapshot(sess.mesh))
+        return MeshOpOutcome {
+            op: kind
+            summary: "Saved snapshot '$snap_name'"
+        }
+    } else if kind == "snapshot_restore" {
+        let snap_name = (op.name ?? "initial").trim()
+        let .Some(snap) = sess.snapshots.lookup(snap_name) else {
+            fail MeshError { message: "Snapshot '$snap_name' not found in session '${sess.name}'" }
+        }
+        apply_snapshot(mut sess.mesh, snap)
+        return MeshOpOutcome {
+            op: kind
+            summary: "Restored snapshot '$snap_name'"
+        }
+    } else if kind == "query_components" {
+        let lim = op.limit ?? 30
+        let comps = query_components(mut sess.mesh, lim)
+        return MeshOpOutcome {
+            op: kind
+            summary: "Found ${sess.mesh.comp_count} connected component(s) (returning ${comps.len()})"
+            components: .Some(comps)
+        }
+    } else if kind == "query_peaks" {
+        let lim = op.limit ?? 20
+        let peaks = query_peaks(mut sess.mesh, op.min_z, lim)
+        return MeshOpOutcome {
+            op: kind
+            summary: "Found ${peaks.len()} high-Z protrusion peak(s)"
+            peaks: .Some(peaks)
+        }
+    } else if kind == "section" {
+        let z = op.z_mm ?? 0.2
+        let sec = section_z(sess.mesh, z)
+        return MeshOpOutcome {
+            op: kind
+            summary: "Z=${sec.z_mm}mm section: ${sec.crossing_triangles} crossing tris, ~${sec.approx_perimeter_mm}mm perimeter"
+            section: .Some(sec)
+        }
+    } else if kind == "scale" {
+        let b = compute_bounds(sess.mesh)
+        let (sx, sy, sz): (f64, f64, f64) = if op.factor is .Some(f) {
+            (f, f, f)
+        } else if op.target_x is .Some(tx) && b.size_x > 0.001 {
+            let f = tx / b.size_x
+            (f, f, f)
+        } else if op.target_y is .Some(ty) && b.size_y > 0.001 {
+            let f = ty / b.size_y
+            (f, f, f)
+        } else if op.target_z is .Some(tz) && b.size_z > 0.001 {
+            let f = tz / b.size_z
+            (f, f, f)
+        } else {
+            (op.sx ?? 1.0, op.sy ?? 1.0, op.sz ?? 1.0)
+        }
+        transform_scale(mut sess.mesh, sx, sy, sz)?
+        let nb = compute_bounds(sess.mesh)
+        return MeshOpOutcome {
+            op: kind
+            summary: "Scaled (${core.round2(sx)}, ${core.round2(sy)}, ${core.round2(sz)}) -> ${nb.size_x}x${nb.size_y}x${nb.size_z}mm"
+        }
+    } else if kind == "rotate" {
+        let rx = op.rx ?? 0.0
+        let ry = op.ry ?? 0.0
+        let rz = op.rz ?? 0.0
+        transform_rotate(mut sess.mesh, rx, ry, rz)
+        let nb = compute_bounds(sess.mesh)
+        return MeshOpOutcome {
+            op: kind
+            summary: "Rotated (${rx}, ${ry}, ${rz}) deg -> ${nb.size_x}x${nb.size_y}x${nb.size_z}mm"
+        }
+    } else if kind == "translate" {
+        let dx = op.dx ?? 0.0
+        let dy = op.dy ?? 0.0
+        let dz = op.dz ?? 0.0
+        transform_translate(mut sess.mesh, dx, dy, dz)
+        return MeshOpOutcome {
+            op: kind
+            summary: "Translated (${dx}, ${dy}, ${dz}) mm"
+        }
+    } else if kind == "lay_flat" {
+        transform_lay_flat(mut sess.mesh)
+        return MeshOpOutcome { op: kind, summary: "Snapped min_z to 0.0mm" }
+    } else if kind == "center_on_bed" {
+        transform_center_on_bed(mut sess.mesh)
+        return MeshOpOutcome { op: kind, summary: "Centered on 256x256mm X1C bed at Z=0" }
+    } else if kind == "fit_bed" {
+        let margin = op.margin_mm ?? 6.0
+        let clr_cut = op.clear_cutter ?? true
+        let clr_lid = op.clear_lidar ?? true
+        let step = op.angle_step_deg ?? 5.0
+        let res = transform_fit_bed(mut sess.mesh, margin, clr_cut, clr_lid, op.max_scale, step)?
+        return MeshOpOutcome {
+            op: kind
+            summary: "Fit bed: rot_z=${res.applied_rotation_deg}deg, scale=${res.applied_scale}x -> ${res.bounds.size_x}x${res.bounds.size_y}x${res.bounds.size_z}mm (cutter_clear=${res.clears_cutter_zone}, lidar_clear=${res.clears_lidar_strip})"
+            fit_bed: .Some(res)
+        }
+    } else if kind == "keep_components" {
+        let ids = op.component_ids ?? []
+        let kept = filter_components(mut sess.mesh, ids.view_of(), true)?
+        return MeshOpOutcome { op: kind, summary: "Kept ${kept} triangles from ${ids.len()} component(s)", affected_triangles: kept }
+    } else if kind == "drop_components" {
+        let ids = op.component_ids ?? []
+        let kept = filter_components(mut sess.mesh, ids.view_of(), false)?
+        return MeshOpOutcome { op: kind, summary: "Dropped ${ids.len()} component(s); ${kept} triangles remain", affected_triangles: kept }
+    } else if kind == "paint_clear" {
+        let ext = op.extruder ?? 1
+        let n = paint_clear(mut sess.mesh, op.from_extruder, ext)
+        return MeshOpOutcome { op: kind, summary: "Cleared $n triangle(s) to extruder $ext", affected_triangles: n }
+    } else if kind == "paint_component" {
+        let ext = op.extruder ?? 2
+        let ids = op.component_ids ?? []
+        let n = paint_components(mut sess.mesh, ids.view_of(), ext)
+        return MeshOpOutcome { op: kind, summary: "Painted $n triangle(s) across ${ids.len()} component(s) with extruder $ext", affected_triangles: n }
+    } else if kind == "paint_box" {
+        let ext = op.extruder ?? 2
+        let .Some(bmin) = op.min else { fail MeshError { message: "paint_box requires min" } }
+        let .Some(bmax) = op.max else { fail MeshError { message: "paint_box requires max" } }
+        let n = paint_box(mut sess.mesh, bmin, bmax, ext)
+        return MeshOpOutcome { op: kind, summary: "Painted $n triangle(s) in box with extruder $ext", affected_triangles: n }
+    } else if kind == "paint_sphere" {
+        let ext = op.extruder ?? 2
+        let .Some(center) = op.center else { fail MeshError { message: "paint_sphere requires center" } }
+        let .Some(radius) = op.radius else { fail MeshError { message: "paint_sphere requires radius" } }
+        let n = paint_sphere(mut sess.mesh, center, radius, ext)
+        return MeshOpOutcome { op: kind, summary: "Painted $n triangle(s) in sphere (r=${radius}mm) with extruder $ext", affected_triangles: n }
+    } else if kind == "paint_cylinder" {
+        let ext = op.extruder ?? 2
+        let .Some(center) = op.center else { fail MeshError { message: "paint_cylinder requires center" } }
+        let .Some(radius) = op.radius else { fail MeshError { message: "paint_cylinder requires radius" } }
+        let z0 = op.min_z ?? -1e6
+        let z1 = op.max_z ?? 1e6
+        let n = paint_cylinder(mut sess.mesh, center, radius, z0, z1, ext)
+        return MeshOpOutcome { op: kind, summary: "Painted $n triangle(s) in cylinder with extruder $ext", affected_triangles: n }
+    } else if kind == "paint_z_range" {
+        let ext = op.extruder ?? 2
+        let z0 = op.min_z ?? 0.0
+        let z1 = op.max_z ?? 1e6
+        let n = paint_z_range(mut sess.mesh, z0, z1, ext, op.min, op.max)
+        return MeshOpOutcome { op: kind, summary: "Painted $n triangle(s) in Z=[$z0..$z1] with extruder $ext", affected_triangles: n }
+    } else if kind == "paint_plane" {
+        let ext = op.extruder ?? 2
+        let .Some(origin) = op.origin else { fail MeshError { message: "paint_plane requires origin" } }
+        let .Some(normal) = op.normal else { fail MeshError { message: "paint_plane requires normal" } }
+        let n = paint_plane(mut sess.mesh, origin, normal, ext, op.min, op.max, op.max_radius)
+        return MeshOpOutcome { op: kind, summary: "Painted $n triangle(s) on positive side of plane with extruder $ext", affected_triangles: n }
+    } else if kind == "paint_flood" {
+        let ext = op.extruder ?? 2
+        let .Some(seed) = op.seed else { fail MeshError { message: "paint_flood requires seed" } }
+        let crease = op.crease_deg ?? 35.0
+        let n = paint_flood(mut sess.mesh, seed, ext, crease, op.max_radius, op.min_z, op.max_z, op.min, op.max)
+        return MeshOpOutcome { op: kind, summary: "Flood-painted $n triangle(s) from seed (crease=${crease}deg) with extruder $ext", affected_triangles: n }
+    } else if kind == "paint_dilate" {
+        let ext = op.extruder ?? 2
+        let rings = op.rings ?? 1
+        let n = paint_dilate(mut sess.mesh, ext, rings)
+        return MeshOpOutcome { op: kind, summary: "Dilated extruder $ext by $rings ring(s) (+$n tris)", affected_triangles: n }
+    } else if kind == "paint_erode" {
+        let ext = op.extruder ?? 2
+        let fb = op.from_extruder ?? 1
+        let rings = op.rings ?? 1
+        let n = paint_erode(mut sess.mesh, ext, fb, rings)
+        return MeshOpOutcome { op: kind, summary: "Eroded extruder $ext by $rings ring(s) (-$n tris)", affected_triangles: n }
+    } else if kind == "paint_smooth" {
+        let rings = op.rings ?? 1
+        let n = paint_smooth(mut sess.mesh, rings)
+        return MeshOpOutcome { op: kind, summary: "Smoothed paint seams ($rings pass(es), $n tris flipped)", affected_triangles: n }
+    } else if kind == "subdivide_boundary" {
+        let passes = op.passes ?? 1
+        let n = subdivide_boundary(mut sess.mesh, passes)
+        return MeshOpOutcome { op: kind, summary: "Subdivided color boundary ($passes pass(es), +$n tris)", affected_triangles: n }
+    } else if kind == "contact_sheet" {
+        let shading = op.shading ?? "filament"
+        let tile = op.tile_size ?? 400
+        let views = op.views ?? []
+        let png = render_contact_sheet_png(mut sess.mesh, views.view_of(), shading, sess.filament_colors.view_of(), tile)?
+        let out_p = match op.out_path {
+            .Some(p) => if p.trim().is_empty() {
+                std.path.join(scratch_dir, "${sess.name}_sheet_${round_ts}_${op_idx}.png")
+            } else {
+                p.trim()
+            }
+            .None => std.path.join(scratch_dir, "${sess.name}_sheet_${round_ts}_${op_idx}.png")
+        }
+        let par_res = try std.path.parent(out_p)
+        if par_res is .Ok(par) {
+            if !par.is_empty() {
+                std.sys.Fs.make_dir_all(par) catch {
+                    err => fail MeshError { message: "Failed to create directory '$par': ${std.text.show(err.kind)}" }
+                }
+            }
+        }
+        std.sys.Fs.write(out_p, png) catch {
+            err => fail MeshError { message: "Failed to write contact sheet '$out_p': ${std.text.show(err.kind)}" }
+        }
+        preview_paths.push(out_p.clone())
+        return MeshOpOutcome {
+            op: kind
+            summary: "Rendered contact sheet ($shading, ${tile}px tiles) -> $out_p"
+            output_path: out_p
+        }
+    } else if kind == "export_3mf" {
+        let out_p = match op.out_path {
+            .Some(p) => if p.trim().is_empty() {
+                std.path.join(scratch_dir, "${sess.name}_${round_ts}.3mf")
+            } else {
+                p.trim()
+            }
+            .None => std.path.join(scratch_dir, "${sess.name}_${round_ts}.3mf")
+        }
+        let sz = export_3mf(sess.mesh, out_p, sess.filament_colors.view_of())?
+        return MeshOpOutcome {
+            op: kind
+            summary: "Exported multicolor 3MF ($sz bytes) -> $out_p"
+            output_path: out_p
+        }
+    } else if kind == "export_stl" {
+        let out_p = match op.out_path {
+            .Some(p) => if p.trim().is_empty() {
+                std.path.join(scratch_dir, "${sess.name}_${round_ts}.stl")
+            } else {
+                p.trim()
+            }
+            .None => std.path.join(scratch_dir, "${sess.name}_${round_ts}.stl")
+        }
+        let sz = export_stl(sess.mesh, out_p)?
+        return MeshOpOutcome {
+            op: kind
+            summary: "Exported binary STL ($sz bytes) -> $out_p"
+            output_path: out_p
+        }
+    } else {
+        fail MeshError { message: "Unknown mesh op '$kind'" }
+    }
+}
+
+/// Runs an ordered batch of operations on a warm session with Baku-style atomic rollback on error
+/// (or when `dry_run: true`).
+pub fn MeshHub.run_ops(
+    h: MeshHub,
+    session_name_in: str,
+    ops: [MeshOp],
+    dry_run: bool,
+    scratch_dir: str,
+) -> MeshRunResult needs { std.sys.Fs, std.sys.Clock } fails { MeshError } {
+    let sname = normalize_session_name(session_name_in)?
+    let ts = now_ms_safe()
+    std.sys.Fs.make_dir_all(scratch_dir) catch {
+        err => fail MeshError { message: "Failed to create scratch dir '$scratch_dir': ${std.text.show(err.kind)}" }
+    }
+
+    // Take session out of map so heavy ops/renders don't hold the hub mutex for other sessions.
+    let maybe_sess: Option<MeshSession> = std.sync.Shared.with_mutex(h.inner, { mut inner =>
+        inner.sessions.remove(sname.clone())
+    })
+    let .Some(sess) = move maybe_sess else {
+        fail MeshError { message: "Mesh session '$sname' is not open (call mesh_open first)" }
+    }
+
+    let rollback_snap = take_snapshot(sess.mesh)
+    let rollback_colors = sess.filament_colors.clone()
+    let outcomes: Vec<MeshOpOutcome> = []
+    let previews: Vec<str> = []
+    let err_opt: Option<MeshError> = .None
+
+    for i in 0..ops.len() {
+        let res = try execute_one_op(mut sess, ops[i], scratch_dir, ts, i, mut previews)
+        match res {
+            .Ok(outcome) => outcomes.push(outcome)
+            .Err(e) => {
+                err_opt = .Some(e)
+                break
+            }
+        }
+    }
+
+    let rolled_back = false
+    if err_opt.is_some() || dry_run {
+        apply_snapshot(mut sess.mesh, rollback_snap)
+        sess.filament_colors = rollback_colors
+        rolled_back = true
+    }
+
+    let final_insp = inspect_mesh(mut sess.mesh, sess.filament_colors.view_of())
+    sess.last_used_ms = now_ms_safe()
+
+    // Put warm session back into hub.
+    std.sync.Shared.with_mutex(h.inner, { mut inner =>
+        inner.sessions.insert(sname.clone(), move sess)
+    })
+
+    if err_opt is .Some(e) {
+        fail MeshError { message: "${e.message} (session '$sname' rolled back cleanly)" }
+    }
+
+    MeshRunResult {
+        session: sname
+        dry_run: dry_run
+        rolled_back: rolled_back
+        results: outcomes
+        preview_paths: previews
+        final_inspect: final_insp
+    }
+}

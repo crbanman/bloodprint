@@ -24,6 +24,7 @@ priv linear struct BridgeInner {
     pub cfg: core.AppConfig
     pub st: store.Store
     pub hub: printer.PrinterHub
+    pub mesh_hub: mesh.MeshHub
     pub server: Option<mcp.http.Server>
     pub conn_streams: std.BTreeMap<u64, u64>
     pub legacy_sessions: std.BTreeMap<str, LegacySessionTrack>
@@ -70,6 +71,7 @@ pub fn McpBridge.new(
             cfg: cfg.clone()
             st: st.share()
             hub: hub.share()
+            mesh_hub: mesh.MeshHub.new()
             server: move srv_opt
             conn_streams: std.BTreeMap.new()
             legacy_sessions: std.BTreeMap.new()
@@ -89,6 +91,7 @@ pub fn McpBridge.release(move b: McpBridge) {
             cfg: _,
             st,
             hub,
+            mesh_hub,
             server: _,
             conn_streams: _,
             legacy_sessions: _,
@@ -96,6 +99,7 @@ pub fn McpBridge.release(move b: McpBridge) {
         } = move inner
         store.Store.release(move st)
         printer.PrinterHub.release(move hub)
+        mesh.MeshHub.release(move mesh_hub)
     }
 }
 
@@ -294,11 +298,12 @@ pub fn McpBridge.handle_http(
     http.Client,
 } {
     // 1. Validate Origin and Host headers against loopback + Tailscale policy before entering mcp.http.Server.
-    let (cfg, st, hub) = std.sync.Shared.with_mutex(b.inner, { inner =>
-        (inner.cfg.clone(), inner.st.share(), inner.hub.share())
+    let (cfg, st, hub, mesh_hub) = std.sync.Shared.with_mutex(b.inner, { inner =>
+        (inner.cfg.clone(), inner.st.share(), inner.hub.share(), inner.mesh_hub.share())
     })
     defer store.Store.release(move st)
     defer printer.PrinterHub.release(move hub)
+    defer mesh.MeshHub.release(move mesh_hub)
 
     if req.header("origin") is .Some(origin_val) {
         if !is_allowed_origin_header(origin_val, cfg.bind_host) {
@@ -403,7 +408,7 @@ pub fn McpBridge.handle_http(
     if move event is .Some(ev) && stream_id is .Some(sid) {
         match move ev {
             .CallTool { call } => {
-                let tool_result = dispatch_tool_call(cfg, st, hub, call)
+                let tool_result = dispatch_tool_call(cfg, st, hub, mesh_hub, call)
                 std.sync.Shared.with_mutex(b.inner, { mut inner =>
                     if std.mem.replace<Option<mcp.http.Server>>(mut inner.server, .None) is .Some(srv) {
                         let s = move srv
@@ -625,6 +630,8 @@ pub fn serve_stdio(
     let session = mcp.Session.new(build_session_config(), move catalog) catch {
         mcp.Error { message, .. } => fail McpError { message: "Failed to create MCP session: $message" }
     }
+    let mesh_hub = mesh.MeshHub.new()
+    defer mesh.MeshHub.release(move mesh_hub)
     let runner = mcp.stdio.Runner.new()
     loop {
         let next_ev = runner.next(mut session) catch {
@@ -633,6 +640,6 @@ pub fn serve_stdio(
         let .Some(event) = move next_ev else {
             break
         }
-        handle_session_event(cfg, st, hub, mut session, move event)
+        handle_session_event(cfg, st, hub, mesh_hub, mut session, move event)
     }
 }

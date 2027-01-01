@@ -18,6 +18,7 @@ Use the `bloodprint` MCP tools by default:
 - `list_jobs` / `get_job_preview` / `delete_job` — manage sliced jobs and inspect rendered 3D previews and bounding boxes.
 - `get_events` — query persisted monotonic printer/safety events (`after_seq`, `limit`).
 - `list_sd_files` / `delete_sd_file` — inspect or clean up files on the X1C SD card.
+- `mesh_open` / `mesh_run` / `mesh_list_sessions` / `mesh_close` — warm pure-Blood 3D mesh prep & multicolor paint workbench (transparent `.stl`, `.3mf`, `.gcode.3mf` input, atomic batch ops with rollback, X1C bed-fit, crease-bounded flood/plane/region painting, multi-angle contact sheet PNG previews, OrcaSlicer-native multicolor `.3mf` export — **zero Python**).
 - `printer_control` — pause, resume, stop, chamber light, speed, temps, AMS load/unload.
 
 ### Slicing, Print Craft & Starting Prints (Strict 2-Step Safety Flow)
@@ -70,6 +71,7 @@ Run `bloodprint wait --help` for full options (`--until`, `--after`, `--timeout`
 - `pkg/printer/` — AWS-LC TLS 1.2/1.3 C shim (`x1c_tls.c`), MQTT 3.1.1 client, Bambu command encoder, `push_status` state machine, FTPS upload/listing/delete, mock printer loop.
 - `pkg/store/` — `bsqlite` SQLite 3 persistence (`data/bloodprint.db`), AES-256-GCM encrypted `PrinterConfig` (`data/master.key`), live event pub/sub.
 - `pkg/slicer/` — headless OrcaSlicer `v2.5.5` runner, `.gcode.3mf` inspector, pure-Blood 3D G-code PNG preview renderer, `go2rtc` snapshot client & config sync.
+- `pkg/mesh/` — pure-Blood Baku-style warm 3D mesh workbench (STL/3MF loader & exporter with OrcaSlicer `paint_color`, geometry queries, X1C `fit_bed`, multicolor region/flood/plane painting, software Z-buffer contact sheet renderer).
 - `pkg/server/` — REST API, SSE `/api/events/stream`, HMAC-SHA256 webhooks, 2-step print workflow, minimal placeholder dashboard HTML.
 - `pkg/mcp/` — native Blood MCP server (`/mcp` Streamable HTTP + `mcp-stdio`).
 - `app/bloodprint/` — unified daemon + CLI binary (`main.blood`, `daemon.blood`, `cli.blood`, `config.blood`).

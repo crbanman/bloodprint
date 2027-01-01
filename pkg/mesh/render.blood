@@ -1,0 +1,596 @@
+namespace mesh
+
+@derive(Copy)
+priv struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+priv fn hex_digit_u8(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_rgb(raw: str, fallback: Rgb) -> Rgb {
+    let s = raw.trim()
+    let clean = if s.starts_with("#") { s[1..s.len()].clone() } else { s }
+    if clean.len() < 6 {
+        return fallback
+    }
+    let .Some(r1) = hex_digit_u8(clean.byte(0)) else { return fallback }
+    let .Some(r2) = hex_digit_u8(clean.byte(1)) else { return fallback }
+    let .Some(g1) = hex_digit_u8(clean.byte(2)) else { return fallback }
+    let .Some(g2) = hex_digit_u8(clean.byte(3)) else { return fallback }
+    let .Some(b1) = hex_digit_u8(clean.byte(4)) else { return fallback }
+    let .Some(b2) = hex_digit_u8(clean.byte(5)) else { return fallback }
+    Rgb { r: (r1 << 4) | r2, g: (g1 << 4) | g2, b: (b1 << 4) | b2 }
+}
+
+priv fn default_extruder_rgb(ext_1based: u8) -> Rgb {
+    match ext_1based {
+        1 => Rgb { r: 120, g: 82, b: 168 }   // Purple
+        2 => Rgb { r: 245, g: 245, b: 248 }  // White
+        3 => Rgb { r: 248, g: 196, b: 24 }   // Yellow
+        4 => Rgb { r: 242, g: 92, b: 118 }   // Pink/Coral
+        5 => Rgb { r: 52, g: 211, b: 153 }   // Mint
+        6 => Rgb { r: 56, g: 189, b: 248 }   // Sky
+        7 => Rgb { r: 251, g: 146, b: 60 }   // Orange
+        8 => Rgb { r: 72, g: 76, b: 86 }     // Charcoal
+        _ => Rgb { r: 180, g: 190, b: 210 }
+    }
+}
+
+priv fn region_palette_rgb(id: u32) -> Rgb {
+    match id % 10u32 {
+        0 => Rgb { r: 96, g: 165, b: 250 }
+        1 => Rgb { r: 248, g: 113, b: 113 }
+        2 => Rgb { r: 52, g: 211, b: 153 }
+        3 => Rgb { r: 251, g: 191, b: 36 }
+        4 => Rgb { r: 192, g: 132, b: 252 }
+        5 => Rgb { r: 251, g: 146, b: 60 }
+        6 => Rgb { r: 45, g: 212, b: 191 }
+        7 => Rgb { r: 244, g: 114, b: 182 }
+        8 => Rgb { r: 163, g: 230, b: 53 }
+        _ => Rgb { r: 148, g: 163, b: 184 }
+    }
+}
+
+priv fn clamp_u8(v: f64) -> u8 {
+    if v <= 0.0 {
+        0u8
+    } else if v >= 255.0 {
+        255u8
+    } else {
+        v.to_u64().to_u8()
+    }
+}
+
+priv fn set_px(mut pix: Vec<u8>, w: u64, h: u64, x: i64, y: i64, c: Rgb) {
+    if x < 0 || y < 0 || x.to_u64() >= w || y.to_u64() >= h {
+        return
+    }
+    let off = (y.to_u64() * w + x.to_u64()) * 4
+    pix[off] = c.r
+    pix[off + 1] = c.g
+    pix[off + 2] = c.b
+    pix[off + 3] = 255u8
+}
+
+priv fn blend_px(mut pix: Vec<u8>, w: u64, h: u64, x: i64, y: i64, c: Rgb, alpha: u64) {
+    if x < 0 || y < 0 || x.to_u64() >= w || y.to_u64() >= h {
+        return
+    }
+    let off = (y.to_u64() * w + x.to_u64()) * 4
+    let inv = 255 - alpha
+    pix[off] = ((pix[off].to_u64() * inv + c.r.to_u64() * alpha) / 255).to_u8()
+    pix[off + 1] = ((pix[off + 1].to_u64() * inv + c.g.to_u64() * alpha) / 255).to_u8()
+    pix[off + 2] = ((pix[off + 2].to_u64() * inv + c.b.to_u64() * alpha) / 255).to_u8()
+    pix[off + 3] = 255u8
+}
+
+priv fn draw_line(mut pix: Vec<u8>, w: u64, h: u64, x0_in: i64, y0_in: i64, x1: i64, y1: i64, c: Rgb) {
+    let x0 = x0_in
+    let y0 = y0_in
+    let dx = if x1 > x0 { x1 - x0 } else { x0 - x1 }
+    let dy = if y1 > y0 { y1 - y0 } else { y0 - y1 }
+    let sx: i64 = if x0 < x1 { 1 } else { -1 }
+    let sy: i64 = if y0 < y1 { 1 } else { -1 }
+    let err = dx - dy
+    let steps: u64 = 0
+    while steps < 4096 {
+        set_px(mut pix, w, h, x0, y0, c)
+        if x0 == x1 && y0 == y1 { break }
+        let e2 = err * 2
+        if e2 > -dy {
+            err -= dy
+            x0 += sx
+        }
+        if e2 < dx {
+            err += dx
+            y0 += sy
+        }
+        steps += 1
+    }
+}
+
+priv fn draw_rect_fill(mut pix: Vec<u8>, w: u64, h: u64, x0: i64, y0: i64, x1: i64, y1: i64, c: Rgb, alpha: u64) {
+    let y = y0
+    while y <= y1 {
+        let x = x0
+        while x <= x1 {
+            if alpha >= 255 {
+                set_px(mut pix, w, h, x, y, c)
+            } else {
+                blend_px(mut pix, w, h, x, y, c, alpha)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Minimal 5x7 uppercase/digit ASCII glyph rows (each row is 5 bits, MSB on left).
+priv fn glyph_rows(ch_in: u8) -> [u8; 7] {
+    let ch = if ch_in >= 'a' && ch_in <= 'z' { ch_in - 32 } else { ch_in }
+    match ch {
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E]
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E]
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F]
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E]
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02]
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E]
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E]
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08]
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E]
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C]
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11]
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E]
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E]
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C]
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F]
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10]
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F]
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11]
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E]
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C]
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11]
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F]
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11]
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11]
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E]
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10]
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D]
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11]
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E]
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04]
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E]
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04]
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11]
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11]
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04]
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F]
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00]
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C]
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00]
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10]
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02]
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08]
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F]
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00]
+        _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    }
+}
+
+priv fn draw_text(mut pix: Vec<u8>, w: u64, h: u64, x0: i64, y0: i64, text: str, c: Rgb, scale: i64) {
+    let cx = x0
+    for i in 0..text.len() {
+        let rows = glyph_rows(text.byte(i))
+        for ry in 0..7u64 {
+            let bits = rows[ry]
+            for rx in 0..5u64 {
+                let mask: u8 = (1u64 << (4 - rx)).to_u8()
+                if (bits & mask) != 0u8 {
+                    let sy: i64 = 0
+                    while sy < scale {
+                        let sx: i64 = 0
+                        while sx < scale {
+                            set_px(mut pix, w, h, cx + rx.to_i64() * scale + sx, y0 + ry.to_i64() * scale + sy, c)
+                            sx += 1
+                        }
+                        sy += 1
+                    }
+                }
+            }
+        }
+        cx += 6 * scale
+    }
+}
+
+priv struct OrthoCam {
+    pub target: Vec3
+    pub right: Vec3
+    pub up: Vec3
+    pub forward: Vec3 // points from target toward camera
+    pub scale: f64    // pixels per mm
+}
+
+priv fn build_cam(view: ViewSpec, b: MeshBounds, tile: u64) -> (OrthoCam, str, bool) {
+    let mode = std.text.ascii_lower_str(view.mode.trim())
+    let default_target = Vec3 {
+        x: 0.5 * (b.min_x + b.max_x)
+        y: 0.5 * (b.min_y + b.max_y)
+        z: 0.5 * (b.min_z + b.max_z)
+    }
+    let target = view.target ?? default_target
+    let span = std.num.max(b.size_x, std.num.max(b.size_y, std.num.max(b.size_z, 10.0)))
+    let margin_px = 36.0
+    let usable = (tile.to_f64() - margin_px * 2.0)
+
+    if mode == "top_bed" || mode == "bed" {
+        let cam = OrthoCam {
+            target: Vec3 { x: X1C_BED_MM * 0.5, y: X1C_BED_MM * 0.5, z: 0.0 }
+            right: Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+            up: Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+            forward: Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+            scale: usable / X1C_BED_MM
+        }
+        let lbl = if view.label.is_empty() { "TOP BED (256MM)" } else { view.label.clone() }
+        return (cam, lbl, true)
+    }
+
+    let (az_def, el_def, def_lbl): (f64, f64, str) = if mode == "top" {
+        (0.0, 89.5, "TOP")
+    } else if mode == "front" {
+        (0.0, 5.0, "FRONT")
+    } else if mode == "back" {
+        (180.0, 5.0, "BACK")
+    } else if mode == "left" {
+        (-90.0, 5.0, "LEFT")
+    } else if mode == "right" || mode == "side" {
+        (90.0, 5.0, "SIDE")
+    } else if mode == "closeup" {
+        (35.0, 28.0, "CLOSE-UP")
+    } else {
+        (38.0, 30.0, "ISO")
+    }
+
+    let az = view.azimuth_deg ?? az_def
+    let el = view.elevation_deg ?? el_def
+    let cos_el = cos_deg(el)
+    let sin_el = sin_deg(el)
+    let sin_az = sin_deg(az)
+    let cos_az = cos_deg(az)
+
+    // Camera position direction from target: az=0 looks from -Y toward +Y (front view).
+    let fwd = v3_norm(Vec3 {
+        x: sin_az * cos_el
+        y: -cos_az * cos_el
+        z: sin_el
+    })
+    let world_up = if el > 85.0 {
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    } else {
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    }
+    let right = v3_norm(v3_cross(world_up, fwd))
+    let up = v3_norm(v3_cross(fwd, right))
+
+    let half_extent = match view.radius_mm {
+        .Some(r) => std.num.max(r, 2.0)
+        .None => span * 0.65
+    }
+    let cam = OrthoCam {
+        target: target
+        right: right
+        up: up
+        forward: fwd
+        scale: (usable * 0.5) / half_extent
+    }
+    let lbl = if view.label.is_empty() { def_lbl } else { view.label.clone() }
+    (cam, lbl, false)
+}
+
+priv fn draw_bed_overlay(mut pix: Vec<u8>, img_w: u64, img_h: u64, ox: i64, oy: i64, tile: u64, cam: OrthoCam) {
+    let half = tile.to_f64() * 0.5
+    let bx0 = ox + (half + (0.0 - cam.target.x) * cam.scale).to_i64()
+    let bx1 = ox + (half + (X1C_BED_MM - cam.target.x) * cam.scale).to_i64()
+    let by_top = oy + (half - (X1C_BED_MM - cam.target.y) * cam.scale).to_i64()
+    let by_bot = oy + (half - (0.0 - cam.target.y) * cam.scale).to_i64()
+
+    // Bed plate dark slate fill
+    draw_rect_fill(mut pix, img_w, img_h, bx0, by_top, bx1, by_bot, Rgb { r: 22, g: 26, b: 35 }, 255)
+
+    // 32mm grid lines (8x8 across 256mm)
+    let grid_c = Rgb { r: 38, g: 44, b: 58 }
+    let g: f64 = 32.0
+    while g < X1C_BED_MM {
+        let gx = ox + (half + (g - cam.target.x) * cam.scale).to_i64()
+        let gy = oy + (half - (g - cam.target.y) * cam.scale).to_i64()
+        draw_line(mut pix, img_w, img_h, gx, by_top, gx, by_bot, grid_c)
+        draw_line(mut pix, img_w, img_h, bx0, gy, bx1, gy, grid_c)
+        g += 32.0
+    }
+
+    // Front LiDAR / calibration strip (Y < 22mm) in translucent amber
+    let lid_y = oy + (half - (X1C_LIDAR_MIN_Y - cam.target.y) * cam.scale).to_i64()
+    draw_rect_fill(mut pix, img_w, img_h, bx0, lid_y, bx1, by_bot, Rgb { r: 217, g: 119, b: 6 }, 55)
+
+    // Front-left filament cutter exclusion zone (X < 18, Y < 28) in translucent red
+    let cut_x = ox + (half + (X1C_CUTTER_MAX_X - cam.target.x) * cam.scale).to_i64()
+    let cut_y = oy + (half - (X1C_CUTTER_MAX_Y - cam.target.y) * cam.scale).to_i64()
+    draw_rect_fill(mut pix, img_w, img_h, bx0, cut_y, cut_x, by_bot, Rgb { r: 220, g: 38, b: 38 }, 110)
+
+    // Bed outline
+    let border = Rgb { r: 100, g: 116, b: 139 }
+    draw_line(mut pix, img_w, img_h, bx0, by_top, bx1, by_top, border)
+    draw_line(mut pix, img_w, img_h, bx0, by_bot, bx1, by_bot, Rgb { r: 52, g: 211, b: 153 })
+    draw_line(mut pix, img_w, img_h, bx0, by_top, bx0, by_bot, border)
+    draw_line(mut pix, img_w, img_h, bx1, by_top, bx1, by_bot, border)
+}
+
+priv fn rasterize_tile(
+    m: MeshData,
+    mut pix: Vec<u8>,
+    img_w: u64,
+    img_h: u64,
+    ox: u64,
+    oy: u64,
+    tile: u64,
+    cam: OrthoCam,
+    shading: str,
+    palette: [Rgb],
+    is_bed_view: bool,
+    label: str,
+) {
+    // Tile background
+    draw_rect_fill(
+        mut pix,
+        img_w,
+        img_h,
+        ox.to_i64(),
+        oy.to_i64(),
+        (ox + tile - 1).to_i64(),
+        (oy + tile - 1).to_i64(),
+        Rgb { r: 17, g: 20, b: 27 },
+        255,
+    )
+    if is_bed_view {
+        draw_bed_overlay(mut pix, img_w, img_h, ox.to_i64(), oy.to_i64(), tile, cam)
+    }
+
+    // Per-tile depth buffer (stores largest camera-forward depth seen).
+    let zbuf_len = tile * tile
+    let zbuf: Vec<f64> = Vec.with_capacity(zbuf_len)
+    for _i in 0..zbuf_len {
+        zbuf.push(-1e18)
+    }
+
+    let half = tile.to_f64() * 0.5
+    let light1 = v3_norm(v3_add(v3_scale(cam.forward, 0.72), v3_add(v3_scale(cam.up, 0.52), v3_scale(cam.right, 0.42))))
+    let light2 = v3_norm(v3_add(v3_scale(cam.forward, 0.5), v3_scale(cam.right, -0.7)))
+    let shade_mode = std.text.ascii_lower_str(shading.trim())
+
+    // Project all vertices once for this tile (fast!).
+    let nv = m.verts.len()
+    let px_arr: Vec<f64> = Vec.with_capacity(nv)
+    let py_arr: Vec<f64> = Vec.with_capacity(nv)
+    let pz_arr: Vec<f64> = Vec.with_capacity(nv)
+    for v in m.verts {
+        let rel = v3_sub(v, cam.target)
+        let sx = half + v3_dot(rel, cam.right) * cam.scale
+        let sy = half - v3_dot(rel, cam.up) * cam.scale
+        let sz = v3_dot(rel, cam.forward)
+        px_arr.push(sx)
+        py_arr.push(sy)
+        pz_arr.push(sz)
+    }
+
+    let tile_i = tile.to_i64()
+    let ox_i = ox.to_i64()
+    let oy_i = oy.to_i64()
+
+    for ti in 0..m.tris.len() {
+        let t = m.tris[ti]
+        let i0 = t.v0.to_u64()
+        let i1 = t.v1.to_u64()
+        let i2 = t.v2.to_u64()
+        let x0 = px_arr[i0]
+        let y0 = py_arr[i0]
+        let z0 = pz_arr[i0]
+        let x1 = px_arr[i1]
+        let y1 = py_arr[i1]
+        let z1 = pz_arr[i1]
+        let x2 = px_arr[i2]
+        let y2 = py_arr[i2]
+        let z2 = pz_arr[i2]
+
+        let min_xf = std.num.min(x0, std.num.min(x1, x2))
+        let max_xf = std.num.max(x0, std.num.max(x1, x2))
+        let min_yf = std.num.min(y0, std.num.min(y1, y2))
+        let max_yf = std.num.max(y0, std.num.max(y1, y2))
+
+        if max_xf < 0.0 || min_xf >= tile.to_f64() || max_yf < 0.0 || min_yf >= tile.to_f64() {
+            continue
+        }
+
+        let area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+        if area2 > -1e-6 && area2 < 1e-6 {
+            continue
+        }
+        let inv_area = 1.0 / area2
+
+        let n = m.normals[ti]
+        let d1 = v3_dot(n, light1)
+        let d2 = v3_dot(n, light2)
+        let nd1 = if d1 < 0.0 { -d1 * 0.35 } else { d1 }
+        let nd2 = if d2 < 0.0 { 0.0 } else { d2 }
+        let lit = std.num.clamp(0.26 + 0.62 * nd1 + 0.18 * nd2, 0.18, 1.05)
+
+        let base_rgb: Rgb = if shade_mode == "overhang" {
+            if n.z < -0.707 {
+                Rgb { r: 239, g: 68, b: 68 } // >45 deg overhang
+            } else if n.z < -0.5 {
+                Rgb { r: 245, g: 158, b: 11 } // 30-45 deg mild overhang
+            } else {
+                Rgb { r: 120, g: 138, b: 162 }
+            }
+        } else if shade_mode == "regions" {
+            let cid = if ti < m.comp_ids.len() { m.comp_ids[ti] } else { 0u32 }
+            region_palette_rgb(cid)
+        } else {
+            let ext = if ti < m.colors.len() && m.colors[ti] >= 1 { m.colors[ti] } else { 1u8 }
+            let idx = (ext - 1).to_u64()
+            if idx < palette.len() { palette[idx] } else { default_extruder_rgb(ext) }
+        }
+
+        let shaded = Rgb {
+            r: clamp_u8(base_rgb.r.to_f64() * lit)
+            g: clamp_u8(base_rgb.g.to_f64() * lit)
+            b: clamp_u8(base_rgb.b.to_f64() * lit)
+        }
+
+        let x_start = std.num.clamp(min_xf.to_i64(), 0, tile_i - 1)
+        let x_end = std.num.clamp(max_xf.to_i64() + 1, 0, tile_i - 1)
+        let y_start = std.num.clamp(min_yf.to_i64(), 0, tile_i - 1)
+        let y_end = std.num.clamp(max_yf.to_i64() + 1, 0, tile_i - 1)
+
+        // Sub-pixel triangles still stamp their nearest pixel so fine details never vanish.
+        if x_end - x_start <= 1 && y_end - y_start <= 1 {
+            let z_mid = (z0 + z1 + z2) / 3.0
+            let zi = y_start.to_u64() * tile + x_start.to_u64()
+            if z_mid > zbuf[zi] {
+                zbuf[zi] = z_mid
+                set_px(mut pix, img_w, img_h, ox_i + x_start, oy_i + y_start, shaded)
+            }
+            continue
+        }
+
+        let py = y_start
+        while py <= y_end {
+            let pf_y = py.to_f64() + 0.5
+            let px = x_start
+            while px <= x_end {
+                let pf_x = px.to_f64() + 0.5
+                let w0 = ((x1 - pf_x) * (y2 - pf_y) - (y1 - pf_y) * (x2 - pf_x)) * inv_area
+                let w1 = ((x2 - pf_x) * (y0 - pf_y) - (y2 - pf_y) * (x0 - pf_x)) * inv_area
+                let w2 = 1.0 - w0 - w1
+                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                    let z = w0 * z0 + w1 * z1 + w2 * z2
+                    let zi = py.to_u64() * tile + px.to_u64()
+                    if z > zbuf[zi] {
+                        zbuf[zi] = z
+                        set_px(mut pix, img_w, img_h, ox_i + px, oy_i + py, shaded)
+                    }
+                }
+                px += 1
+            }
+            py += 1
+        }
+    }
+
+    // Tile label badge & crisp divider frame
+    let badge_w = std.num.min((label.len().to_i64() * 6 + 14), tile_i - 8)
+    draw_rect_fill(mut pix, img_w, img_h, ox_i + 6, oy_i + 6, ox_i + 6 + badge_w, oy_i + 22, Rgb { r: 10, g: 12, b: 18 }, 210)
+    draw_text(mut pix, img_w, img_h, ox_i + 11, oy_i + 11, label, Rgb { r: 226, g: 232, b: 240 }, 1)
+
+    let frame_c = Rgb { r: 45, g: 55, b: 72 }
+    draw_line(mut pix, img_w, img_h, ox_i, oy_i, ox_i + tile_i - 1, oy_i, frame_c)
+    draw_line(mut pix, img_w, img_h, ox_i, oy_i + tile_i - 1, ox_i + tile_i - 1, oy_i + tile_i - 1, frame_c)
+    draw_line(mut pix, img_w, img_h, ox_i, oy_i, ox_i, oy_i + tile_i - 1, frame_c)
+    draw_line(mut pix, img_w, img_h, ox_i + tile_i - 1, oy_i, ox_i + tile_i - 1, oy_i + tile_i - 1, frame_c)
+}
+
+/// Renders a multi-angle Baku-style contact sheet PNG using a pure-Blood software Z-buffer.
+pub fn render_contact_sheet_png(
+    mut m: MeshData,
+    views_in: [ViewSpec],
+    shading: str,
+    filament_colors: [str],
+    tile_size_in: u64,
+) -> Vec<u8> fails { MeshError } {
+    if m.tris.is_empty() {
+        fail MeshError { message: "Cannot render contact sheet for empty mesh" }
+    }
+    ensure_normals(mut m)
+    if std.text.ascii_lower_str(shading.trim()) == "regions" {
+        ensure_components(mut m)
+    }
+
+    let views: Vec<ViewSpec> = []
+    if views_in.is_empty() {
+        views.push(ViewSpec { label: "TOP BED", mode: "top_bed" })
+        views.push(ViewSpec { label: "ISO", mode: "iso" })
+        views.push(ViewSpec { label: "FRONT", mode: "front" })
+        views.push(ViewSpec { label: "SIDE", mode: "side" })
+    } else {
+        let cap = std.num.min(views_in.len(), 6)
+        for i in 0..cap {
+            views.push(views_in[i].clone())
+        }
+    }
+
+    let tile = std.num.clamp(tile_size_in, 200, 640)
+    let count = views.len()
+    let cols: u64 = if count == 1 { 1 } else if count <= 4 { 2 } else { 3 }
+    let rows: u64 = (count + cols - 1) / cols
+    let img_w = cols * tile
+    let img_h = rows * tile
+
+    let total_bytes = img_w * img_h * 4
+    let pixels: Vec<u8> = Vec.with_capacity(total_bytes)
+    for _i in 0..(img_w * img_h) {
+        pixels.push(14u8)
+        pixels.push(17u8)
+        pixels.push(23u8)
+        pixels.push(255u8)
+    }
+
+    let palette: Vec<Rgb> = Vec.with_capacity(16)
+    for ei in 0..16u64 {
+        let fb = default_extruder_rgb((ei + 1).to_u8())
+        let c = if ei < filament_colors.len() && !filament_colors[ei].trim().is_empty() {
+            parse_hex_rgb(filament_colors[ei], fb)
+        } else {
+            fb
+        }
+        palette.push(c)
+    }
+
+    let b = compute_bounds(m)
+    for vi in 0..count {
+        let col = vi % cols
+        let row = vi / cols
+        let (cam, lbl, is_bed) = build_cam(views[vi], b, tile)
+        rasterize_tile(
+            m,
+            mut pixels,
+            img_w,
+            img_h,
+            col * tile,
+            row * tile,
+            tile,
+            cam,
+            shading,
+            palette.view_of(),
+            is_bed,
+            lbl,
+        )
+    }
+
+    let img = image.Image {
+        w: img_w.to_u32()
+        h: img_h.to_u32()
+        pixels: pixels
+    }
+    image.png_encode(img) catch {
+        err => fail MeshError { message: "PNG encode failed: ${std.text.show(err)}" }
+    }
+}

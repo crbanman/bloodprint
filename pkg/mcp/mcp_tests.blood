@@ -50,8 +50,10 @@ priv fn feed_and_dispatch(
     crypto.Crypto,
     http.Client,
 } {
+    let mesh_hub = mesh.MeshHub.new()
+    defer mesh.MeshHub.release(move mesh_hub)
     if session.feed(raw_json) is .Some(ev) {
-        handle_session_event(cfg, st, hub, mut session, move ev)
+        handle_session_event(cfg, st, hub, mesh_hub, mut session, move ev)
     }
     let frames = session.take_outbound()
     if frames.is_empty() {
@@ -107,6 +109,10 @@ test "catalog registers all 13 tools and 4 resources via tools/list and resource
         assert tools_reply.contains("\"manage_webhooks\"")
         assert tools_reply.contains("\"list_sd_files\"")
         assert tools_reply.contains("\"delete_sd_file\"")
+        assert tools_reply.contains("\"mesh_open\"")
+        assert tools_reply.contains("\"mesh_run\"")
+        assert tools_reply.contains("\"mesh_list_sessions\"")
+        assert tools_reply.contains("\"mesh_close\"")
 
         let res_reply = feed_and_dispatch(
             cfg,
@@ -685,6 +691,88 @@ test "McpBridge.handle_http supports modern 2026-07-28 server/discover, tools/ca
             assert prof_res.status == 200
             let prof_body = prof_res.body_text()?
             assert prof_body.contains("Bambu Lab X1 Carbon")
+        }
+    }
+}
+
+test "McpBridge warm mesh workbench open, paint, contact_sheet image, export_3mf, and close" {
+    provide {
+        std.sys.Host,
+        crypto.Unaudited,
+        http.Client.Stub(.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-mcp-mesh-")?
+        defer tmp.close() ?? ()
+        let cfg = core.AppConfig { data_dir: tmp.path().clone(), mock_printer: true }
+        let st = store.Store.open(cfg.data_dir)?
+        defer st.release()
+        let hub = printer.PrinterHub.new()
+        defer hub.release()
+        seed_ams_state(hub)
+
+        // Create a tiny ASCII STL cube to open via MCP.
+        let stl_path = std.path.join(tmp.path(), "box.stl")
+        let stl_buf = std.bytes.Bytes.new()
+        stl_buf.push_str("solid box\n")
+        stl_buf.push_str("facet normal 0 0 -1\nouter loop\nvertex 0 0 0\nvertex 10 10 0\nvertex 10 0 0\nendloop\nendfacet\n")
+        stl_buf.push_str("facet normal 0 0 -1\nouter loop\nvertex 0 0 0\nvertex 0 10 0\nvertex 10 10 0\nendloop\nendfacet\n")
+        stl_buf.push_str("facet normal 0 0 1\nouter loop\nvertex 0 0 10\nvertex 10 0 10\nvertex 10 10 10\nendloop\nendfacet\n")
+        stl_buf.push_str("facet normal 0 0 1\nouter loop\nvertex 0 0 10\nvertex 10 10 10\nvertex 0 10 10\nendloop\nendfacet\n")
+        stl_buf.push_str("endsolid box\n")
+        std.sys.write_text(stl_path, stl_buf.to_str()?)?
+
+        let bridge = McpBridge.new(cfg, st, hub)
+        defer bridge.release()
+
+        provide { TestMcpExchange(bridge) } {
+            let srv = http.TestServer.new()?
+
+            let open_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mesh_open\",\"arguments\":{\"session\":\"cube\",\"input_path\":\"$stl_path\",\"filament_colors\":[\"#482960\",\"#FFFFFF\"]},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+            let open_res = srv.call(
+                http.TestReq.post("/mcp")
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("MCP-Protocol-Version", "2026-07-28")
+                    .body_json(open_body),
+            )
+            assert open_res.status == 200
+            let open_txt = open_res.body_text()?
+            assert open_txt.contains("\"triangle_count\":4")
+
+            let out_3mf = std.path.join(tmp.path(), "painted.3mf")
+            let run_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mesh_run\",\"arguments\":{\"session\":\"cube\",\"ops\":[{\"op\":\"center_on_bed\"},{\"op\":\"paint_z_range\",\"min_z\":5.0,\"max_z\":20.0,\"extruder\":2},{\"op\":\"contact_sheet\",\"tile_size\":180},{\"op\":\"export_3mf\",\"out_path\":\"$out_3mf\"}]},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+            let run_res = srv.call(
+                http.TestReq.post("/mcp")
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("MCP-Protocol-Version", "2026-07-28")
+                    .body_json(run_body),
+            )
+            assert run_res.status == 200
+            let run_txt = run_res.body_text()?
+            assert run_txt.contains("\"image/png\"")
+            assert run_txt.contains("Exported multicolor 3MF")
+            assert std.sys.Fs.exists(out_3mf)?
+
+            let list_res = srv.call(
+                http.TestReq.post("/mcp")
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("MCP-Protocol-Version", "2026-07-28")
+                    .body_json(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mesh_list_sessions","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#),
+            )
+            assert list_res.status == 200
+            assert (list_res.body_text()?).contains("\"cube\"")
+
+            let close_res = srv.call(
+                http.TestReq.post("/mcp")
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("MCP-Protocol-Version", "2026-07-28")
+                    .body_json(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mesh_close","arguments":{"session":"cube"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#),
+            )
+            assert close_res.status == 200
+            assert (close_res.body_text()?).contains("\"closed\":true")
         }
     }
 }

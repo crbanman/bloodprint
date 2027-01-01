@@ -1,0 +1,353 @@
+namespace mesh
+
+@derive(Eq)
+pub struct MeshError {
+    pub message: str
+}
+
+@derive(Copy, std.Json)
+pub struct Vec3 {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct Tri {
+    pub v0: u32
+    pub v1: u32
+    pub v2: u32
+}
+
+pub const PI: f64 = 3.14159265358979323846
+pub const DEG_TO_RAD: f64 = 0.01745329251994329577
+
+pub fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let g = if x > 1.0 { x * 0.5 } else { 1.0 }
+    for _i in 0..16u64 {
+        let next = 0.5 * (g + x / g)
+        if next == g {
+            break
+        }
+        g = next
+    }
+    g
+}
+
+pub fn sin_rad(rad_in: f64) -> f64 {
+    let two_pi = 2.0 * PI
+    let r = rad_in
+    while r > PI { r -= two_pi }
+    while r < -PI { r += two_pi }
+    // Fold into [-PI/2, PI/2] for high precision Taylor expansion.
+    let half_pi = PI * 0.5
+    if r > half_pi {
+        r = PI - r
+    } else if r < -half_pi {
+        r = -PI - r
+    }
+    let r2 = r * r
+    let term = r
+    let sum = r
+    term = -term * r2 / 6.0
+    sum += term
+    term = -term * r2 / 20.0
+    sum += term
+    term = -term * r2 / 42.0
+    sum += term
+    term = -term * r2 / 72.0
+    sum += term
+    term = -term * r2 / 110.0
+    sum += term
+    sum
+}
+
+pub fn cos_rad(rad_in: f64) -> f64 {
+    sin_rad(rad_in + PI * 0.5)
+}
+
+pub fn sin_deg(deg: f64) -> f64 {
+    sin_rad(deg * DEG_TO_RAD)
+}
+
+pub fn cos_deg(deg: f64) -> f64 {
+    cos_rad(deg * DEG_TO_RAD)
+}
+
+pub fn v3_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn v3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn v3_scale(a: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn v3_dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn v3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+pub fn v3_len_sq(a: Vec3) -> f64 {
+    a.x * a.x + a.y * a.y + a.z * a.z
+}
+
+pub fn v3_len(a: Vec3) -> f64 {
+    sqrt_f64(v3_len_sq(a))
+}
+
+pub fn v3_norm(a: Vec3) -> Vec3 {
+    let l = v3_len(a)
+    if l <= 1e-12 {
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    } else {
+        Vec3 { x: a.x / l, y: a.y / l, z: a.z / l }
+    }
+}
+
+pub fn v3_dist_sq(a: Vec3, b: Vec3) -> f64 {
+    v3_len_sq(v3_sub(a, b))
+}
+
+pub fn tri_centroid(verts: [Vec3], t: Tri) -> Vec3 {
+    let a = verts[t.v0.to_u64()]
+    let b = verts[t.v1.to_u64()]
+    let c = verts[t.v2.to_u64()]
+    Vec3 {
+        x: (a.x + b.x + c.x) / 3.0
+        y: (a.y + b.y + c.y) / 3.0
+        z: (a.z + b.z + c.z) / 3.0
+    }
+}
+
+pub fn tri_normal_and_area(verts: [Vec3], t: Tri) -> (Vec3, f64) {
+    let a = verts[t.v0.to_u64()]
+    let b = verts[t.v1.to_u64()]
+    let c = verts[t.v2.to_u64()]
+    let cr = v3_cross(v3_sub(b, a), v3_sub(c, a))
+    let mag = v3_len(cr)
+    let area = 0.5 * mag
+    let n = if mag <= 1e-12 {
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    } else {
+        Vec3 { x: cr.x / mag, y: cr.y / mag, z: cr.z / mag }
+    }
+    (n, area)
+}
+
+/// Core warm in-memory triangle mesh representation with cached normals, connected components,
+/// and CSR triangle-adjacency graph for fast flood fills and morphological paint ops.
+pub struct MeshData {
+    pub name: str = "model"
+    pub verts: Vec<Vec3> = []
+    pub tris: Vec<Tri> = []
+    pub colors: Vec<u8> = []
+    pub normals: Vec<Vec3> = []
+    pub normals_valid: bool = false
+    pub adj_offsets: Vec<u32> = []
+    pub adj_neighbors: Vec<u32> = []
+    pub adj_valid: bool = false
+    pub comp_ids: Vec<u32> = []
+    pub comp_count: u32 = 0
+    pub comp_valid: bool = false
+}
+
+pub fn MeshData.invalidate_geometry(mut m: MeshData) {
+    m.normals_valid = false
+}
+
+pub fn MeshData.invalidate_topology(mut m: MeshData) {
+    m.normals_valid = false
+    m.adj_valid = false
+    m.comp_valid = false
+}
+
+pub struct MeshSnapshot {
+    pub verts: Vec<Vec3> = []
+    pub tris: Vec<Tri> = []
+    pub colors: Vec<u8> = []
+}
+
+@derive(std.Json)
+pub struct MeshBounds {
+    pub min_x: f64 = 0.0
+    pub max_x: f64 = 0.0
+    pub min_y: f64 = 0.0
+    pub max_y: f64 = 0.0
+    pub min_z: f64 = 0.0
+    pub max_z: f64 = 0.0
+    pub size_x: f64 = 0.0
+    pub size_y: f64 = 0.0
+    pub size_z: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct ExtruderCoverage {
+    pub extruder_id: u64 = 1
+    pub color_hex: str = ""
+    pub tri_count: u64 = 0
+    pub area_mm2: f64 = 0.0
+    pub pct: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct MeshInspectResult {
+    pub name: str = ""
+    pub vertex_count: u64 = 0
+    pub triangle_count: u64 = 0
+    pub component_count: u64 = 0
+    pub volume_cm3: f64 = 0.0
+    pub surface_area_cm2: f64 = 0.0
+    pub bounds: MeshBounds = MeshBounds {}
+    pub fits_bed: bool = false
+    pub clears_cutter_zone: bool = true
+    pub clears_lidar_strip: bool = true
+    pub extruders: Vec<ExtruderCoverage> = []
+    pub notes: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct ComponentSummary {
+    pub id: u64 = 0
+    pub tri_count: u64 = 0
+    pub centroid: Vec3 = Vec3 {}
+    pub bounds: MeshBounds = MeshBounds {}
+}
+
+@derive(std.Json)
+pub struct PeakSummary {
+    pub id: u64 = 0
+    pub max_z: f64 = 0.0
+    pub tri_count: u64 = 0
+    pub seed: Vec3 = Vec3 {}
+    pub bounds: MeshBounds = MeshBounds {}
+}
+
+@derive(std.Json, Copy)
+pub struct SectionResult {
+    pub z_mm: f64 = 0.0
+    pub crossing_triangles: u64 = 0
+    pub footprint_min_x: f64 = 0.0
+    pub footprint_max_x: f64 = 0.0
+    pub footprint_min_y: f64 = 0.0
+    pub footprint_max_y: f64 = 0.0
+    pub approx_perimeter_mm: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct FitBedResult {
+    pub applied_rotation_deg: f64 = 0.0
+    pub applied_scale: f64 = 1.0
+    pub bounds: MeshBounds = MeshBounds {}
+    pub clears_cutter_zone: bool = true
+    pub clears_lidar_strip: bool = true
+}
+
+@derive(std.Json)
+pub struct ViewSpec {
+    pub label: str = ""
+    pub mode: str = "iso"
+    pub target: Option<Vec3> = .None
+    pub radius_mm: Option<f64> = .None
+    pub azimuth_deg: Option<f64> = .None
+    pub elevation_deg: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct MeshOp {
+    pub op: str = ""
+    // Snapshot
+    pub name: Option<str> = .None
+    // Transform params
+    pub factor: Option<f64> = .None
+    pub sx: Option<f64> = .None
+    pub sy: Option<f64> = .None
+    pub sz: Option<f64> = .None
+    pub target_x: Option<f64> = .None
+    pub target_y: Option<f64> = .None
+    pub target_z: Option<f64> = .None
+    pub rx: Option<f64> = .None
+    pub ry: Option<f64> = .None
+    pub rz: Option<f64> = .None
+    pub dx: Option<f64> = .None
+    pub dy: Option<f64> = .None
+    pub dz: Option<f64> = .None
+    pub margin_mm: Option<f64> = .None
+    pub clear_lidar: Option<bool> = .None
+    pub clear_cutter: Option<bool> = .None
+    pub max_scale: Option<f64> = .None
+    pub angle_step_deg: Option<f64> = .None
+    // Query params
+    pub limit: Option<u64> = .None
+    pub min_z: Option<f64> = .None
+    pub max_z: Option<f64> = .None
+    pub z_mm: Option<f64> = .None
+    pub cell_mm: Option<f64> = .None
+    // Component & paint params
+    pub extruder: Option<u64> = .None
+    pub from_extruder: Option<u64> = .None
+    pub component_ids: Option<Vec<u64>> = .None
+    pub min: Option<Vec3> = .None
+    pub max: Option<Vec3> = .None
+    pub center: Option<Vec3> = .None
+    pub radius: Option<f64> = .None
+    pub origin: Option<Vec3> = .None
+    pub normal: Option<Vec3> = .None
+    pub seed: Option<Vec3> = .None
+    pub crease_deg: Option<f64> = .None
+    pub max_radius: Option<f64> = .None
+    pub rings: Option<u64> = .None
+    pub passes: Option<u64> = .None
+    pub filament_colors: Option<Vec<str>> = .None
+    // Render & export params
+    pub shading: Option<str> = .None
+    pub tile_size: Option<u64> = .None
+    pub views: Option<Vec<ViewSpec>> = .None
+    pub out_path: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct MeshOpOutcome {
+    pub op: str = ""
+    pub summary: str = ""
+    pub affected_triangles: u64 = 0
+    pub output_path: str = ""
+    pub inspect: Option<MeshInspectResult> = .None
+    pub fit_bed: Option<FitBedResult> = .None
+    pub components: Option<Vec<ComponentSummary>> = .None
+    pub peaks: Option<Vec<PeakSummary>> = .None
+    pub section: Option<SectionResult> = .None
+}
+
+@derive(std.Json)
+pub struct MeshRunResult {
+    pub session: str = ""
+    pub dry_run: bool = false
+    pub rolled_back: bool = false
+    pub results: Vec<MeshOpOutcome> = []
+    pub preview_paths: Vec<str> = []
+    pub final_inspect: MeshInspectResult = MeshInspectResult {}
+}
+
+@derive(std.Json)
+pub struct SessionSummary {
+    pub session: str = ""
+    pub source_path: str = ""
+    pub vertex_count: u64 = 0
+    pub triangle_count: u64 = 0
+    pub snapshots: Vec<str> = []
+    pub filament_colors: Vec<str> = []
+}

@@ -178,6 +178,47 @@ priv struct ManageWebhooksArgs {
     pub secret: Option<str> = .None
 }
 
+@derive(std.Json)
+priv struct MeshOpenArgs {
+    pub session: str
+    pub input_path: str
+    pub filament_colors: Option<Vec<str>> = .None
+    pub preview: Option<bool> = .None
+    pub tile_size: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct MeshOpenOutput {
+    pub session: str = ""
+    pub filament_colors: Vec<str> = []
+    pub inspect: mesh.MeshInspectResult = mesh.MeshInspectResult {}
+    pub preview_path: str = ""
+}
+
+@derive(std.Json)
+priv struct MeshRunArgs {
+    pub session: str
+    pub ops: Vec<mesh.MeshOp> = []
+    pub dry_run: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct MeshSessionsOutput {
+    pub sessions: Vec<mesh.SessionSummary> = []
+    pub count: u64 = 0
+}
+
+@derive(std.Json)
+priv struct MeshCloseArgs {
+    pub session: str
+}
+
+@derive(std.Json)
+priv struct MeshCloseOutput {
+    pub session: str = ""
+    pub closed: bool = false
+}
+
 pub fn is_known_resource_uri(uri: str) -> bool {
     uri == RESOURCE_STATUS
         || uri == RESOURCE_AMS
@@ -207,7 +248,7 @@ pub fn build_session_config() -> mcp.Session.Config {
     let base = mcp.Session.Config.new("bloodprint", core.version())
     mcp.Session.Config {
         instructions: .Some(
-            "Bloodprint Bambu Lab X1C 3D printing service (0.4mm nozzle, Textured PEI Plate, 256x256mm bed, AMS). Inspect live printer state with get_status, get_ams, get_camera_snapshot, list_jobs, get_job_preview, and get_events. When slicing via slice_model, always review the returned model_info (first_layer_time_sec, filament_grams vs AMS remaining, effective settings, footprint bounds, and X1C advisories) before presenting to the user: on an X1C Textured PEI plate, keep first_layer_height=0.20mm and first_layer_speed 25-50 mm/s (never slow bed-slinger 8 mm/s defaults), and use 2 walls + 10-15% gyroid/adaptivecubic/lightning for decorative or articulated prints. Starting a print is a strict 2-step flow: call prepare_print first (bed_leveling, flow_cali, and layer_inspect default true) to inspect AMS match, safety blockers, and thumbnail, confirm the build plate is clear with the user (or camera) before calling set_plate_clear, then call confirm_start_print with the single-use confirm_token. To monitor an active print, DO NOT write Python/bash sleep loops: run `bloodprint wait --until print.first_layer_done,print.finished,print.ready_to_remove,print.paused,print.failed,hms.alert --json` as a single background shell command (SSE-backed with auto-reconnect) and end your turn to wake on exit. If the shell runner terminates `bloodprint wait` externally (exit 143), check get_status, get_events(after_seq=<last_seq>), and get_camera_snapshot, then restart `bloodprint wait --until ... --after <latest_seq> --json`.",
+            "Bloodprint Bambu Lab X1C 3D printing service (0.4mm nozzle, Textured PEI Plate, 256x256mm bed, AMS). Inspect live printer state with get_status, get_ams, get_camera_snapshot, list_jobs, get_job_preview, and get_events. For 3D mesh inspection, transforms (scale/rotate/lay_flat/fit_bed clearing X1C cutter X<18,Y<28 and LiDAR Y<22), or multicolor painting of any .stl or .3mf (including .gcode.3mf), use the warm pure-Blood mesh workbench (mesh_open -> mesh_run -> mesh_close) — NEVER write Python scripts for geometry or painting. mesh_run executes a batch of ops atomically with rollback on error or dry_run, attaches rendered contact_sheet PNGs directly as images, and exports OrcaSlicer-native multicolor .3mf files ready for slice_model. When slicing via slice_model, pass filament_profiles for multicolor .3mf files and always review model_info (first_layer_time_sec, filament_grams, flush/prime-tower waste, total_estimated_cost, effective settings, footprint bounds, and X1C advisories) before presenting to the user: on an X1C Textured PEI plate, keep first_layer_height=0.20mm and first_layer_speed 25-50 mm/s (never slow bed-slinger 8 mm/s defaults), and use 2 walls + 10-15% gyroid/adaptivecubic/lightning for decorative or articulated prints. Starting a print is a strict 2-step flow: call prepare_print first (bed_leveling, flow_cali, and layer_inspect default true; pass ams_slots for multicolor) to inspect AMS match, safety blockers, and thumbnail, confirm the build plate is clear with the user (or camera) before calling set_plate_clear, then call confirm_start_print with the single-use confirm_token. To monitor an active print, DO NOT write Python/bash sleep loops: run `bloodprint wait --until print.first_layer_done,print.finished,print.ready_to_remove,print.paused,print.failed,hms.alert --json` as a single background shell command (SSE-backed with auto-reconnect) and end your turn to wake on exit. If the shell runner terminates `bloodprint wait` externally (exit 143), check get_status, get_events(after_seq=<last_seq>), and get_camera_snapshot, then restart `bloodprint wait --until ... --after <latest_seq> --json`.",
         ),
         resource_changes: .Notify,
         modern_subscriptions: true,
@@ -373,6 +414,38 @@ pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
             r#"{"type":"object","properties":{"path":{"type":"string","description":"Remote file path on the SD card (e.g. 'old_job.3mf' or 'cache/old.3mf')."}},"required":["path"],"additionalProperties":false}"#,
             false,
             true,
+            true,
+        )?,
+        make_tool(
+            "mesh_open",
+            "Open any .stl, .3mf, or .gcode.3mf into a warm in-memory mesh workbench session for fast repeated inspection, transforms, multicolor painting, visual verification, and export. Auto-populates filament colors from live AMS trays when omitted.",
+            r#"{"type":"object","properties":{"session":{"type":"string","description":"Session name (e.g. 'dragon'). Re-opening replaces an existing session of the same name."},"input_path":{"type":"string","description":"Path to a .stl, .3mf, or .gcode.3mf file on Nexus."},"filament_colors":{"type":"array","items":{"type":"string"},"description":"Optional list of #RRGGBB hex colors for Extruders 1..N (defaults to live AMS tray colors)."},"preview":{"type":"boolean","description":"If true, also renders and attaches an initial 4-view contact sheet PNG immediately."},"tile_size":{"type":"integer","minimum":160,"maximum":800,"description":"Optional contact sheet tile size in pixels when preview=true (default 360)."}},"required":["session","input_path"],"additionalProperties":false}"#,
+            false,
+            false,
+            false,
+        )?,
+        make_tool(
+            "mesh_run",
+            "Execute a batch of operations on an open warm mesh session with atomic rollback on error (or dry_run=true). Supports inspect, query_components, query_peaks, section_z, translate, lay_flat, center_on_bed, scale, rotate, fit_bed, filter_components, set_filament_colors, paint_clear, paint_component, paint_box, paint_sphere, paint_cylinder, paint_z_range, paint_plane, paint_flood (crease-angle bounded), paint_dilate, paint_erode, paint_smooth, subdivide_boundary, snapshot, restore, contact_sheet (returns attached PNG image), export_3mf (OrcaSlicer multicolor paint_color .3mf), and export_stl.",
+            r#"{"type":"object","properties":{"session":{"type":"string","description":"Open mesh session name."},"dry_run":{"type":"boolean","description":"If true, execute and render previews/queries then roll back all mesh mutations."},"ops":{"type":"array","minItems":1,"items":{"type":"object","properties":{"op":{"type":"string","description":"Operation name: inspect, query_components, query_peaks, section_z, translate, lay_flat, center_on_bed, scale, rotate, fit_bed, filter_components, set_filament_colors, paint_clear, paint_component, paint_box, paint_sphere, paint_cylinder, paint_z_range, paint_plane, paint_flood, paint_dilate, paint_erode, paint_smooth, subdivide_boundary, snapshot, restore, contact_sheet, export_3mf, export_stl."},"dx":{"type":"number"},"dy":{"type":"number"},"dz":{"type":"number"},"factor":{"type":"number"},"scale_x":{"type":"number"},"scale_y":{"type":"number"},"scale_z":{"type":"number"},"axis":{"type":"string"},"degrees":{"type":"number"},"margin_mm":{"type":"number"},"allow_z_rotation":{"type":"boolean"},"avoid_x1c_zones":{"type":"boolean"},"max_scale":{"type":"number"},"z_mm":{"type":"number"},"min_z":{"type":"number"},"max_z":{"type":"number"},"cluster_radius_mm":{"type":"number"},"limit":{"type":"integer"},"component_ids":{"type":"array","items":{"type":"integer"}},"keep":{"type":"boolean"},"extruder":{"type":"integer","minimum":1,"maximum":16},"from_extruder":{"type":"integer","minimum":1,"maximum":16},"min":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}},"max":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}},"center":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}},"radius":{"type":"number"},"origin":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}},"normal":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}},"seed":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}},"crease_deg":{"type":"number"},"max_radius":{"type":"number"},"rings":{"type":"integer"},"passes":{"type":"integer"},"snapshot_name":{"type":"string"},"filament_colors":{"type":"array","items":{"type":"string"}},"shading":{"type":"string","enum":["filament","regions","overhang"]},"tile_size":{"type":"integer","minimum":160,"maximum":800},"views":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"mode":{"type":"string"},"azimuth_deg":{"type":"number"},"elevation_deg":{"type":"number"},"target":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}},"radius_mm":{"type":"number"}}}},"out_path":{"type":"string"}},"required":["op"]}}},"required":["session","ops"],"additionalProperties":false}"#,
+            false,
+            false,
+            false,
+        )?,
+        make_tool(
+            "mesh_list_sessions",
+            "List all warm in-memory mesh workbench sessions with triangle counts, bounding sizes, and snapshot counts.",
+            r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+            true,
+            false,
+            true,
+        )?,
+        make_tool(
+            "mesh_close",
+            "Close a warm in-memory mesh workbench session and free its memory.",
+            r#"{"type":"object","properties":{"session":{"type":"string","description":"Open mesh session name to close."}},"required":["session"],"additionalProperties":false}"#,
+            false,
+            false,
             true,
         )?,
     ]
@@ -1192,10 +1265,132 @@ priv fn handle_tool_manage_webhooks(
     }
 }
 
+priv fn default_ams_filament_colors(hub: printer.PrinterHub) -> Vec<str> {
+    let state = hub.state()
+    let cols: Vec<str> = []
+    if !state.ams_units.is_empty() {
+        for tray in state.ams_units[0].trays {
+            let hx = tray.color_hex.trim()
+            if hx.len() >= 6 {
+                let rgb = if hx.starts_with("#") && hx.len() >= 7 {
+                    hx[0..7].clone()
+                } else {
+                    "#${hx[0..6]}"
+                }
+                cols.push(rgb)
+            } else {
+                cols.push("#94A3B8")
+            }
+        }
+    }
+    if cols.is_empty() {
+        ["#8B5CF6", "#FFFFFF", "#F472B6", "#18181B"]
+    } else {
+        cols
+    }
+}
+
+priv fn attach_png_images(mut result: mcp.Tool.Result, paths: [str]) needs { std.sys.Fs } {
+    for p in paths {
+        let bytes_res = try std.sys.Fs.read(p)
+        if bytes_res is .Ok(bytes) && !bytes.is_empty() {
+            let b64 = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+            result.content.push(mcp.Content.Image {
+                data_base64: move b64,
+                mime_type: "image/png",
+            })
+        }
+    }
+}
+
+priv fn handle_tool_mesh_open(
+    cfg: core.AppConfig,
+    hub: printer.PrinterHub,
+    mesh_hub: mesh.MeshHub,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    let args = call.decode<MeshOpenArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    let colors: Vec<str> = match args.filament_colors {
+        .Some(c) => if c.is_empty() { default_ams_filament_colors(hub) } else { c }
+        .None => default_ams_filament_colors(hub)
+    }
+    let (_summary, info) = mesh_hub.open_session(args.session, args.input_path, colors.view_of()) catch {
+        mesh.MeshError { message } => return mcp.Tool.Result.error("mesh_open failed: $message")
+    }
+    let preview_path = ""
+    let preview_paths: Vec<str> = []
+    if args.preview ?? false {
+        let scratch_dir = std.path.join(cfg.data_dir, "mesh")
+        let sheet_op = mesh.MeshOp {
+            op: "contact_sheet"
+            shading: .Some("filament")
+            tile_size: args.tile_size
+        }
+        let ops: Vec<mesh.MeshOp> = [sheet_op]
+        let run_res = try mesh_hub.run_ops(args.session, ops.view_of(), false, scratch_dir)
+        if run_res is .Ok(rr) && !rr.preview_paths.is_empty() {
+            preview_path = rr.preview_paths[0].clone()
+            preview_paths = rr.preview_paths
+        }
+    }
+    let result = structured_ok(MeshOpenOutput {
+        session: args.session.trim()
+        filament_colors: colors
+        inspect: info
+        preview_path: preview_path
+    })
+    attach_png_images(mut result, preview_paths.view_of())
+    result
+}
+
+priv fn handle_tool_mesh_run(
+    cfg: core.AppConfig,
+    mesh_hub: mesh.MeshHub,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    let args = call.decode<MeshRunArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    if args.ops.is_empty() {
+        return mcp.Tool.Result.error("mesh_run requires at least one operation in ops")
+    }
+    let scratch_dir = std.path.join(cfg.data_dir, "mesh")
+    let dry_run = args.dry_run ?? false
+    let res = mesh_hub.run_ops(args.session, args.ops.view_of(), dry_run, scratch_dir) catch {
+        mesh.MeshError { message } => return mcp.Tool.Result.error("mesh_run failed (rolled back): $message")
+    }
+    let preview_paths = res.preview_paths.clone()
+    let result = structured_ok(res)
+    attach_png_images(mut result, preview_paths.view_of())
+    result
+}
+
+priv fn handle_tool_mesh_list_sessions(mesh_hub: mesh.MeshHub) -> mcp.Tool.Result {
+    let sessions = mesh_hub.list_sessions()
+    let count = sessions.len()
+    structured_ok(MeshSessionsOutput { sessions: move sessions, count })
+}
+
+priv fn handle_tool_mesh_close(
+    mesh_hub: mesh.MeshHub,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result {
+    let args = call.decode<MeshCloseArgs>() catch {
+        bad => return mcp.Tool.Result.error("Invalid arguments: ${bad.format()}")
+    }
+    let closed = mesh_hub.close_session(args.session) catch {
+        mesh.MeshError { message } => return mcp.Tool.Result.error("mesh_close failed: $message")
+    }
+    structured_ok(MeshCloseOutput { session: args.session.trim(), closed })
+}
+
 pub fn dispatch_tool_call(
     cfg: core.AppConfig,
     st: store.Store,
     hub: printer.PrinterHub,
+    mesh_hub: mesh.MeshHub,
     call: mcp.Tool.Call,
 ) -> mcp.Tool.Result needs {
     std.sys.Fs,
@@ -1224,6 +1419,10 @@ pub fn dispatch_tool_call(
         "manage_webhooks" => handle_tool_manage_webhooks(st, call)
         "list_sd_files" => handle_tool_list_sd_files(st, call)
         "delete_sd_file" => handle_tool_delete_sd_file(st, call)
+        "mesh_open" => handle_tool_mesh_open(cfg, hub, mesh_hub, call)
+        "mesh_run" => handle_tool_mesh_run(cfg, mesh_hub, call)
+        "mesh_list_sessions" => handle_tool_mesh_list_sessions(mesh_hub)
+        "mesh_close" => handle_tool_mesh_close(mesh_hub, call)
         _ => mcp.Tool.Result.error("Unknown tool: ${call.name}")
     }
 }
@@ -1376,6 +1575,7 @@ pub fn handle_session_event(
     cfg: core.AppConfig,
     st: store.Store,
     hub: printer.PrinterHub,
+    mesh_hub: mesh.MeshHub,
     mut session: mcp.Session,
     move event: mcp.Event,
 ) needs {
@@ -1390,7 +1590,7 @@ pub fn handle_session_event(
     match move event {
         .CallTool { call } => {
             let call_id = call.id
-            let res = dispatch_tool_call(cfg, st, hub, call)
+            let res = dispatch_tool_call(cfg, st, hub, mesh_hub, call)
             let _ = session.reply_tool(call_id, move res)
         }
         .ReadResource { request } => {

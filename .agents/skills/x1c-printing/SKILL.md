@@ -77,7 +77,25 @@ Before showing a slice to the user or calling `prepare_print`, ALWAYS review:
 
 ---
 
-## 6. Monitoring Notes
+## 6. Warm Mesh Prep & Multicolor Painting (Zero Python)
+
+Never write Python scripts to scale, rotate, bed-fit, inspect, or color-paint a 3D model. Use `bloodprint`'s built-in pure-Blood warm mesh workbench via MCP:
+
+1. **Open any `.stl`, `.3mf`, or `.gcode.3mf`:**
+   Call `mesh_open(session: "dragon", input_path: "...", preview: true)`.
+   - Accepts `.stl` (binary/ASCII) and `.3mf`/`.gcode.3mf` transparently.
+   - Automatically uses live AMS tray colors if `filament_colors` is omitted (or pass explicit `#RRGGBB` colors for Extruders `1..N`, e.g., `["#482960", "#FFFFFF"]`).
+2. **Inspect, fit, paint, and verify in single-round atomic batches (`mesh_run`):**
+   - **Geometry & bed fit:** `inspect`, `query_components`, `query_peaks` (finds prominent high-Z features like horns/ears/spikes with exact `seed` XYZ coordinates), `section_z`, `lay_flat`, `center_on_bed`, `scale`, `rotate`, `fit_bed` (automatically sweeps Z rotations and clears X1C cutter `X<18, Y<28` & LiDAR `Y<22` zones), `filter_components`.
+   - **Multicolor painting:** `paint_clear`, `paint_component`, `paint_box`, `paint_sphere`, `paint_cylinder`, `paint_z_range`, `paint_plane`, `paint_flood` (crease-angle bounded region flood from a `seed` point, with optional `max_radius`, `min_z`, `max_z`, and bounding box clamp), `paint_dilate`, `paint_erode`, `paint_smooth`, `subdivide_boundary` (sharpens jagged boundaries on coarse meshes).
+   - **Safety & iteration:** `snapshot` / `restore` named checkpoints inside a warm session, or `dry_run: true` to test + preview without committing. Any failed op atomically rolls back the batch.
+   - **Visual verification (`contact_sheet`):** Renders a multi-angle PNG (`top_bed` with X1C 256×256 grid + red cutter + amber LiDAR overlays, `iso`, `front`, `right`, or custom close-up views with `target`, `radius_mm`, `azimuth_deg`, `elevation_deg`) in `filament`, `regions`, or `overhang` shading and attaches the PNG directly to the MCP tool result. Always render a close-up of painted regions before slicing!
+   - **Export & slice:** `export_3mf` writes an OrcaSlicer-native multicolor `.3mf` (`paint_color` attributes + filament metadata). Pass the exported path to `slice_model` with matching `filament_profiles: ["Bambu PLA Basic @BBL X1C", ...]` (one per extruder), then check `model_info.filament_changes`, `flush_waste_grams`, `prime_tower_grams`, `waste_pct`, and `total_estimated_cost`.
+3. **Free memory when done:** Call `mesh_close(session: "dragon")`.
+
+---
+
+## 7. Monitoring Notes
 
 - Use `bloodprint wait --until print.first_layer_done,print.finished,print.ready_to_remove,print.paused,print.failed,hms.alert --json` as a single background shell command (SSE-backed, zero polling).
 - Routine vision code `0C00_0300_0003_000B` is a normal Micro LiDAR first-layer inspection notice, not a print failure — verify `print_error == 0` and camera snapshot, then continue monitoring.

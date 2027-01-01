@@ -1,0 +1,1196 @@
+namespace mesh
+
+pub const X1C_BED_MM: f64 = 256.0
+pub const X1C_CUTTER_MAX_X: f64 = 18.0
+pub const X1C_CUTTER_MAX_Y: f64 = 28.0
+pub const X1C_LIDAR_MIN_Y: f64 = 22.0
+
+pub fn ensure_normals(mut m: MeshData) {
+    if m.normals_valid && m.normals.len() == m.tris.len() {
+        return
+    }
+    let n = m.tris.len()
+    let out: Vec<Vec3> = Vec.with_capacity(n)
+    for t in m.tris {
+        let (norm, _area) = tri_normal_and_area(m.verts.view_of(), t)
+        out.push(norm)
+    }
+    m.normals = move out
+    m.normals_valid = true
+}
+
+priv fn edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a.to_u64() } else { b.to_u64() }
+    let hi = if a < b { b.to_u64() } else { a.to_u64() }
+    (lo << 32) | hi
+}
+
+/// Builds a compact CSR triangle-adjacency graph in O(N) time by matching shared edges.
+pub fn ensure_adjacency(mut m: MeshData) {
+    let nt = m.tris.len()
+    if m.adj_valid && m.adj_offsets.len() == nt + 1 {
+        return
+    }
+    if nt == 0 {
+        m.adj_offsets = [0u32]
+        m.adj_neighbors = []
+        m.adj_valid = true
+        return
+    }
+
+    // First pass: match undirected edges to find triangle pairs; count degree per triangle.
+    let first_tri: Map<u64, u32> = Map.new()
+    let pairs_a: Vec<u32> = Vec.with_capacity(nt * 2)
+    let pairs_b: Vec<u32> = Vec.with_capacity(nt * 2)
+    let deg: Vec<u32> = Vec.with_capacity(nt)
+    for _i in 0..nt {
+        deg.push(0u32)
+    }
+
+    for ti in 0..nt {
+        let t = m.tris[ti]
+        let t_u32 = ti.to_u32()
+        let keys = [edge_key(t.v0, t.v1), edge_key(t.v1, t.v2), edge_key(t.v2, t.v0)]
+        for k in keys {
+            if first_tri.lookup(k) is .Some(other) {
+                if other != t_u32 {
+                    pairs_a.push(t_u32)
+                    pairs_b.push(other)
+                    deg[ti] = deg[ti] + 1u32
+                    deg[other.to_u64()] = deg[other.to_u64()] + 1u32
+                }
+            } else {
+                first_tri.insert(k, t_u32)
+            }
+        }
+    }
+
+    let offsets: Vec<u32> = Vec.with_capacity(nt + 1)
+    let acc: u32 = 0
+    for i in 0..nt {
+        offsets.push(acc)
+        acc += deg[i]
+    }
+    offsets.push(acc)
+
+    let total_edges = acc.to_u64()
+    let neighbors: Vec<u32> = Vec.with_capacity(total_edges)
+    for _i in 0..total_edges {
+        neighbors.push(0u32)
+    }
+    let write_pos: Vec<u32> = Vec.with_capacity(nt)
+    for i in 0..nt {
+        write_pos.push(offsets[i])
+    }
+
+    for pi in 0..pairs_a.len() {
+        let a = pairs_a[pi]
+        let b = pairs_b[pi]
+        let pa = write_pos[a.to_u64()]
+        neighbors[pa.to_u64()] = b
+        write_pos[a.to_u64()] = pa + 1u32
+        let pb = write_pos[b.to_u64()]
+        neighbors[pb.to_u64()] = a
+        write_pos[b.to_u64()] = pb + 1u32
+    }
+
+    m.adj_offsets = move offsets
+    m.adj_neighbors = move neighbors
+    m.adj_valid = true
+}
+
+/// Computes connected shell (component) IDs for every triangle using BFS over CSR adjacency.
+pub fn ensure_components(mut m: MeshData) {
+    let nt = m.tris.len()
+    if m.comp_valid && m.comp_ids.len() == nt {
+        return
+    }
+    ensure_adjacency(mut m)
+    let ids: Vec<u32> = Vec.with_capacity(nt)
+    let unset: u32 = 0xFFFF_FFFFu32
+    for _i in 0..nt {
+        ids.push(unset)
+    }
+    let queue: Vec<u32> = Vec.with_capacity(1024)
+    let next_comp: u32 = 0
+
+    for start in 0..nt {
+        if ids[start] != unset {
+            continue
+        }
+        let cid = next_comp
+        next_comp += 1u32
+        ids[start] = cid
+        queue.clear()
+        queue.push(start.to_u32())
+        let qhead: u64 = 0
+        while qhead < queue.len() {
+            let cur = queue[qhead].to_u64()
+            qhead += 1
+            let e0 = m.adj_offsets[cur].to_u64()
+            let e1 = m.adj_offsets[cur + 1].to_u64()
+            for ei in e0..e1 {
+                let nb = m.adj_neighbors[ei].to_u64()
+                if ids[nb] == unset {
+                    ids[nb] = cid
+                    queue.push(nb.to_u32())
+                }
+            }
+        }
+    }
+
+    m.comp_ids = move ids
+    m.comp_count = next_comp
+    m.comp_valid = true
+}
+
+pub fn compute_bounds(m: MeshData) -> MeshBounds {
+    if m.verts.is_empty() {
+        return MeshBounds {}
+    }
+    let min_x = m.verts[0].x
+    let max_x = min_x
+    let min_y = m.verts[0].y
+    let max_y = min_y
+    let min_z = m.verts[0].z
+    let max_z = min_z
+    for v in m.verts {
+        if v.x < min_x { min_x = v.x }
+        if v.x > max_x { max_x = v.x }
+        if v.y < min_y { min_y = v.y }
+        if v.y > max_y { max_y = v.y }
+        if v.z < min_z { min_z = v.z }
+        if v.z > max_z { max_z = v.z }
+    }
+    MeshBounds {
+        min_x: core.round2(min_x)
+        max_x: core.round2(max_x)
+        min_y: core.round2(min_y)
+        max_y: core.round2(max_y)
+        min_z: core.round2(min_z)
+        max_z: core.round2(max_z)
+        size_x: core.round2(max_x - min_x)
+        size_y: core.round2(max_y - min_y)
+        size_z: core.round2(max_z - min_z)
+    }
+}
+
+priv fn checks_x1c_zones(m: MeshData, b: MeshBounds) -> (bool, bool, bool) {
+    let fits_bed = b.min_x >= 0.0 && b.max_x <= X1C_BED_MM
+        && b.min_y >= 0.0 && b.max_y <= X1C_BED_MM
+        && b.min_z >= -0.05 && b.max_z <= X1C_BED_MM
+    let clears_cutter = true
+    let clears_lidar = true
+    for v in m.verts {
+        if v.x < X1C_CUTTER_MAX_X && v.y < X1C_CUTTER_MAX_Y {
+            clears_cutter = false
+        }
+        if v.y < X1C_LIDAR_MIN_Y {
+            clears_lidar = false
+        }
+        if !clears_cutter && !clears_lidar {
+            break
+        }
+    }
+    (fits_bed, clears_cutter, clears_lidar)
+}
+
+pub fn inspect_mesh(mut m: MeshData, filament_colors: [str]) -> MeshInspectResult {
+    ensure_components(mut m)
+    let b = compute_bounds(m)
+    let (fits_bed, clears_cutter, clears_lidar) = checks_x1c_zones(m, b)
+
+    let signed_vol6: f64 = 0.0
+    let total_area: f64 = 0.0
+    let ext_tris: Vec<u64> = Vec.with_capacity(16)
+    let ext_area: Vec<f64> = Vec.with_capacity(16)
+    for _i in 0..16u64 {
+        ext_tris.push(0)
+        ext_area.push(0.0)
+    }
+
+    for i in 0..m.tris.len() {
+        let t = m.tris[i]
+        let a = m.verts[t.v0.to_u64()]
+        let bv = m.verts[t.v1.to_u64()]
+        let c = m.verts[t.v2.to_u64()]
+        signed_vol6 += v3_dot(a, v3_cross(bv, c))
+        let (_n, area) = tri_normal_and_area(m.verts.view_of(), t)
+        total_area += area
+        let ext = if i < m.colors.len() && m.colors[i] >= 1 && m.colors[i] <= 16 {
+            (m.colors[i] - 1).to_u64()
+        } else {
+            0u64
+        }
+        ext_tris[ext] = ext_tris[ext] + 1
+        ext_area[ext] = ext_area[ext] + area
+    }
+
+    let vol_mm3 = if signed_vol6 < 0.0 { -signed_vol6 / 6.0 } else { signed_vol6 / 6.0 }
+    let extruders: Vec<ExtruderCoverage> = []
+    for ei in 0..16u64 {
+        if ext_tris[ei] > 0 {
+            let hex = if ei < filament_colors.len() { filament_colors[ei].clone() } else { "" }
+            let pct = if total_area > 0.0 { core.round2((ext_area[ei] / total_area) * 100.0) } else { 0.0 }
+            extruders.push(ExtruderCoverage {
+                extruder_id: ei + 1
+                color_hex: hex
+                tri_count: ext_tris[ei]
+                area_mm2: core.round2(ext_area[ei])
+                pct: pct
+            })
+        }
+    }
+
+    let notes: Vec<str> = []
+    if !fits_bed {
+        notes.push("Mesh is outside the 256x256x256mm X1C bed bounds — run fit_bed or center_on_bed.")
+    }
+    if !clears_cutter {
+        notes.push("Mesh overlaps X1C front-left filament cutter exclusion zone (X<18, Y<28).")
+    }
+    if !clears_lidar {
+        notes.push("Mesh extends into X1C front LiDAR/calibration strip (Y<22).")
+    }
+
+    MeshInspectResult {
+        name: m.name.clone()
+        vertex_count: m.verts.len()
+        triangle_count: m.tris.len()
+        component_count: m.comp_count.to_u64()
+        volume_cm3: core.round2(vol_mm3 / 1000.0)
+        surface_area_cm2: core.round2(total_area / 100.0)
+        bounds: b
+        fits_bed: fits_bed
+        clears_cutter_zone: clears_cutter
+        clears_lidar_strip: clears_lidar
+        extruders: extruders
+        notes: notes
+    }
+}
+
+pub fn query_components(mut m: MeshData, limit: u64) -> Vec<ComponentSummary> {
+    ensure_components(mut m)
+    let cc = m.comp_count.to_u64()
+    if cc == 0 {
+        return []
+    }
+    let counts: Vec<u64> = Vec.with_capacity(cc)
+    let min_x: Vec<f64> = Vec.with_capacity(cc)
+    let max_x: Vec<f64> = Vec.with_capacity(cc)
+    let min_y: Vec<f64> = Vec.with_capacity(cc)
+    let max_y: Vec<f64> = Vec.with_capacity(cc)
+    let min_z: Vec<f64> = Vec.with_capacity(cc)
+    let max_z: Vec<f64> = Vec.with_capacity(cc)
+    let sum_x: Vec<f64> = Vec.with_capacity(cc)
+    let sum_y: Vec<f64> = Vec.with_capacity(cc)
+    let sum_z: Vec<f64> = Vec.with_capacity(cc)
+    for _i in 0..cc {
+        counts.push(0)
+        min_x.push(1e9)
+        max_x.push(-1e9)
+        min_y.push(1e9)
+        max_y.push(-1e9)
+        min_z.push(1e9)
+        max_z.push(-1e9)
+        sum_x.push(0.0)
+        sum_y.push(0.0)
+        sum_z.push(0.0)
+    }
+    for ti in 0..m.tris.len() {
+        let cid = m.comp_ids[ti].to_u64()
+        let t = m.tris[ti]
+        let pts = [m.verts[t.v0.to_u64()], m.verts[t.v1.to_u64()], m.verts[t.v2.to_u64()]]
+        for p in pts {
+            if p.x < min_x[cid] { min_x[cid] = p.x }
+            if p.x > max_x[cid] { max_x[cid] = p.x }
+            if p.y < min_y[cid] { min_y[cid] = p.y }
+            if p.y > max_y[cid] { max_y[cid] = p.y }
+            if p.z < min_z[cid] { min_z[cid] = p.z }
+            if p.z > max_z[cid] { max_z[cid] = p.z }
+        }
+        let c = tri_centroid(m.verts.view_of(), t)
+        sum_x[cid] = sum_x[cid] + c.x
+        sum_y[cid] = sum_y[cid] + c.y
+        sum_z[cid] = sum_z[cid] + c.z
+        counts[cid] = counts[cid] + 1
+    }
+    let out: Vec<ComponentSummary> = Vec.with_capacity(cc)
+    for cid in 0..cc {
+        let n = counts[cid]
+        if n == 0 { continue }
+        let nf = n.to_f64()
+        out.push(ComponentSummary {
+            id: cid
+            tri_count: n
+            centroid: Vec3 {
+                x: core.round2(sum_x[cid] / nf)
+                y: core.round2(sum_y[cid] / nf)
+                z: core.round2(sum_z[cid] / nf)
+            }
+            bounds: MeshBounds {
+                min_x: core.round2(min_x[cid])
+                max_x: core.round2(max_x[cid])
+                min_y: core.round2(min_y[cid])
+                max_y: core.round2(max_y[cid])
+                min_z: core.round2(min_z[cid])
+                max_z: core.round2(max_z[cid])
+                size_x: core.round2(max_x[cid] - min_x[cid])
+                size_y: core.round2(max_y[cid] - min_y[cid])
+                size_z: core.round2(max_z[cid] - min_z[cid])
+            }
+        })
+    }
+    out.sort_by { a, b =>
+        if a.tri_count > b.tri_count {
+            Ordering.Less
+        } else if a.tri_count < b.tri_count {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    if limit > 0 && out.len() > limit {
+        return out.slice(0, limit)
+    }
+    out
+}
+
+/// Finds distinct high-Z protrusion clusters (such as horns, spikes, crests, or crowns) by running
+/// connected-component BFS over triangles above `min_z`, returning exact XYZ seed points for `paint_flood`.
+pub fn query_peaks(mut m: MeshData, min_z_opt: Option<f64>, limit: u64) -> Vec<PeakSummary> {
+    ensure_adjacency(mut m)
+    let b = compute_bounds(m)
+    let threshold_z = match min_z_opt {
+        .Some(z) => z
+        .None => b.min_z + (b.size_z * 0.65)
+    }
+    let nt = m.tris.len()
+    let visited: Vec<bool> = Vec.with_capacity(nt)
+    for _i in 0..nt {
+        visited.push(false)
+    }
+    let queue: Vec<u32> = Vec.with_capacity(512)
+    let peaks: Vec<PeakSummary> = []
+    let next_id: u64 = 0
+
+    for start in 0..nt {
+        if visited[start] { continue }
+        let c0 = tri_centroid(m.verts.view_of(), m.tris[start])
+        if c0.z < threshold_z { continue }
+        visited[start] = true
+        queue.clear()
+        queue.push(start.to_u32())
+        let qhead: u64 = 0
+        let count: u64 = 0
+        let best_z = -1e9
+        let seed = c0
+        let pmin_x = 1e9
+        let pmax_x = -1e9
+        let pmin_y = 1e9
+        let pmax_y = -1e9
+        let pmin_z = 1e9
+        let pmax_z = -1e9
+
+        while qhead < queue.len() {
+            let cur = queue[qhead].to_u64()
+            qhead += 1
+            count += 1
+            let t = m.tris[cur]
+            let cc = tri_centroid(m.verts.view_of(), t)
+            if cc.z > best_z {
+                best_z = cc.z
+                seed = cc
+            }
+            let pts = [m.verts[t.v0.to_u64()], m.verts[t.v1.to_u64()], m.verts[t.v2.to_u64()]]
+            for p in pts {
+                if p.x < pmin_x { pmin_x = p.x }
+                if p.x > pmax_x { pmax_x = p.x }
+                if p.y < pmin_y { pmin_y = p.y }
+                if p.y > pmax_y { pmax_y = p.y }
+                if p.z < pmin_z { pmin_z = p.z }
+                if p.z > pmax_z { pmax_z = p.z }
+            }
+            let e0 = m.adj_offsets[cur].to_u64()
+            let e1 = m.adj_offsets[cur + 1].to_u64()
+            for ei in e0..e1 {
+                let nb = m.adj_neighbors[ei].to_u64()
+                if !visited[nb] {
+                    let nc = tri_centroid(m.verts.view_of(), m.tris[nb])
+                    if nc.z >= threshold_z {
+                        visited[nb] = true
+                        queue.push(nb.to_u32())
+                    }
+                }
+            }
+        }
+        if count >= 4 {
+            peaks.push(PeakSummary {
+                id: next_id
+                max_z: core.round2(best_z)
+                tri_count: count
+                seed: Vec3 {
+                    x: core.round2(seed.x)
+                    y: core.round2(seed.y)
+                    z: core.round2(seed.z)
+                }
+                bounds: MeshBounds {
+                    min_x: core.round2(pmin_x)
+                    max_x: core.round2(pmax_x)
+                    min_y: core.round2(pmin_y)
+                    max_y: core.round2(pmax_y)
+                    min_z: core.round2(pmin_z)
+                    max_z: core.round2(pmax_z)
+                    size_x: core.round2(pmax_x - pmin_x)
+                    size_y: core.round2(pmax_y - pmin_y)
+                    size_z: core.round2(pmax_z - pmin_z)
+                }
+            })
+            next_id += 1
+        }
+    }
+
+    peaks.sort_by { a, b =>
+        if a.max_z > b.max_z {
+            Ordering.Less
+        } else if a.max_z < b.max_z {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    if limit > 0 && peaks.len() > limit {
+        return peaks.slice(0, limit)
+    }
+    peaks
+}
+
+/// Computes horizontal cross-section statistics at `z_mm` (useful for bed contact / first-layer footprint).
+pub fn section_z(m: MeshData, z_mm: f64) -> SectionResult {
+    let crossing: u64 = 0
+    let perim: f64 = 0.0
+    let min_x = 1e9
+    let max_x = -1e9
+    let min_y = 1e9
+    let max_y = -1e9
+    for t in m.tris {
+        let a = m.verts[t.v0.to_u64()]
+        let b = m.verts[t.v1.to_u64()]
+        let c = m.verts[t.v2.to_u64()]
+        let lo = std.num.min(a.z, std.num.min(b.z, c.z))
+        let hi = std.num.max(a.z, std.num.max(b.z, c.z))
+        if z_mm < lo || z_mm > hi {
+            continue
+        }
+        crossing += 1
+        let hits: Vec<Vec3> = []
+        let edges = [(a, b), (b, c), (c, a)]
+        for (p0, p1) in edges {
+            let dz = p1.z - p0.z
+            if (p0.z <= z_mm && p1.z >= z_mm) || (p1.z <= z_mm && p0.z >= z_mm) {
+                if dz > 1e-9 || dz < -1e-9 {
+                    let t_param = (z_mm - p0.z) / dz
+                    if t_param >= 0.0 && t_param <= 1.0 {
+                        hits.push(Vec3 {
+                            x: p0.x + (p1.x - p0.x) * t_param
+                            y: p0.y + (p1.y - p0.y) * t_param
+                            z: z_mm
+                        })
+                    }
+                }
+            }
+        }
+        for h in hits {
+            if h.x < min_x { min_x = h.x }
+            if h.x > max_x { max_x = h.x }
+            if h.y < min_y { min_y = h.y }
+            if h.y > max_y { max_y = h.y }
+        }
+        if hits.len() >= 2 {
+            perim += v3_len(v3_sub(hits[1], hits[0]))
+        }
+    }
+    if crossing == 0 {
+        return SectionResult { z_mm: z_mm }
+    }
+    SectionResult {
+        z_mm: core.round2(z_mm)
+        crossing_triangles: crossing
+        footprint_min_x: core.round2(min_x)
+        footprint_max_x: core.round2(max_x)
+        footprint_min_y: core.round2(min_y)
+        footprint_max_y: core.round2(max_y)
+        approx_perimeter_mm: core.round2(perim)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry & Bed-Prep Transforms
+// ---------------------------------------------------------------------------
+
+pub fn transform_translate(mut m: MeshData, dx: f64, dy: f64, dz: f64) {
+    for i in 0..m.verts.len() {
+        let v = m.verts[i]
+        m.verts[i] = Vec3 { x: v.x + dx, y: v.y + dy, z: v.z + dz }
+    }
+}
+
+pub fn transform_lay_flat(mut m: MeshData) {
+    let b = compute_bounds(m)
+    if b.min_z != 0.0 {
+        transform_translate(mut m, 0.0, 0.0, -b.min_z)
+    }
+}
+
+pub fn transform_center_on_bed(mut m: MeshData) {
+    let b = compute_bounds(m)
+    let cx = 0.5 * (b.min_x + b.max_x)
+    let cy = 0.5 * (b.min_y + b.max_y)
+    transform_translate(mut m, (X1C_BED_MM * 0.5) - cx, (X1C_BED_MM * 0.5) - cy, -b.min_z)
+}
+
+pub fn transform_scale(mut m: MeshData, sx: f64, sy: f64, sz: f64) fails { MeshError } {
+    if sx <= 0.0 || sy <= 0.0 || sz <= 0.0 {
+        fail MeshError { message: "Scale factors must be positive (got sx=$sx, sy=$sy, sz=$sz)" }
+    }
+    let b = compute_bounds(m)
+    let cx = 0.5 * (b.min_x + b.max_x)
+    let cy = 0.5 * (b.min_y + b.max_y)
+    let bz = b.min_z
+    for i in 0..m.verts.len() {
+        let v = m.verts[i]
+        m.verts[i] = Vec3 {
+            x: cx + (v.x - cx) * sx
+            y: cy + (v.y - cy) * sy
+            z: bz + (v.z - bz) * sz
+        }
+    }
+    m.invalidate_geometry()
+}
+
+pub fn transform_rotate(mut m: MeshData, rx_deg: f64, ry_deg: f64, rz_deg: f64) {
+    let b = compute_bounds(m)
+    let cx = 0.5 * (b.min_x + b.max_x)
+    let cy = 0.5 * (b.min_y + b.max_y)
+    let cz = 0.5 * (b.min_z + b.max_z)
+    let sx = sin_deg(rx_deg)
+    let cx_r = cos_deg(rx_deg)
+    let sy = sin_deg(ry_deg)
+    let cy_r = cos_deg(ry_deg)
+    let sz = sin_deg(rz_deg)
+    let cz_r = cos_deg(rz_deg)
+
+    for i in 0..m.verts.len() {
+        let v = m.verts[i]
+        let x = v.x - cx
+        let y = v.y - cy
+        let z = v.z - cz
+        if rx_deg != 0.0 {
+            let ny = y * cx_r - z * sx
+            let nz = y * sx + z * cx_r
+            y = ny
+            z = nz
+        }
+        if ry_deg != 0.0 {
+            let nx = x * cy_r + z * sy
+            let nz = -x * sy + z * cy_r
+            x = nx
+            z = nz
+        }
+        if rz_deg != 0.0 {
+            let nx = x * cz_r - y * sz
+            let ny = x * sz + y * cz_r
+            x = nx
+            y = ny
+        }
+        m.verts[i] = Vec3 { x: x + cx, y: y + cy, z: z + cz }
+    }
+    m.invalidate_geometry()
+}
+
+/// Automatically sweeps Z-axis rotations (`0..180°` by `angle_step_deg`) to maximize uniform scale
+/// on the 256×256mm X1C bed while strictly respecting `margin_mm`, the front-left cutter exclusion
+/// zone (`X<18, Y<28`), and optional front LiDAR calibration strip (`Y<22`).
+pub fn transform_fit_bed(
+    mut m: MeshData,
+    margin_mm: f64,
+    clear_cutter: bool,
+    clear_lidar: bool,
+    max_scale_opt: Option<f64>,
+    angle_step_deg: f64,
+) -> FitBedResult fails { MeshError } {
+    if m.verts.is_empty() {
+        fail MeshError { message: "Cannot fit empty mesh to bed" }
+    }
+    let step = std.num.clamp(angle_step_deg, 1.0, 45.0)
+    let margin = std.num.clamp(margin_mm, 1.0, 40.0)
+    let min_x_ok = margin
+    let max_x_ok = X1C_BED_MM - margin
+    let min_y_ok = if clear_lidar { std.num.max(margin, X1C_LIDAR_MIN_Y) } else { margin }
+    let max_y_ok = X1C_BED_MM - margin
+    let avail_x = max_x_ok - min_x_ok
+    let avail_y = max_y_ok - min_y_ok
+    let avail_z = X1C_BED_MM - margin
+
+    let b0 = compute_bounds(m)
+    let cx0 = 0.5 * (b0.min_x + b0.max_x)
+    let cy0 = 0.5 * (b0.min_y + b0.max_y)
+    let z_span = std.num.max(b0.size_z, 0.001)
+
+    // Sample up to ~8000 vertices uniformly for ultra-fast rotation sweep, then verify all vertices.
+    let stride: u64 = if m.verts.len() > 8000 { m.verts.len() / 8000 } else { 1 }
+    let best_angle: f64 = 0.0
+    let best_scale: f64 = 0.0
+    let best_tx: f64 = 0.0
+    let best_ty: f64 = 0.0
+
+    let deg: f64 = 0.0
+    while deg < 180.0 {
+        let s = sin_deg(deg)
+        let c = cos_deg(deg)
+        let rmin_x = 1e9
+        let rmax_x = -1e9
+        let rmin_y = 1e9
+        let rmax_y = -1e9
+        let vi: u64 = 0
+        while vi < m.verts.len() {
+            let v = m.verts[vi]
+            let dx = v.x - cx0
+            let dy = v.y - cy0
+            let rx = dx * c - dy * s
+            let ry = dx * s + dy * c
+            if rx < rmin_x { rmin_x = rx }
+            if rx > rmax_x { rmax_x = rx }
+            if ry < rmin_y { rmin_y = ry }
+            if ry > rmax_y { rmax_y = ry }
+            vi += stride
+        }
+        let span_x = std.num.max(rmax_x - rmin_x, 0.001)
+        let span_y = std.num.max(rmax_y - rmin_y, 0.001)
+        let sc = std.num.min(avail_x / span_x, std.num.min(avail_y / span_y, avail_z / z_span))
+        if max_scale_opt is .Some(ms) {
+            if ms > 0.0 && sc > ms { sc = ms }
+        }
+
+        // Shift into safe bed region; if clear_cutter && !clear_lidar, push up-right if any vertex hits X<18,Y<28.
+        let rcx = 0.5 * (rmin_x + rmax_x)
+        let rcy = 0.5 * (rmin_y + rmax_y)
+        let tx = 0.5 * (min_x_ok + max_x_ok) - rcx * sc
+        let ty = 0.5 * (min_y_ok + max_y_ok) - rcy * sc
+
+        if clear_cutter && !clear_lidar {
+            let hits_cutter = false
+            let vj: u64 = 0
+            while vj < m.verts.len() {
+                let v = m.verts[vj]
+                let dx = v.x - cx0
+                let dy = v.y - cy0
+                let px = (dx * c - dy * s) * sc + tx
+                let py = (dx * s + dy * c) * sc + ty
+                if px < X1C_CUTTER_MAX_X && py < X1C_CUTTER_MAX_Y {
+                    hits_cutter = true
+                    break
+                }
+                vj += stride
+            }
+            if hits_cutter {
+                // Retry placing above Y >= 28mm.
+                let safe_avail_y = max_y_ok - X1C_CUTTER_MAX_Y
+                let sc2 = std.num.min(avail_x / span_x, std.num.min(safe_avail_y / span_y, avail_z / z_span))
+                if max_scale_opt is .Some(ms) {
+                    if ms > 0.0 && sc2 > ms { sc2 = ms }
+                }
+                sc = sc2
+                tx = 0.5 * (min_x_ok + max_x_ok) - rcx * sc
+                ty = 0.5 * (X1C_CUTTER_MAX_Y + max_y_ok) - rcy * sc
+            }
+        }
+
+        if sc > best_scale {
+            best_scale = sc
+            best_angle = deg
+            best_tx = tx
+            best_ty = ty
+        }
+        deg += step
+    }
+
+    // Apply best rotation, scale, exact bed-clamping translation across ALL vertices, and lay flat.
+    transform_rotate(mut m, 0.0, 0.0, best_angle)
+    transform_scale(mut m, best_scale, best_scale, best_scale)?
+    let b1 = compute_bounds(m)
+    let cx1 = 0.5 * (b1.min_x + b1.max_x)
+    let cy1 = 0.5 * (b1.min_y + b1.max_y)
+    let target_cx = 0.5 * (min_x_ok + max_x_ok)
+    let target_cy = 0.5 * (min_y_ok + max_y_ok)
+    let _ = best_tx
+    let _ = best_ty
+    transform_translate(mut m, target_cx - cx1, target_cy - cy1, -b1.min_z)
+
+    // Final exact check against all vertices for X1C bounds/cutter safety; shrink 1% if straggler vertex crossed.
+    let b2 = compute_bounds(m)
+    let (fits, clr_cut, clr_lid) = checks_x1c_zones(m, b2)
+    if !fits || (clear_cutter && !clr_cut) || (clear_lidar && !clr_lid) {
+        transform_scale(mut m, 0.985, 0.985, 0.985)?
+        let b3 = compute_bounds(m)
+        let cx3 = 0.5 * (b3.min_x + b3.max_x)
+        let cy3 = 0.5 * (b3.min_y + b3.max_y)
+        let cy_dst = if clear_cutter && !clear_lidar { 0.5 * (X1C_CUTTER_MAX_Y + max_y_ok) } else { target_cy }
+        transform_translate(mut m, target_cx - cx3, cy_dst - cy3, -b3.min_z)
+        best_scale = best_scale * 0.985
+    }
+
+    let b_final = compute_bounds(m)
+    let (_f, c_cut, c_lid) = checks_x1c_zones(m, b_final)
+    FitBedResult {
+        applied_rotation_deg: core.round2(best_angle)
+        applied_scale: core.round2(best_scale)
+        bounds: b_final
+        clears_cutter_zone: c_cut
+        clears_lidar_strip: c_lid
+    }
+}
+
+pub fn filter_components(mut m: MeshData, ids: [u64], keep: bool) -> u64 fails { MeshError } {
+    ensure_components(mut m)
+    let want: Set<u32> = Set.new()
+    for id in ids {
+        want.insert(id.to_u32())
+    }
+    let new_tris: Vec<Tri> = []
+    let new_colors: Vec<u8> = []
+    for i in 0..m.tris.len() {
+        let cid = m.comp_ids[i]
+        let in_set = want.contains(cid)
+        let take = if keep { in_set } else { !in_set }
+        if take {
+            new_tris.push(m.tris[i])
+            new_colors.push(if i < m.colors.len() { m.colors[i] } else { 1u8 })
+        }
+    }
+    if new_tris.is_empty() {
+        fail MeshError { message: "Component filter would leave an empty mesh" }
+    }
+    let kept = new_tris.len()
+    m.tris = move new_tris
+    m.colors = move new_colors
+    m.invalidate_topology()
+    kept
+}
+
+// ---------------------------------------------------------------------------
+// Multicolor Painting Operations
+// ---------------------------------------------------------------------------
+
+priv fn clamp_ext(ext: u64) -> u8 {
+    std.num.clamp(ext, 1, 16).to_u8()
+}
+
+pub fn paint_clear(mut m: MeshData, from_ext: Option<u64>, to_ext: u64) -> u64 {
+    let target = clamp_ext(to_ext)
+    let changed: u64 = 0
+    for i in 0..m.colors.len() {
+        let should = match from_ext {
+            .Some(fe) => m.colors[i] == clamp_ext(fe)
+            .None => true
+        }
+        if should && m.colors[i] != target {
+            m.colors[i] = target
+            changed += 1
+        }
+    }
+    changed
+}
+
+pub fn paint_components(mut m: MeshData, comp_ids: [u64], ext: u64) -> u64 {
+    ensure_components(mut m)
+    let target = clamp_ext(ext)
+    let want: Set<u32> = Set.new()
+    for id in comp_ids {
+        want.insert(id.to_u32())
+    }
+    let changed: u64 = 0
+    for i in 0..m.tris.len() {
+        if want.contains(m.comp_ids[i]) {
+            m.colors[i] = target
+            changed += 1
+        }
+    }
+    changed
+}
+
+priv fn point_in_opt_box(p: Vec3, bmin: Option<Vec3>, bmax: Option<Vec3>) -> bool {
+    if bmin is .Some(lo) {
+        if p.x < lo.x || p.y < lo.y || p.z < lo.z { return false }
+    }
+    if bmax is .Some(hi) {
+        if p.x > hi.x || p.y > hi.y || p.z > hi.z { return false }
+    }
+    true
+}
+
+pub fn paint_box(mut m: MeshData, bmin: Vec3, bmax: Vec3, ext: u64) -> u64 {
+    let target = clamp_ext(ext)
+    let lo = Vec3 {
+        x: std.num.min(bmin.x, bmax.x)
+        y: std.num.min(bmin.y, bmax.y)
+        z: std.num.min(bmin.z, bmax.z)
+    }
+    let hi = Vec3 {
+        x: std.num.max(bmin.x, bmax.x)
+        y: std.num.max(bmin.y, bmax.y)
+        z: std.num.max(bmin.z, bmax.z)
+    }
+    let changed: u64 = 0
+    for i in 0..m.tris.len() {
+        let c = tri_centroid(m.verts.view_of(), m.tris[i])
+        if c.x >= lo.x && c.x <= hi.x && c.y >= lo.y && c.y <= hi.y && c.z >= lo.z && c.z <= hi.z {
+            m.colors[i] = target
+            changed += 1
+        }
+    }
+    changed
+}
+
+pub fn paint_sphere(mut m: MeshData, center: Vec3, radius: f64, ext: u64) -> u64 {
+    let target = clamp_ext(ext)
+    let r2 = radius * radius
+    let changed: u64 = 0
+    for i in 0..m.tris.len() {
+        let c = tri_centroid(m.verts.view_of(), m.tris[i])
+        if v3_dist_sq(c, center) <= r2 {
+            m.colors[i] = target
+            changed += 1
+        }
+    }
+    changed
+}
+
+pub fn paint_cylinder(mut m: MeshData, center: Vec3, radius: f64, z_min: f64, z_max: f64, ext: u64) -> u64 {
+    let target = clamp_ext(ext)
+    let r2 = radius * radius
+    let changed: u64 = 0
+    for i in 0..m.tris.len() {
+        let c = tri_centroid(m.verts.view_of(), m.tris[i])
+        if c.z >= z_min && c.z <= z_max {
+            let dx = c.x - center.x
+            let dy = c.y - center.y
+            if dx * dx + dy * dy <= r2 {
+                m.colors[i] = target
+                changed += 1
+            }
+        }
+    }
+    changed
+}
+
+pub fn paint_z_range(
+    mut m: MeshData,
+    z_min: f64,
+    z_max: f64,
+    ext: u64,
+    bmin: Option<Vec3>,
+    bmax: Option<Vec3>,
+) -> u64 {
+    let target = clamp_ext(ext)
+    let changed: u64 = 0
+    for i in 0..m.tris.len() {
+        let c = tri_centroid(m.verts.view_of(), m.tris[i])
+        if c.z >= z_min && c.z <= z_max && point_in_opt_box(c, bmin, bmax) {
+            m.colors[i] = target
+            changed += 1
+        }
+    }
+    changed
+}
+
+pub fn paint_plane(
+    mut m: MeshData,
+    origin: Vec3,
+    normal: Vec3,
+    ext: u64,
+    bmin: Option<Vec3>,
+    bmax: Option<Vec3>,
+    max_radius: Option<f64>,
+) -> u64 {
+    let target = clamp_ext(ext)
+    let n = v3_norm(normal)
+    let r2_opt: Option<f64> = match max_radius {
+        .Some(r) => if r > 0.0 { .Some(r * r) } else { .None }
+        .None => .None
+    }
+    let changed: u64 = 0
+    for i in 0..m.tris.len() {
+        let c = tri_centroid(m.verts.view_of(), m.tris[i])
+        let rel = v3_sub(c, origin)
+        if v3_dot(rel, n) >= 0.0 && point_in_opt_box(c, bmin, bmax) {
+            let in_r = match r2_opt {
+                .Some(r2) => v3_len_sq(rel) <= r2
+                .None => true
+            }
+            if in_r {
+                m.colors[i] = target
+                changed += 1
+            }
+        }
+    }
+    changed
+}
+
+/// Crease-angle bounded flood fill starting from the nearest triangle to `seed`.
+/// Expands across shared edges where `dot(n1, n2) >= cos(crease_deg)` and within optional
+/// `max_radius` / `min_z` / `max_z` / bounding box constraints.
+pub fn paint_flood(
+    mut m: MeshData,
+    seed: Vec3,
+    ext: u64,
+    crease_deg: f64,
+    max_radius: Option<f64>,
+    min_z: Option<f64>,
+    max_z: Option<f64>,
+    bmin: Option<Vec3>,
+    bmax: Option<Vec3>,
+) -> u64 {
+    if m.tris.is_empty() {
+        return 0
+    }
+    ensure_normals(mut m)
+    ensure_adjacency(mut m)
+    let target = clamp_ext(ext)
+    let cos_thresh = cos_deg(std.num.clamp(crease_deg, 1.0, 179.0))
+    let r2_opt: Option<f64> = match max_radius {
+        .Some(r) => if r > 0.0 { .Some(r * r) } else { .None }
+        .None => .None
+    }
+
+    // Locate closest triangle to seed.
+    let best_ti: u64 = 0
+    let best_d2 = 1e30
+    for i in 0..m.tris.len() {
+        let c = tri_centroid(m.verts.view_of(), m.tris[i])
+        let d2 = v3_dist_sq(c, seed)
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_ti = i
+        }
+    }
+
+    let nt = m.tris.len()
+    let visited: Vec<bool> = Vec.with_capacity(nt)
+    for _i in 0..nt {
+        visited.push(false)
+    }
+    let queue: Vec<u32> = Vec.with_capacity(1024)
+    visited[best_ti] = true
+    queue.push(best_ti.to_u32())
+    let qhead: u64 = 0
+    let painted: u64 = 0
+
+    while qhead < queue.len() {
+        let cur = queue[qhead].to_u64()
+        qhead += 1
+        m.colors[cur] = target
+        painted += 1
+
+        let n_cur = m.normals[cur]
+        let e0 = m.adj_offsets[cur].to_u64()
+        let e1 = m.adj_offsets[cur + 1].to_u64()
+        for ei in e0..e1 {
+            let nb = m.adj_neighbors[ei].to_u64()
+            if visited[nb] { continue }
+            let n_nb = m.normals[nb]
+            if v3_dot(n_cur, n_nb) < cos_thresh {
+                continue
+            }
+            let c_nb = tri_centroid(m.verts.view_of(), m.tris[nb])
+            if min_z is .Some(lo_z) {
+                if c_nb.z < lo_z { continue }
+            }
+            if max_z is .Some(hi_z) {
+                if c_nb.z > hi_z { continue }
+            }
+            if r2_opt is .Some(r2) {
+                if v3_dist_sq(c_nb, seed) > r2 { continue }
+            }
+            if !point_in_opt_box(c_nb, bmin, bmax) {
+                continue
+            }
+            visited[nb] = true
+            queue.push(nb.to_u32())
+        }
+    }
+
+    painted
+}
+
+pub fn paint_dilate(mut m: MeshData, ext: u64, rings: u64) -> u64 {
+    ensure_adjacency(mut m)
+    let target = clamp_ext(ext)
+    let iters = std.num.clamp(rings, 1, 10)
+    let total_changed: u64 = 0
+    let nt = m.tris.len()
+    for _r in 0..iters {
+        let next = m.colors.clone()
+        for i in 0..nt {
+            if m.colors[i] == target { continue }
+            let e0 = m.adj_offsets[i].to_u64()
+            let e1 = m.adj_offsets[i + 1].to_u64()
+            for ei in e0..e1 {
+                let nb = m.adj_neighbors[ei].to_u64()
+                if m.colors[nb] == target {
+                    next[i] = target
+                    total_changed += 1
+                    break
+                }
+            }
+        }
+        m.colors = move next
+    }
+    total_changed
+}
+
+pub fn paint_erode(mut m: MeshData, ext: u64, fallback_ext: u64, rings: u64) -> u64 {
+    ensure_adjacency(mut m)
+    let target = clamp_ext(ext)
+    let fb = clamp_ext(fallback_ext)
+    let iters = std.num.clamp(rings, 1, 10)
+    let total_changed: u64 = 0
+    let nt = m.tris.len()
+    for _r in 0..iters {
+        let next = m.colors.clone()
+        for i in 0..nt {
+            if m.colors[i] != target { continue }
+            let e0 = m.adj_offsets[i].to_u64()
+            let e1 = m.adj_offsets[i + 1].to_u64()
+            for ei in e0..e1 {
+                let nb = m.adj_neighbors[ei].to_u64()
+                if m.colors[nb] != target {
+                    next[i] = fb
+                    total_changed += 1
+                    break
+                }
+            }
+        }
+        m.colors = move next
+    }
+    total_changed
+}
+
+/// Majority-vote boundary smoothing: flips isolated triangles when >=2 of their 3 edge neighbors share another color.
+pub fn paint_smooth(mut m: MeshData, rings: u64) -> u64 {
+    ensure_adjacency(mut m)
+    let iters = std.num.clamp(rings, 1, 8)
+    let total_changed: u64 = 0
+    let nt = m.tris.len()
+    for _r in 0..iters {
+        let next = m.colors.clone()
+        for i in 0..nt {
+            let cur = m.colors[i]
+            let e0 = m.adj_offsets[i].to_u64()
+            let e1 = m.adj_offsets[i + 1].to_u64()
+            let same: u64 = 0
+            let other_c: u8 = cur
+            let other_cnt: u64 = 0
+            for ei in e0..e1 {
+                let nb_c = m.colors[m.adj_neighbors[ei].to_u64()]
+                if nb_c == cur {
+                    same += 1
+                } else if other_cnt == 0 {
+                    other_c = nb_c
+                    other_cnt = 1
+                } else if nb_c == other_c {
+                    other_cnt += 1
+                }
+            }
+            if same == 0 && other_cnt >= 2 {
+                next[i] = other_c
+                total_changed += 1
+            }
+        }
+        m.colors = move next
+    }
+    total_changed
+}
+
+/// Subdivides triangles bordering a color seam (1-to-4 midpoint split) so low-poly meshes get sharper seams.
+pub fn subdivide_boundary(mut m: MeshData, passes: u64) -> u64 {
+    let iters = std.num.clamp(passes, 1, 2)
+    let added: u64 = 0
+    for _p in 0..iters {
+        ensure_adjacency(mut m)
+        let nt = m.tris.len()
+        let is_boundary: Vec<bool> = Vec.with_capacity(nt)
+        for i in 0..nt {
+            let cur = m.colors[i]
+            let diff = false
+            let e0 = m.adj_offsets[i].to_u64()
+            let e1 = m.adj_offsets[i + 1].to_u64()
+            for ei in e0..e1 {
+                if m.colors[m.adj_neighbors[ei].to_u64()] != cur {
+                    diff = true
+                    break
+                }
+            }
+            is_boundary.push(diff)
+        }
+        let mid_lut: Map<u64, u32> = Map.new()
+        let new_tris: Vec<Tri> = Vec.with_capacity(nt + nt / 8)
+        let new_colors: Vec<u8> = Vec.with_capacity(nt + nt / 8)
+
+        for i in 0..nt {
+            let t = m.tris[i]
+            let c = m.colors[i]
+            if !is_boundary[i] {
+                new_tris.push(t)
+                new_colors.push(c)
+                continue
+            }
+            let k01 = edge_key(t.v0, t.v1)
+            let m01: u32 = match mid_lut.lookup(k01) {
+                .Some(id) => id
+                .None => {
+                    let mid = v3_scale(v3_add(m.verts[t.v0.to_u64()], m.verts[t.v1.to_u64()]), 0.5)
+                    let id = m.verts.len().to_u32()
+                    m.verts.push(mid)
+                    mid_lut.insert(k01, id)
+                    id
+                }
+            }
+            let k12 = edge_key(t.v1, t.v2)
+            let m12: u32 = match mid_lut.lookup(k12) {
+                .Some(id) => id
+                .None => {
+                    let mid = v3_scale(v3_add(m.verts[t.v1.to_u64()], m.verts[t.v2.to_u64()]), 0.5)
+                    let id = m.verts.len().to_u32()
+                    m.verts.push(mid)
+                    mid_lut.insert(k12, id)
+                    id
+                }
+            }
+            let k20 = edge_key(t.v2, t.v0)
+            let m20: u32 = match mid_lut.lookup(k20) {
+                .Some(id) => id
+                .None => {
+                    let mid = v3_scale(v3_add(m.verts[t.v2.to_u64()], m.verts[t.v0.to_u64()]), 0.5)
+                    let id = m.verts.len().to_u32()
+                    m.verts.push(mid)
+                    mid_lut.insert(k20, id)
+                    id
+                }
+            }
+            new_tris.push(Tri { v0: t.v0, v1: m01, v2: m20 })
+            new_tris.push(Tri { v0: m01, v1: t.v1, v2: m12 })
+            new_tris.push(Tri { v0: m20, v1: m12, v2: t.v2 })
+            new_tris.push(Tri { v0: m01, v1: m12, v2: m20 })
+            new_colors.push(c)
+            new_colors.push(c)
+            new_colors.push(c)
+            new_colors.push(c)
+            added += 3
+        }
+        m.tris = move new_tris
+        m.colors = move new_colors
+        m.invalidate_topology()
+    }
+    added
+}
