@@ -25,6 +25,7 @@ pub fn sign_webhook_payload(secret: str, payload: str) -> Option<str> needs { cr
     } catch {
         crypto.Error.AuthFailed
         | crypto.Error.InputTooLong
+        | crypto.Error.InvalidKey
         | crypto.Error.InvalidKeyLength
         | crypto.Error.InvalidNonceLength
         | crypto.Error.InvalidSignatureLength

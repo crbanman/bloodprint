@@ -1,6 +1,6 @@
 # AGENTS.md — bloodprint
 
-`bloodprint` is a personal Bambu Lab X1C (+ AMS) 3D printing control-plane service written in **Blood `0.0.28`**, running as a systemd user service (`bloodprint.service`) on Nexus (`http://127.0.0.1:8420`, Tailscale dashboard `https://nexus.tailad2e26.ts.net:12443/`).
+`bloodprint` is a personal Bambu Lab X1C (+ AMS) 3D printing control-plane service written in **Blood `0.0.30`**, running as a systemd user service (`bloodprint.service`) on Nexus (`http://127.0.0.1:8420`, Tailscale dashboard `https://nexus.tailad2e26.ts.net:12443/`).
 
 This repository serves two roles:
 1. **Print management workspace** — Agents use the `bloodprint` MCP server and CLI here to slice, preview, start, and monitor 3D prints on the X1C.
@@ -65,7 +65,7 @@ Run `bloodprint wait --help` for full options (`--until`, `--after`, `--timeout`
 
 ## Developing `bloodprint`
 
-### Workspace Layout (Blood `0.0.28`)
+### Workspace Layout (Blood `0.0.30`)
 - `pkg/core/` — shared JSON domain types, HMS / stage / error decoders, AMS matching.
 - `pkg/printer/` — AWS-LC TLS 1.2/1.3 C shim (`x1c_tls.c`), MQTT 3.1.1 client, Bambu command encoder, `push_status` state machine, FTPS upload/listing/delete, mock printer loop.
 - `pkg/store/` — `bsqlite` SQLite 3 persistence (`data/bloodprint.db`), AES-256-GCM encrypted `PrinterConfig` (`data/master.key`), live event pub/sub.

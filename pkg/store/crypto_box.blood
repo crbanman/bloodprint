@@ -9,6 +9,7 @@ priv fn crypto_err_message(e: crypto.Error) -> str {
     match e {
         .AuthFailed => "authentication failed"
         .InputTooLong => "input too long"
+        .InvalidKey => "invalid key"
         .InvalidKeyLength => "invalid key length"
         .InvalidNonceLength => "invalid nonce length"
         .InvalidSignatureLength => "invalid signature length"
