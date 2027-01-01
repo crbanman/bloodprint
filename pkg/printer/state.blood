@@ -392,92 +392,183 @@ fn make_ams_payload(state: core.PrinterState) -> str {
     out.into_str_lossy()
 }
 
-priv fn ln_pos(x_in: f64) -> f64 {
-    if x_in <= 0.0 {
-        return 0.0
-    }
-    let ln2 = 0.6931471805599453
-    let x = x_in
-    let k: i64 = 0
-    while x > 1.5 {
-        x = x * 0.5
-        k += 1
-    }
-    while x < 0.75 {
-        x = x * 2.0
-        k -= 1
-    }
-    let y = (x - 1.0) / (x + 1.0)
-    let y2 = y * y
-    let term = y
-    let sum = y
-    term = term * y2
-    sum = sum + term / 3.0
-    term = term * y2
-    sum = sum + term / 5.0
-    term = term * y2
-    sum = sum + term / 7.0
-    term = term * y2
-    sum = sum + term / 9.0
-    (k.to_f64() * ln2) + (2.0 * sum)
+pub struct CooldownParams {
+    pub bed_temp_c: f64
+    pub target_c: f64
+    pub chamber_temp_c: f64
+    pub room_temp_c: f64 = 0.0
+    pub start_bed_temp_c: f64 = 0.0
+    pub start_chamber_temp_c: f64 = 0.0
+    pub elapsed_ms: u64 = 0
+    pub chamber_fan_pct: u64 = 0
+    pub aux_fan_pct: u64 = 0
 }
 
-/// Estimates minutes remaining until the X1C bed cools from `bed_temp_c` down to `target_c`
-/// using Newton's law of cooling (observed decay once >=2 min and >=2C drop, else X1C Textured PEI
-/// closed-chamber prior tau=26.5 min calibrated to 54C->35C in ~27 min).
-pub fn estimate_cooldown_eta_min(
-    bed_temp_c: f64,
+/// Integrates a coupled 2-node thermal model (bed + enclosed chamber -> room) until the bed
+/// reaches `target_c`, returning minutes elapsed (capped at 180 min).
+priv fn simulate_bed_cooldown_min(
+    tb0: f64,
+    tc0: f64,
+    tr: f64,
     target_c: f64,
-    chamber_temp_c: f64,
-    start_temp_c: f64,
-    elapsed_ms: u64,
-) -> Option<u64> {
-    if bed_temp_c <= 0.0 {
+    k_bc: f64,
+    k_br: f64,
+    k_cb: f64,
+    k_cr: f64,
+) -> f64 {
+    if tb0 <= target_c {
+        return 0.0
+    }
+    let tb: f64 = tb0
+    let tc: f64 = tc0
+    let t: f64 = 0.0
+    let dt: f64 = 0.25
+    while tb > target_c && t < 180.0 {
+        let prev_tb: f64 = tb
+        let d_tb: f64 = (-k_bc * (tb - tc)) - (k_br * (tb - tr))
+        let d_tc: f64 = (k_cb * (tb - tc)) - (k_cr * (tc - tr))
+        tb = tb + (d_tb * dt)
+        tc = tc + (d_tc * dt)
+        if tb <= target_c && prev_tb > tb {
+            let frac: f64 = (prev_tb - target_c) / (prev_tb - tb)
+            return t + (frac * dt)
+        }
+        t = t + dt
+    }
+    t
+}
+
+/// Estimates minutes remaining until the X1C bed cools down to `p.target_c`.
+/// Uses a coupled 2-node bed + chamber -> room thermal model (calibrated against real X1C
+/// Textured PEI cooldowns across both cool and heat-soaked chambers), adjusts for active
+/// chamber/aux fans, and blends in the observed cooling speed once >=2 min and >=2C drop
+/// have elapsed (so opening the door or high print mass adapts automatically).
+pub fn estimate_cooldown_eta_min(p: CooldownParams) -> Option<u64> {
+    if p.bed_temp_c <= 0.0 {
         return .None
     }
-    if bed_temp_c <= target_c {
+    if p.bed_temp_c <= p.target_c {
         return .Some(0)
     }
-    let ambient = if chamber_temp_c >= 15.0 && chamber_temp_c <= target_c - 3.0 {
-        chamber_temp_c
+
+    let raw_room: f64 = if p.room_temp_c >= 14.0 && p.room_temp_c <= 32.0 {
+        p.room_temp_c
     } else {
-        24.0
+        23.5
     }
-    let denom = target_c - ambient
-    if denom <= 0.5 {
-        return .Some(1)
+    let room_cap: f64 = if p.chamber_temp_c >= 10.0 && p.chamber_temp_c < raw_room {
+        p.chamber_temp_c
+    } else {
+        raw_room
     }
-    let ratio_rem = (bed_temp_c - ambient) / denom
-    if ratio_rem <= 1.0 {
-        return .Some(0)
+    let t_room: f64 = std.num.clamp(std.num.min(room_cap, p.target_c - 2.0), 14.0, 30.0)
+
+    let t_chamber: f64 = if p.chamber_temp_c >= 10.0 && p.chamber_temp_c <= 90.0 {
+        p.chamber_temp_c
+    } else {
+        let est: f64 = t_room + 8.0
+        let hi: f64 = std.num.max(t_room, p.bed_temp_c - 5.0)
+        std.num.clamp(est, t_room, hi)
     }
-    let ln_rem = ln_pos(ratio_rem)
-    let eta_min: f64 = if elapsed_ms >= 120_000 && start_temp_c - bed_temp_c >= 2.0 {
-        let ratio_obs = (start_temp_c - ambient) / (bed_temp_c - ambient)
-        let ln_obs = ln_pos(ratio_obs)
-        if ln_obs > 0.005 {
-            let elapsed_min = elapsed_ms.to_f64() / 60_000.0
-            elapsed_min * (ln_rem / ln_obs)
-        } else {
-            26.5 * ln_rem
+    let start_chamber: f64 = if p.start_chamber_temp_c >= 10.0 && p.start_chamber_temp_c <= 90.0 {
+        p.start_chamber_temp_c
+    } else {
+        t_chamber
+    }
+
+    let aux_frac: f64 = std.num.min(p.aux_fan_pct, 100).to_f64() / 100.0
+    let ch_frac: f64 = std.num.min(p.chamber_fan_pct, 100).to_f64() / 100.0
+    let k_bc: f64 = 0.062 * (1.0 + (0.6 * aux_frac))
+    let k_br: f64 = 0.014
+    let k_cb: f64 = 0.028
+    let k_cr: f64 = 0.048 * (1.0 + (1.5 * ch_frac))
+
+    let rem_prior: f64 = simulate_bed_cooldown_min(
+        p.bed_temp_c,
+        t_chamber,
+        t_room,
+        p.target_c,
+        k_bc,
+        k_br,
+        k_cb,
+        k_cr,
+    )
+
+    let eta_min: f64 = rem_prior
+    let drop: f64 = p.start_bed_temp_c - p.bed_temp_c
+    if p.elapsed_ms >= 120_000 && drop >= 2.0 {
+        let pred_so_far: f64 = simulate_bed_cooldown_min(
+            p.start_bed_temp_c,
+            start_chamber,
+            t_room,
+            p.bed_temp_c,
+            k_bc,
+            k_br,
+            k_cb,
+            k_cr,
+        )
+        if pred_so_far >= 0.5 {
+            let elapsed_min: f64 = p.elapsed_ms.to_f64() / 60_000.0
+            let obs_ratio: f64 = std.num.clamp(elapsed_min / pred_so_far, 0.25, 2.5)
+            let weight: f64 = std.num.min(1.0, drop / 8.0)
+            eta_min = rem_prior * ((1.0 - weight) + (weight * obs_ratio))
         }
-    } else {
-        26.5 * ln_rem
     }
-    let rounded = (eta_min + 0.5).to_u64()
+
+    let rounded: u64 = (eta_min + 0.5).to_u64()
     .Some(std.num.clamp(rounded, 1, 180))
 }
 
-priv fn safe_removal_temp_for(state: core.PrinterState) -> f64 {
+priv fn active_tray_material(state: core.PrinterState) -> str {
+    if state.ams_active_tray == 254 {
+        if state.external_spool is .Some(ext) {
+            if ext.present && !ext.tray_type.is_empty() {
+                return ext.tray_type.clone()
+            }
+        }
+        return ""
+    }
     if state.ams_active_tray >= 0 {
         if core.find_ams_tray(state, state.ams_active_tray.to_u64()) is .Some(t) {
-            let mat = std.text.ascii_lower_str(t.tray_type)
-            if mat.contains("abs") || mat.contains("asa") || mat.contains("pc") || mat.contains("pa") {
-                return 40.0
+            if !t.tray_type.is_empty() {
+                return t.tray_type.clone()
             }
         }
     }
-    35.0
+    ""
+}
+
+pub fn safe_removal_target_for(state: core.PrinterState) -> (f64, str) {
+    let raw = active_tray_material(state)
+    let mat_label = if !raw.is_empty() { raw } else { state.last_print_material.clone() }
+    if !mat_label.is_empty() {
+        let low = std.text.ascii_lower_str(mat_label)
+        if low.contains("abs")
+            || low.contains("asa")
+            || low.contains("pc")
+            || low.contains("pa")
+            || low.contains("nylon")
+            || low.contains("pet-cf")
+            || low.contains("ppa")
+            || low.contains("pps")
+        {
+            return (45.0, mat_label)
+        }
+        if low.contains("petg") {
+            return (40.0, mat_label)
+        }
+        if low.contains("pla") || low.contains("tpu") || low.contains("tpe") {
+            return (35.0, mat_label)
+        }
+    }
+    let peak_bed = std.num.max(state.print_peak_bed_target_c, state.bed_temp)
+    if peak_bed >= 85.0 {
+        return (45.0, mat_label)
+    }
+    if peak_bed >= 65.0 {
+        return (40.0, mat_label)
+    }
+    (35.0, mat_label)
 }
 
 pub fn merge_report_json(
@@ -650,9 +741,13 @@ pub fn merge_report_json(
         state.cooldown_active = false
         state.cooldown_started_ms = 0
         state.cooldown_start_temp_c = 0.0
+        state.cooldown_start_chamber_c = 0.0
+        state.cooldown_material = ""
         state.cooldown_eta_min = .None
         state.ready_to_remove = false
         state.cooldown_dismissed = false
+        state.last_print_material = ""
+        state.print_peak_bed_target_c = 0.0
         let label = if state.subtask_name.is_empty() { state.gcode_file.clone() } else { state.subtask_name.clone() }
         events.push(core.PrintEvent {
             seq: 0
@@ -661,6 +756,26 @@ pub fn merge_report_json(
             summary: if label.is_empty() { "Print started (${state.gcode_state})" } else { "Print started: $label" }
             payload_json: make_state_payload(state)
         })
+    }
+
+    // Track active filament material and peak bed target during print so we still know the
+    // material after the AMS retracts (ams_active_tray -> -1) right before FINISH.
+    let cur_mat = active_tray_material(state)
+    if !cur_mat.is_empty() {
+        state.last_print_material = cur_mat
+    }
+    if now_running_like && state.bed_target_temp > state.print_peak_bed_target_c {
+        state.print_peak_bed_target_c = state.bed_target_temp
+    }
+    // Learn baseline room ambient temperature when the printer is idle and cool.
+    if !now_running_like
+        && state.bed_temp > 10.0
+        && state.bed_temp <= 28.0
+        && state.chamber_temp >= 14.0
+        && state.chamber_temp <= 32.0
+    {
+        let room_est = std.num.min(state.chamber_temp, state.bed_temp + 2.0)
+        state.ambient_room_c = std.num.clamp(room_est, 14.0, 30.0)
     }
 
     if state.gcode_state == "PAUSE" && prev_gcode_state != "PAUSE" {
@@ -691,23 +806,36 @@ pub fn merge_report_json(
     }
 
     if state.gcode_state == "FINISH" && prev_gcode_state != "FINISH" && prev_gcode_state != "UNKNOWN" {
-        let target_c = safe_removal_temp_for(state)
+        let (target_c, mat_label) = safe_removal_target_for(state)
         state.cooldown_target_c = target_c
+        state.cooldown_material = mat_label.clone()
         state.cooldown_dismissed = false
         let initial_eta: Option<u64> = if state.bed_target_temp <= 0.1 && state.bed_temp > target_c {
             state.cooldown_active = true
             state.cooldown_started_ms = now_ms
             state.cooldown_start_temp_c = state.bed_temp
+            state.cooldown_start_chamber_c = state.chamber_temp
             state.ready_to_remove = false
-            let eta = estimate_cooldown_eta_min(state.bed_temp, target_c, state.chamber_temp, state.bed_temp, 0)
+            let eta = estimate_cooldown_eta_min(CooldownParams {
+                bed_temp_c: state.bed_temp
+                target_c: target_c
+                chamber_temp_c: state.chamber_temp
+                room_temp_c: state.ambient_room_c
+                start_bed_temp_c: state.bed_temp
+                start_chamber_temp_c: state.chamber_temp
+                elapsed_ms: 0
+                chamber_fan_pct: state.chamber_fan_pct
+                aux_fan_pct: state.aux_fan_pct
+            })
             state.cooldown_eta_min = eta
             eta
         } else {
             .None
         }
         let finish_base = if state.subtask_name.is_empty() { "Print finished" } else { "Print finished: ${state.subtask_name}" }
+        let mat_tag = if mat_label.is_empty() { "" } else { " [$mat_label]" }
         let finish_summary = match initial_eta {
-            .Some(m) => "$finish_base (bed ${state.bed_temp}C -> ${target_c}C, ~${m}m cooldown)"
+            .Some(m) => "$finish_base (bed ${state.bed_temp}C -> ${target_c}C$mat_tag, ~${m}m cooldown)"
             .None => finish_base
         }
         events.push(core.PrintEvent {
@@ -734,10 +862,13 @@ pub fn merge_report_json(
     // Track ongoing bed cooldown after FINISH (including across daemon restarts), unless dismissed
     if state.gcode_state == "FINISH" && state.bed_target_temp <= 0.1 && !state.cooldown_dismissed {
         if !state.cooldown_active && !state.ready_to_remove && state.bed_temp > state.cooldown_target_c {
-            state.cooldown_target_c = safe_removal_temp_for(state)
+            let (target_c, mat_label) = safe_removal_target_for(state)
+            state.cooldown_target_c = target_c
+            state.cooldown_material = mat_label
             state.cooldown_active = true
             state.cooldown_started_ms = now_ms
             state.cooldown_start_temp_c = state.bed_temp
+            state.cooldown_start_chamber_c = state.chamber_temp
         }
         if state.cooldown_active {
             if state.bed_temp > 0.0 && state.bed_temp <= state.cooldown_target_c {
@@ -753,13 +884,17 @@ pub fn merge_report_json(
                 })
             } else {
                 let elapsed = if now_ms > state.cooldown_started_ms { now_ms - state.cooldown_started_ms } else { 0 }
-                state.cooldown_eta_min = estimate_cooldown_eta_min(
-                    state.bed_temp,
-                    state.cooldown_target_c,
-                    state.chamber_temp,
-                    state.cooldown_start_temp_c,
-                    elapsed,
-                )
+                state.cooldown_eta_min = estimate_cooldown_eta_min(CooldownParams {
+                    bed_temp_c: state.bed_temp
+                    target_c: state.cooldown_target_c
+                    chamber_temp_c: state.chamber_temp
+                    room_temp_c: state.ambient_room_c
+                    start_bed_temp_c: state.cooldown_start_temp_c
+                    start_chamber_temp_c: state.cooldown_start_chamber_c
+                    elapsed_ms: elapsed
+                    chamber_fan_pct: state.chamber_fan_pct
+                    aux_fan_pct: state.aux_fan_pct
+                })
             }
         }
     }

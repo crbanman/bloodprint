@@ -442,37 +442,133 @@ test "ftps_validates_missing_file_and_redacts_secret" {
 }
 
 test "cooldown_eta_prior_and_observed_newton_cooling" {
-    // At finish (54C -> 35C, 24C ambient), prior should predict ~25-29 min.
-    let eta0 = estimate_cooldown_eta_min(54.0, 35.0, 24.0, 54.0, 0)
-    assert(eta0 is .Some(m0) && m0 >= 24 && m0 <= 30)
+    // Benchy real-world case (54C -> 35C, chamber=32C, room=23.5C) should predict ~19-23 min (NOT 53m!).
+    let eta_benchy = estimate_cooldown_eta_min(CooldownParams {
+        bed_temp_c: 54.0
+        target_c: 35.0
+        chamber_temp_c: 32.0
+        room_temp_c: 23.5
+        start_bed_temp_c: 54.0
+        start_chamber_temp_c: 32.0
+        elapsed_ms: 0
+    })
+    assert(eta_benchy is .Some(mb) && mb >= 19 && mb <= 23)
 
-    // After 10 min of cooling (54C -> 44C), observed decay should give ~12-16 min left.
-    let eta1 = estimate_cooldown_eta_min(44.0, 35.0, 24.0, 54.0, 600_000)
-    assert(eta1 is .Some(m1) && m1 >= 10 && m1 <= 20)
+    // Heat-soaked long PLA print (55C -> 35C, chamber=38C) takes longer (~23-29 min).
+    let eta_dragon = estimate_cooldown_eta_min(CooldownParams {
+        bed_temp_c: 55.0
+        target_c: 35.0
+        chamber_temp_c: 38.0
+        room_temp_c: 23.5
+        start_bed_temp_c: 55.0
+        start_chamber_temp_c: 38.0
+        elapsed_ms: 0
+    })
+    assert(eta_dragon is .Some(md) && md >= 23 && md <= 29)
+    assert(eta_dragon is .Some(md2) && eta_benchy is .Some(mb2) && md2 > mb2)
+
+    // Hot chamber ABOVE target (ABS 100C -> 45C, chamber=48C) cools smoothly without blowup.
+    let eta_abs = estimate_cooldown_eta_min(CooldownParams {
+        bed_temp_c: 100.0
+        target_c: 45.0
+        chamber_temp_c: 48.0
+        room_temp_c: 23.5
+        start_bed_temp_c: 100.0
+        start_chamber_temp_c: 48.0
+        elapsed_ms: 0
+    })
+    assert(eta_abs is .Some(ma) && ma >= 24 && ma <= 36)
+
+    // Chamber exhaust fan speeds up cooldown estimate.
+    let eta_fan = estimate_cooldown_eta_min(CooldownParams {
+        bed_temp_c: 54.0
+        target_c: 35.0
+        chamber_temp_c: 32.0
+        room_temp_c: 23.5
+        start_bed_temp_c: 54.0
+        start_chamber_temp_c: 32.0
+        elapsed_ms: 0
+        chamber_fan_pct: 100
+    })
+    assert(eta_fan is .Some(mf) && eta_benchy is .Some(mb3) && mf < mb3)
+
+    // Door opened (fast cooling: 54C -> 43C in 5 min) adapts ETA sharply downward.
+    let eta_fast = estimate_cooldown_eta_min(CooldownParams {
+        bed_temp_c: 43.0
+        target_c: 35.0
+        chamber_temp_c: 27.0
+        room_temp_c: 23.5
+        start_bed_temp_c: 54.0
+        start_chamber_temp_c: 32.0
+        elapsed_ms: 300_000
+    })
+    assert(eta_fast is .Some(mfast) && mfast >= 3 && mfast <= 8)
 
     // Already cooled -> 0 min.
-    let eta_done = estimate_cooldown_eta_min(34.5, 35.0, 24.0, 54.0, 1_500_000)
+    let eta_done = estimate_cooldown_eta_min(CooldownParams {
+        bed_temp_c: 34.5
+        target_c: 35.0
+        chamber_temp_c: 28.0
+        room_temp_c: 23.5
+        start_bed_temp_c: 54.0
+        start_chamber_temp_c: 32.0
+        elapsed_ms: 1_200_000
+    })
     assert(eta_done == .Some(0))
 
-    // Live state transition RUNNING -> FINISH should populate cooldown_eta_min & finish summary.
-    let st = core.PrinterState {
+    // Material tracking survives AMS retraction (ams_active_tray -> -1) right before FINISH!
+    let petg_st = core.PrinterState {
         connected: true
-        gcode_state: "RUNNING"
-        subtask_name: "dragon"
-        bed_temp: 55.0
-        bed_target_temp: 55.0
-        chamber_temp: 26.0
+        gcode_state: "IDLE"
+        bed_temp: 23.0
+        chamber_temp: 24.0
+        ams_units: [
+            core.AmsUnit {
+                id: 0
+                trays: [
+                    core.AmsTray { ams_id: 0, tray_id: 1, slot_index: 1, tray_type: "PETG", present: true }
+                    core.AmsTray { ams_id: 0, tray_id: 2, slot_index: 2, tray_type: "ABS", present: true }
+                ]
+            }
+        ]
     }
-    let evs = merge_report_json(
-        mut st,
-        "{\"print\":{\"gcode_state\":\"FINISH\",\"bed_temper\":54.0,\"bed_target_temper\":0.0,\"chamber_temper\":26.0}}",
+    // Idle report learns ambient room baseline (~24C).
+    let _ = merge_report_json(mut petg_st, "{\"print\":{\"bed_temper\":23.0,\"chamber_temper\":24.0}}", 100_000)
+    assert(petg_st.ambient_room_c >= 23.0 && petg_st.ambient_room_c <= 25.0)
+    // Print starts with PETG slot 1 (70C bed).
+    let _ = merge_report_json(
+        mut petg_st,
+        "{\"print\":{\"gcode_state\":\"RUNNING\",\"subtask_name\":\"bracket\",\"bed_temper\":70.0,\"bed_target_temper\":70.0,\"chamber_temper\":38.0,\"ams\":{\"tray_now\":\"1\"}}}",
+        200_000,
+    )
+    assert(petg_st.last_print_material == "PETG")
+    // AMS retracts filament right before FINISH (tray_now = 255 -> -1).
+    let _ = merge_report_json(mut petg_st, "{\"print\":{\"ams\":{\"tray_now\":\"255\"}}}", 990_000)
+    assert(petg_st.ams_active_tray == -1)
+    // FINISH arrives with ams_active_tray == -1 — must still pick PETG's 40C target!
+    let evs_petg = merge_report_json(
+        mut petg_st,
+        "{\"print\":{\"gcode_state\":\"FINISH\",\"bed_temper\":69.0,\"bed_target_temper\":0.0,\"chamber_temper\":38.0}}",
         1_000_000,
     )
-    assert(st.cooldown_active)
-    assert(st.cooldown_eta_min.is_some())
-    assert(evs.len() >= 1)
-    assert(evs[0].kind == "print.finished")
-    assert(evs[0].summary.contains("cooldown"))
+    assert(petg_st.cooldown_active)
+    assert(petg_st.cooldown_target_c == 40.0)
+    assert(petg_st.cooldown_material == "PETG")
+    assert(petg_st.cooldown_eta_min is .Some(mp) && mp >= 18 && mp <= 28)
+    assert(evs_petg.len() >= 1)
+    assert(evs_petg[0].kind == "print.finished")
+    assert(evs_petg[0].summary.contains("[PETG]"))
+
+    // Unknown material fallback uses peak bed temperature (100C -> 45C, 70C -> 40C, 55C -> 35C).
+    let abs_fb = core.PrinterState { print_peak_bed_target_c: 100.0, bed_temp: 98.0 }
+    let (t_abs, _) = safe_removal_target_for(abs_fb)
+    assert(t_abs == 45.0)
+    let petg_fb = core.PrinterState { print_peak_bed_target_c: 70.0, bed_temp: 68.0 }
+    let (t_petg, _) = safe_removal_target_for(petg_fb)
+    assert(t_petg == 40.0)
+    let pla_fb = core.PrinterState { print_peak_bed_target_c: 55.0, bed_temp: 54.0 }
+    let (t_pla, _) = safe_removal_target_for(pla_fb)
+    assert(t_pla == 35.0)
 }
 
 test "tls_ffi_compiles_and_reports_empty_host_error" {

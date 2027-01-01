@@ -45,6 +45,8 @@ pub fn PrinterHub.clear_cooldown(h: PrinterHub) {
         inner.state.cooldown_active = false
         inner.state.cooldown_started_ms = 0
         inner.state.cooldown_start_temp_c = 0.0
+        inner.state.cooldown_start_chamber_c = 0.0
+        inner.state.cooldown_material = ""
         inner.state.cooldown_eta_min = .None
         inner.state.ready_to_remove = false
         inner.state.cooldown_dismissed = true

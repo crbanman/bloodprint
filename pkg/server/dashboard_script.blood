@@ -255,8 +255,9 @@ function render() {
     byId('name').textContent = !online ? 'Printer offline' : cooling ? 'Cooling down' :
       ready ? 'Ready to remove' : p.gcode_state === 'FAILED' ? 'Print failed' :
       p.gcode_state === 'UNKNOWN' ? 'Waiting for printer' : 'Printer idle';
+    const mat = p.cooldown_material ? ' (' + p.cooldown_material + ')' : '';
     const note = !online ? 'Check connection settings' :
-      cooling ? 'Wait for the bed to cool to ' + p.cooldown_target_c + '°C before removal' +
+      cooling ? 'Wait for the bed to cool to ' + p.cooldown_target_c + '°C' + mat + ' before removal' +
         (p.cooldown_eta_min != null ? ' (~' + p.cooldown_eta_min + 'm left)' : '') :
       ready ? 'Remove print and mark plate clear' : safety.plate_clear ? 'Build plate marked clear' : 'Build plate not marked clear';
     const stage = byId('stage');

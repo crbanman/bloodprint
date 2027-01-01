@@ -99,9 +99,14 @@ pub struct PrinterState {
     pub cooldown_target_c: f64 = 35.0
     pub cooldown_started_ms: u64 = 0
     pub cooldown_start_temp_c: f64 = 0.0
+    pub cooldown_start_chamber_c: f64 = 0.0
+    pub cooldown_material: str = ""
     pub cooldown_eta_min: Option<u64> = .None
     pub ready_to_remove: bool = false
     pub cooldown_dismissed: bool = false
+    pub last_print_material: str = ""
+    pub print_peak_bed_target_c: f64 = 0.0
+    pub ambient_room_c: f64 = 0.0
     pub estimated_finish_ms: u64 = 0
     pub last_updated_ms: u64 = 0
 }
