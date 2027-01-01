@@ -113,10 +113,11 @@ class PrintViewer3D {
          vec3 n = normalize(vNorm);
          vec3 l1 = normalize(vec3(0.45, -0.55, 0.72));
          vec3 l2 = normalize(vec3(-0.65, 0.45, 0.38));
+         vec3 l3 = normalize(vec3(0.20, 0.30, -0.85));
          float d1 = max(dot(n, l1), 0.0);
          float d2 = max(dot(n, l2), 0.0);
-         float back = max(dot(-n, l1), 0.0) * 0.22;
-         float lit = clamp(0.28 + 0.58 * d1 + 0.22 * d2 + back, 0.20, 1.08);
+         float d3 = max(dot(n, l3), 0.0);
+         float lit = clamp(0.28 + 0.56 * d1 + 0.20 * d2 + 0.34 * d3, 0.22, 1.08);
          fragColor = vec4(vColor * lit, 1.0);
        }`
     );
@@ -570,14 +571,27 @@ class PrintViewer3D {
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
     const mvp = this._mvp(w / h);
+    const underBed = this.cam.el < 0;
 
-    // Draw build plate + grid
-    gl.useProgram(this.progFlat);
-    gl.uniformMatrix4fv(gl.getUniformLocation(this.progFlat, 'uMVP'), false, mvp);
-    gl.bindVertexArray(this.bedQuadVao);
-    gl.drawArrays(gl.TRIANGLES, 0, this.bedQuadCount);
-    gl.bindVertexArray(this.bedLineVao);
-    gl.drawArrays(gl.LINES, 0, this.bedLineCount);
+    const drawBed = (translucent) => {
+      gl.useProgram(this.progFlat);
+      gl.uniformMatrix4fv(gl.getUniformLocation(this.progFlat, 'uMVP'), false, mvp);
+      if (translucent) {
+        // Looking from underneath the glass/PEI plate: hide the opaque dark plate quad so the
+        // model's underside, first layer, and overhangs are 100% visible through the grid lines.
+        gl.depthMask(false);
+        gl.bindVertexArray(this.bedLineVao);
+        gl.drawArrays(gl.LINES, 0, this.bedLineCount);
+        gl.depthMask(true);
+      } else {
+        gl.bindVertexArray(this.bedQuadVao);
+        gl.drawArrays(gl.TRIANGLES, 0, this.bedQuadCount);
+        gl.bindVertexArray(this.bedLineVao);
+        gl.drawArrays(gl.LINES, 0, this.bedLineCount);
+      }
+    };
+
+    if (!underBed) drawBed(false);
 
     if (this.mode === 'model' && this.mesh) {
       gl.useProgram(this.progMesh);
@@ -603,6 +617,8 @@ class PrintViewer3D {
       gl.bindVertexArray(this.toolpath.vao);
       gl.drawArrays(gl.LINES, 0, this.toolpath.count);
     }
+
+    if (underBed) drawBed(true);
     gl.bindVertexArray(null);
   }
 }
