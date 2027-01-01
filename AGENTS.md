@@ -20,11 +20,16 @@ Use the `bloodprint` MCP tools by default:
 - `list_sd_files` / `delete_sd_file` — inspect or clean up files on the X1C SD card.
 - `printer_control` — pause, resume, stop, chamber light, speed, temps, AMS load/unload.
 
-### Slicing & Starting Prints (Strict 2-Step Safety Flow)
-1. **Slice:** Call `slice_model` with a `.stl`, `.3mf`, or `.step` path (uses headless OrcaSlicer `v2.5.5` via Docker; defaults to `Textured PEI Plate` / `55°C` for PLA). Pre-sliced `.gcode.3mf` files pass through directly.
+### Slicing, Print Craft & Starting Prints (Strict 2-Step Safety Flow)
+Read `.agents/skills/x1c-printing/SKILL.md` for full X1C slicing guidance. Core rules for this X1C (`0.4 mm` nozzle, `Textured PEI Plate`, `256×256 mm` bed):
+- **Translate creator settings for a CoreXY X1C:** Do **not** blindly apply slow bed-slinger advice (like `8 mm/s` or `0.30 mm` first layer). On Textured PEI, PLA normally runs `first_layer_height = 0.20 mm` at `30–50 mm/s` walls / `50–105 mm/s` infill (`25–35 mm/s` / `50–70 mm/s` for cautious articulated models).
+- **Avoid wasting filament & time:** Decorative/articulated models usually need `wall_loops = 2`, `top_shell_layers = 3–4`, and `10–15%` `gyroid` / `adaptivecubic` (or `lightning` for display-only); reserve `3–4` walls and `20–25%` infill for structural parts. Avoid `grid` infill on articulated print-in-place models. Remember uniform scaling multiplies filament by roughly `scale³`.
+- **Inspect post-slice `model_info` every time:** `slice_model` and `get_job_preview` return bounding box (`min_x/min_y/size`), `first_layer_time_sec`, `filament_grams`, effective `settings`, automatic X1C `advisories`, and a preview PNG. Check advisories (slow first layer, high material usage, front-left cutter zone `X<18, Y<28`, front LiDAR strip `Y<22`, AMS spool margin) and optimize before presenting to the user.
+
+1. **Slice:** Call `slice_model` with a `.stl`, `.3mf`, `.step`, or pre-sliced `.gcode.3mf` path (supports `layer_height`, `infill_pct`, `wall_loops`, `infill_pattern`, `first_layer_height`, `first_layer_speed`, `first_layer_infill_speed`, `supports`, `brim`, and `process_overrides_json`; defaults to `Textured PEI Plate` / `55°C` for PLA).
 2. **Prepare (Step 1):** Call `prepare_print` (`bed_leveling`, `flow_cali`, and `layer_inspect` all default to `true`; specify `ams_slot` to pick a spool). Review the returned thumbnail, estimated time/filament, AMS match, and any safety blockers.
 3. **Verify Plate & User Approval:** Never start a physical print without confirming the build plate is clear and having the user's approval. Call `set_plate_clear(clear: true)` only after the user confirms (or after checking the bed on camera when asked).
-4. **Start (Step 2):** Call `confirm_start_print` with the single-use `confirm_token` from `prepare_print`.
+4. **Start (Step 2):** Call `confirm_start_print` with the single-use `confirm_token` from `prepare_print`. (Large `.gcode.3mf` FTPS uploads are automatically rate-paced at `500 KiB/s` with a size-scaled timeout so X1C telemetry stays live during transfer.)
 
 ### Monitoring an Active Print (Event-Driven — No Polling Loops)
 **Do NOT write Python or bash `sleep`/polling scripts to wait for print events.**

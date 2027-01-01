@@ -20,6 +20,14 @@ fn strip_leading_slashes(s: str) -> str {
     }
 }
 
+/// Computes an FTPS upload timeout in nanoseconds scaled to `file_size_bytes`:
+/// minimum 300s (5m), scaling at ~150 KB/s worst-case throughput, capped at 1800s (30m).
+pub fn compute_ftps_timeout_ns(file_size_bytes: u64) -> u64 {
+    let extra_sec = file_size_bytes / 150_000
+    let total_sec = std.num.clamp(300 + extra_sec, 300, 1800)
+    total_sec * 1_000_000_000
+}
+
 pub fn upload_3mf_ftps(
     cfg: core.PrinterConfig,
     local_path: str,
@@ -50,8 +58,18 @@ pub fn upload_3mf_ftps(
         fail PrinterError { message: "local 3MF file not found: $local_path" }
     }
 
+    let file_size: u64 = try {
+        let st = std.sys.Fs.stat(local_path)?
+        st.len
+    } catch {
+        std.sys.IoError { .. } => 0
+    }
+    let timeout_ns = compute_ftps_timeout_ns(file_size)
+
     let url = "ftps://${cfg.host}:${cfg.ftps_port}/$clean_remote"
     let user_arg = "bblp:${cfg.access_code}"
+    // Rate-limit to 500 KiB/s so large .gcode.3mf uploads do not saturate the X1C's
+    // embedded Wi-Fi/MCU stack and starve MQTT telemetry, while aborting stalled links.
     let cmd = std.sys.Command {
         program: "curl"
         args: [
@@ -63,6 +81,12 @@ pub fn upload_3mf_ftps(
             "--insecure",
             "--connect-timeout",
             "15",
+            "--limit-rate",
+            "500K",
+            "--speed-limit",
+            "10240",
+            "--speed-time",
+            "90",
             "--user",
             user_arg,
             "-T",
@@ -72,7 +96,7 @@ pub fn upload_3mf_ftps(
         cwd: ""
         stdout: std.sys.Stream.Capture
         stderr: std.sys.Stream.Capture
-        timeout_ns: 300_000_000_000
+        timeout_ns: timeout_ns
     }
 
     let out = std.sys.Process.run_status(cmd) catch {

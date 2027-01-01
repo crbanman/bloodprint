@@ -436,6 +436,9 @@ test "ftps_validates_missing_file_and_redacts_secret" {
     }
 
     assert(redact_secret("curl error bblp:SUPERSECRET99@host", "SUPERSECRET99") == "curl error bblp:***@host")
+    assert(compute_ftps_timeout_ns(0) == 300_000_000_000)
+    assert(compute_ftps_timeout_ns(50_000_000) > 600_000_000_000)
+    assert(compute_ftps_timeout_ns(500_000_000) == 1_800_000_000_000)
 }
 
 test "tls_ffi_compiles_and_reports_empty_host_error" {

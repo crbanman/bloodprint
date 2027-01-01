@@ -2,9 +2,27 @@ namespace slicer
 
 priv struct ParsedMeta {
     estimated_time_sec: u64 = 0
+    first_layer_time_sec: u64 = 0
     filament_grams: f64 = 0.0
+    filament_meters: f64 = 0.0
+    estimated_cost: f64 = 0.0
     layer_count: u64 = 0
+    max_z_mm: f64 = 0.0
     filament_type: str = ""
+    supports_used: bool = false
+    settings: SliceSettingsSummary = SliceSettingsSummary {}
+}
+
+/// Generous ZIP decompression bounds for large Bambu/OrcaSlicer `.gcode.3mf` files
+/// (complex multi-hour models regularly exceed 64 MiB uncompressed G-code).
+pub fn threemf_zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: 4096
+        max_archive_bytes: 256 * 1024 * 1024
+        max_entry_bytes: 512 * 1024 * 1024
+        max_inflated_bytes: 768 * 1024 * 1024
+        max_inflate_bytes: 512 * 1024 * 1024
+    }
 }
 
 /// Parse an OrcaSlicer / Bambu Studio duration string such as "1h 23m 45s",
@@ -224,6 +242,19 @@ priv fn first_filament_token(raw: str) -> str {
     ""
 }
 
+priv fn parse_gcode_u64(raw: str) -> u64 {
+    let tok = first_filament_token(raw)
+    std.num.parse_u64(tok) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+priv fn parse_gcode_f64(raw: str) -> f64 {
+    let tok = first_filament_token(raw)
+    std.num.parse_f64(tok) catch { std.Malformed { .. } => 0.0 }
+}
+
 priv fn parse_gcode_comments(gcode_text: str, mut meta: ParsedMeta) {
     for line in gcode_text.lines() {
         let t = line.trim()
@@ -235,9 +266,23 @@ priv fn parse_gcode_comments(gcode_text: str, mut meta: ParsedMeta) {
             continue
         }
         let lower = std.text.ascii_lower_str(body)
-        if meta.estimated_time_sec == 0 && (lower.starts_with("estimated printing time (normal mode)") || lower.starts_with("estimated printing time")) {
+        if meta.first_layer_time_sec == 0 && lower.starts_with("estimated first layer printing time") {
             if value_after_delim(body) is .Some(v) {
                 if parse_duration_sec(v) is .Some(sec) {
+                    meta.first_layer_time_sec = sec
+                }
+            }
+        } else if meta.estimated_time_sec == 0 && (lower.starts_with("estimated printing time (normal mode)") || lower.starts_with("estimated printing time")) {
+            if value_after_delim(body) is .Some(v) {
+                if parse_duration_sec(v) is .Some(sec) {
+                    meta.estimated_time_sec = sec
+                }
+            }
+        } else if meta.estimated_time_sec == 0 && lower.contains("total estimated time:") {
+            let idx = lower.find("total estimated time:") catch { NotFound {} => std.u64.MAX }
+            if idx != std.u64.MAX {
+                let tail = body[(idx + 21)..body.len()].trim()
+                if parse_duration_sec(tail) is .Some(sec) {
                     meta.estimated_time_sec = sec
                 }
             }
@@ -248,14 +293,32 @@ priv fn parse_gcode_comments(gcode_text: str, mut meta: ParsedMeta) {
                     meta.filament_grams = g
                 }
             }
+        } else if meta.filament_meters <= 0.0 && lower.starts_with("filament used [mm]") {
+            if value_after_delim(body) is .Some(v) {
+                let mm = parse_csv_f64_sum(v)
+                if mm > 0.0 {
+                    meta.filament_meters = mm / 1000.0
+                }
+            }
+        } else if meta.estimated_cost <= 0.0 && (lower.starts_with("filament cost") || lower.starts_with("total filament cost")) {
+            if value_after_delim(body) is .Some(v) {
+                let c = parse_csv_f64_sum(v)
+                if c > 0.0 {
+                    meta.estimated_cost = c
+                }
+            }
         } else if meta.layer_count == 0 && (lower.starts_with("total layer number") || lower.starts_with("total layers count")) {
             if value_after_delim(body) is .Some(v) {
-                let layers = std.num.parse_u64(v) catch {
-                    std.Malformed { .. } => 0
-                    std.Overflow { .. } => 0
-                }
+                let layers = parse_gcode_u64(v)
                 if layers > 0 {
                     meta.layer_count = layers
+                }
+            }
+        } else if meta.max_z_mm <= 0.0 && lower.starts_with("max_z_height") {
+            if value_after_delim(body) is .Some(v) {
+                let z = parse_gcode_f64(v)
+                if z > 0.0 {
+                    meta.max_z_mm = z
                 }
             }
         } else if meta.filament_type.is_empty() && lower.starts_with("filament_type") {
@@ -263,6 +326,71 @@ priv fn parse_gcode_comments(gcode_text: str, mut meta: ParsedMeta) {
                 let tok = first_filament_token(v)
                 if !tok.is_empty() {
                     meta.filament_type = tok
+                }
+            }
+        } else if lower.starts_with("layer_height =") || lower.starts_with("layer_height=") {
+            if value_after_delim(body) is .Some(v) {
+                let f = parse_gcode_f64(v)
+                if f > 0.0 { meta.settings.layer_height_mm = f }
+            }
+        } else if lower.starts_with("initial_layer_print_height") {
+            if value_after_delim(body) is .Some(v) {
+                let f = parse_gcode_f64(v)
+                if f > 0.0 { meta.settings.first_layer_height_mm = f }
+            }
+        } else if lower.starts_with("wall_loops") {
+            if value_after_delim(body) is .Some(v) {
+                let u = parse_gcode_u64(v)
+                if u > 0 { meta.settings.wall_loops = u }
+            }
+        } else if lower.starts_with("top_shell_layers") {
+            if value_after_delim(body) is .Some(v) {
+                meta.settings.top_shell_layers = parse_gcode_u64(v)
+            }
+        } else if lower.starts_with("bottom_shell_layers") {
+            if value_after_delim(body) is .Some(v) {
+                meta.settings.bottom_shell_layers = parse_gcode_u64(v)
+            }
+        } else if lower.starts_with("sparse_infill_density") {
+            if value_after_delim(body) is .Some(v) {
+                let trimmed = v.trim()
+                if !trimmed.is_empty() { meta.settings.infill_density = trimmed }
+            }
+        } else if lower.starts_with("sparse_infill_pattern") {
+            if value_after_delim(body) is .Some(v) {
+                let trimmed = v.trim()
+                if !trimmed.is_empty() { meta.settings.infill_pattern = trimmed }
+            }
+        } else if lower.starts_with("initial_layer_speed") {
+            if value_after_delim(body) is .Some(v) {
+                let f = parse_gcode_f64(v)
+                if f > 0.0 { meta.settings.first_layer_speed_mms = f }
+            }
+        } else if lower.starts_with("initial_layer_infill_speed") {
+            if value_after_delim(body) is .Some(v) {
+                let f = parse_gcode_f64(v)
+                if f > 0.0 { meta.settings.first_layer_infill_speed_mms = f }
+            }
+        } else if lower.starts_with("outer_wall_speed") {
+            if value_after_delim(body) is .Some(v) {
+                let f = parse_gcode_f64(v)
+                if f > 0.0 { meta.settings.outer_wall_speed_mms = f }
+            }
+        } else if lower.starts_with("brim_type") {
+            if value_after_delim(body) is .Some(v) {
+                let trimmed = v.trim()
+                if !trimmed.is_empty() { meta.settings.brim_type = trimmed }
+            }
+        } else if lower.starts_with("curr_bed_type") {
+            if value_after_delim(body) is .Some(v) {
+                let trimmed = v.trim()
+                if !trimmed.is_empty() { meta.settings.plate_type = trimmed }
+            }
+        } else if lower.starts_with("enable_support") {
+            if value_after_delim(body) is .Some(v) {
+                let tv = v.trim()
+                if tv == "1" || tv == "true" {
+                    meta.supports_used = true
                 }
             }
         }
@@ -287,7 +415,7 @@ pub fn inspect_3mf(
     let raw = std.sys.Fs.read(path) catch {
         err => fail io_err("failed to read 3mf archive", err)
     }
-    let opts = zip.Options.default()
+    let opts = threemf_zip_options()
     let archive = zip.Archive.from_bytes_with(raw.view_of(), opts) catch {
         err => fail SlicerError { message: "failed to parse 3mf zip archive ($path): ${std.text.show(err)}" }
     }
@@ -421,26 +549,89 @@ pub fn ensure_job_thumbnail(
 }
 
 @derive(std.Json)
+pub struct SliceSettingsSummary {
+    pub layer_height_mm: f64 = 0.0
+    pub first_layer_height_mm: f64 = 0.0
+    pub wall_loops: u64 = 0
+    pub top_shell_layers: u64 = 0
+    pub bottom_shell_layers: u64 = 0
+    pub infill_density: str = ""
+    pub infill_pattern: str = ""
+    pub first_layer_speed_mms: f64 = 0.0
+    pub first_layer_infill_speed_mms: f64 = 0.0
+    pub outer_wall_speed_mms: f64 = 0.0
+    pub brim_type: str = ""
+    pub plate_type: str = ""
+}
+
+@derive(std.Json)
 pub struct ModelInfo {
     pub size_x_mm: f64 = 0.0
     pub size_y_mm: f64 = 0.0
     pub size_z_mm: f64 = 0.0
+    pub min_x_mm: f64 = 0.0
+    pub max_x_mm: f64 = 0.0
+    pub min_y_mm: f64 = 0.0
+    pub max_y_mm: f64 = 0.0
     pub layer_count: u64 = 0
     pub plate_count: u64 = 1
     pub supports_used: bool = false
     pub filament_type: str = "PLA"
     pub filament_grams: f64 = 0.0
+    pub filament_meters: f64 = 0.0
+    pub estimated_cost: f64 = 0.0
     pub estimated_time_sec: u64 = 0
+    pub first_layer_time_sec: u64 = 0
+    pub settings: SliceSettingsSummary = SliceSettingsSummary {}
+    pub advisories: Vec<str> = []
 }
 
-/// Parses bounding dimensions (mm), layer count, supports usage, and slice stats from a `.gcode.3mf`.
+/// Evaluates X1C-specific sanity advisories from parsed slice metrics and effective settings so
+/// agents catch slow first layers, heavy filament usage, or bed exclusion overlap before printing.
+pub fn build_x1c_advisories(info: ModelInfo, has_bounds: bool) -> Vec<str> {
+    let notes: Vec<str> = []
+    let s = info.settings
+
+    if info.first_layer_time_sec > 900 || (s.first_layer_speed_mms > 0.0 && s.first_layer_speed_mms < 20.0) {
+        let mins = info.first_layer_time_sec / 60
+        notes.push(
+            "Slow first layer (${mins}m, initial_layer_speed=${s.first_layer_speed_mms} mm/s, infill=${s.first_layer_infill_speed_mms} mm/s): Bambu X1C on Textured PEI normally runs 30-50 mm/s walls / 50-105 mm/s infill (even cautious articulated prints rarely need below 25 mm/s).",
+        )
+    }
+    if s.first_layer_height_mm > 0.24 {
+        notes.push(
+            "Thick first layer (${s.first_layer_height_mm} mm): on an X1C 0.4mm nozzle, 0.20mm is standard; thicker first layers can increase elephant's foot and fuse tight print-in-place joints.",
+        )
+    }
+    if info.filament_grams >= 150.0 {
+        notes.push(
+            "High filament usage (${info.filament_grams}g): review wall_loops=${s.wall_loops}, top_shell_layers=${s.top_shell_layers}, infill=${s.infill_density} ${s.infill_pattern} — decorative/articulated models usually only need 2 walls, 3-4 top layers, and 10-15% gyroid or lightning infill.",
+        )
+    }
+    if info.estimated_time_sec >= 28_800 {
+        let hrs = info.estimated_time_sec / 3600
+        notes.push("Long print (~${hrs}h+): confirm duration with the user or check if lighter settings / 0.20mm Standard save hours.")
+    }
+    if has_bounds && info.min_x_mm < 18.0 && info.min_y_mm < 28.0 {
+        notes.push("Footprint approaches X1C front-left cutter exclusion zone (min_x=${info.min_x_mm}mm, min_y=${info.min_y_mm}mm; keep clear of X<18, Y<28).")
+    } else if has_bounds && info.min_y_mm < 22.0 {
+        notes.push("Footprint nears X1C front calibration/LiDAR purge strip (min_y=${info.min_y_mm}mm; front edge is also outside the chamber camera view).")
+    }
+    if !s.plate_type.is_empty() && !s.plate_type.contains("Textured PEI") {
+        notes.push("Sliced for '${s.plate_type}' instead of 'Textured PEI Plate' — verify the installed plate or X1C plate check may pause.")
+    }
+    notes
+}
+
+/// Parses bounding dimensions (mm), layer count, supports usage, effective settings, first-layer
+/// time, and X1C advisories from a `.gcode.3mf`.
 pub fn inspect_model_info(
     path: str,
 ) -> ModelInfo needs { std.sys.Fs } fails { SlicerError } {
     let raw = std.sys.Fs.read(path) catch {
         err => fail io_err("failed to read 3mf archive", err)
     }
-    let opts = zip.Options.default()
+    let opts = threemf_zip_options()
     let archive = zip.Archive.from_bytes_with(raw.view_of(), opts) catch {
         err => fail SlicerError { message: "failed to parse 3mf zip archive ($path): ${std.text.show(err)}" }
     }
@@ -478,38 +669,59 @@ pub fn inspect_model_info(
     let size_x: f64 = 0.0
     let size_y: f64 = 0.0
     let size_z: f64 = 0.0
+    let min_x: f64 = 0.0
+    let max_x: f64 = 0.0
+    let min_y: f64 = 0.0
+    let max_y: f64 = 0.0
+    let has_bounds = false
     if !gcode_entry.is_empty() {
         let gcode_res = try archive.bytes(gcode_entry, opts)
         if gcode_res is .Ok(gcode_bytes) && !gcode_bytes.is_empty() {
             let text = decode_gcode_comment_window(gcode_bytes.view_of())
             parse_gcode_comments(text, mut meta)
+            if meta.supports_used {
+                supports_used = true
+            }
             let full_gcode = std.text.from_utf8_lossy(gcode_bytes.view_of())
-            let tp = parse_gcode_toolpath(full_gcode)
+            let tp = parse_gcode_bounds(full_gcode)
             if tp.has_bounds {
+                has_bounds = true
+                min_x = tp.min_x
+                max_x = tp.max_x
+                min_y = tp.min_y
+                max_y = tp.max_y
                 size_x = std.num.max(0.0, tp.max_x - tp.min_x)
                 size_y = std.num.max(0.0, tp.max_y - tp.min_y)
                 size_z = std.num.max(0.0, tp.max_z)
+            } else if meta.max_z_mm > 0.0 {
+                size_z = meta.max_z_mm
             }
-            if !supports_used {
-                for seg in tp.segs {
-                    if seg.kind == KIND_SUPPORT {
-                        supports_used = true
-                        break
-                    }
-                }
+            if tp.supports_used {
+                supports_used = true
             }
         }
     }
 
-    ModelInfo {
+    let info = ModelInfo {
         size_x_mm: size_x
         size_y_mm: size_y
         size_z_mm: size_z
+        min_x_mm: min_x
+        max_x_mm: max_x
+        min_y_mm: min_y
+        max_y_mm: max_y
         layer_count: meta.layer_count
         plate_count: if gcode_plates > 0 { gcode_plates } else { 1 }
         supports_used: supports_used
         filament_type: if meta.filament_type.is_empty() { "PLA" } else { meta.filament_type }
         filament_grams: meta.filament_grams
+        filament_meters: meta.filament_meters
+        estimated_cost: meta.estimated_cost
         estimated_time_sec: meta.estimated_time_sec
+        first_layer_time_sec: meta.first_layer_time_sec
+        settings: meta.settings
+        advisories: []
     }
+    info.advisories = build_x1c_advisories(info, has_bounds)
+    info
 }

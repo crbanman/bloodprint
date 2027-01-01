@@ -222,8 +222,8 @@ pub fn serve_http(
                 port: cfg.bind_port.to_u16()
                 tick_ms: .Some(50)
                 config: http.Config {
-                    // Allow up to 64 MiB model uploads (.stl / .3mf).
-                    max_body: 64 * 1024 * 1024
+                    // Allow up to 192 MiB model / pre-sliced .gcode.3mf uploads.
+                    max_body: 192 * 1024 * 1024
                 }
             }
             let (bound, handle) = http.BoundServer.bind(move server_cfg)?

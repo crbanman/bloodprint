@@ -117,6 +117,12 @@ pub struct SliceOptions {
     pub filament_profile: str = "Bambu PLA Basic @BBL X1C"
     pub layer_height: Option<f64> = .None
     pub infill_pct: Option<u64> = .None
+    pub wall_loops: Option<u64> = .None
+    pub infill_pattern: Option<str> = .None
+    pub first_layer_height: Option<f64> = .None
+    pub first_layer_speed: Option<f64> = .None
+    pub first_layer_infill_speed: Option<f64> = .None
+    pub process_overrides_json: Option<str> = .None
     pub supports: bool = false
     pub brim: bool = false
     pub plate_type: str = "Textured PEI Plate"

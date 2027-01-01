@@ -30,6 +30,7 @@ priv struct ParsedToolpath {
     pub min_z: f64
     pub max_z: f64
     pub has_bounds: bool
+    pub supports_used: bool
 }
 
 priv fn parse_axis_after(line: str, axis: u8) -> Option<f64> {
@@ -80,6 +81,14 @@ priv fn classify_feature_comment(line: str, current: u8) -> u8 {
 }
 
 priv fn parse_gcode_toolpath(gcode: str) -> ParsedToolpath {
+    parse_gcode_toolpath_opts(gcode, true)
+}
+
+priv fn parse_gcode_bounds(gcode: str) -> ParsedToolpath {
+    parse_gcode_toolpath_opts(gcode, false)
+}
+
+priv fn parse_gcode_toolpath_opts(gcode: str, collect_segs: bool) -> ParsedToolpath {
     let has_layer_marker = gcode.contains("; LAYER_CHANGE") || gcode.contains("; CHANGE_LAYER")
     let in_layers = !has_layer_marker
 
@@ -91,7 +100,15 @@ priv fn parse_gcode_toolpath(gcode: str) -> ParsedToolpath {
     let cur_e: f64 = 0.0
     let kind: u8 = KIND_WALL
 
-    let raw_segs: Vec<GcodeSeg> = Vec.with_capacity(4096)
+    let len = gcode.len()
+    // Pre-stride very large (>20 MiB) G-code files so preview rendering stays bounded in RAM.
+    let pre_stride: u64 = if collect_segs && len > 20_000_000 {
+        (len / 8_000_000) + 1
+    } else {
+        1
+    }
+    let seg_counter: u64 = 0
+    let raw_segs: Vec<GcodeSeg> = if collect_segs { Vec.with_capacity(4096) } else { [] }
     let min_x: f64 = 10000.0
     let max_x: f64 = -10000.0
     let min_y: f64 = 10000.0
@@ -99,8 +116,8 @@ priv fn parse_gcode_toolpath(gcode: str) -> ParsedToolpath {
     let min_z: f64 = 10000.0
     let max_z: f64 = -10000.0
     let has_bounds = false
+    let supports_used = false
 
-    let len = gcode.len()
     let pos: u64 = 0
     while pos < len {
         let nl = pos
@@ -207,15 +224,23 @@ priv fn parse_gcode_toolpath(gcode: str) -> ParsedToolpath {
             if cur_z > max_z { max_z = cur_z }
             if nz > max_z { max_z = nz }
 
-            raw_segs.push(GcodeSeg {
-                x0: cur_x
-                y0: cur_y
-                z0: cur_z
-                x1: nx
-                y1: ny
-                z1: nz
-                kind: kind
-            })
+            if kind == KIND_SUPPORT {
+                supports_used = true
+            }
+            if collect_segs {
+                if pre_stride <= 1 || (seg_counter % pre_stride) == 0 {
+                    raw_segs.push(GcodeSeg {
+                        x0: cur_x
+                        y0: cur_y
+                        z0: cur_z
+                        x1: nx
+                        y1: ny
+                        z1: nz
+                        kind: kind
+                    })
+                }
+                seg_counter += 1
+            }
         }
 
         cur_x = nx
@@ -246,6 +271,7 @@ priv fn parse_gcode_toolpath(gcode: str) -> ParsedToolpath {
         min_z: min_z
         max_z: max_z
         has_bounds: has_bounds
+        supports_used: supports_used
     }
 }
 

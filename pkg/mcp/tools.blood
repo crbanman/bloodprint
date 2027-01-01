@@ -130,6 +130,12 @@ priv struct SliceModelArgs {
     pub filament_profile: Option<str> = .None
     pub layer_height: Option<f64> = .None
     pub infill_pct: Option<u64> = .None
+    pub wall_loops: Option<u64> = .None
+    pub infill_pattern: Option<str> = .None
+    pub first_layer_height: Option<f64> = .None
+    pub first_layer_speed: Option<f64> = .None
+    pub first_layer_infill_speed: Option<f64> = .None
+    pub process_overrides_json: Option<str> = .None
     pub supports: Option<bool> = .None
     pub brim: Option<bool> = .None
     pub name: Option<str> = .None
@@ -199,7 +205,7 @@ pub fn build_session_config() -> mcp.Session.Config {
     let base = mcp.Session.Config.new("bloodprint", core.version())
     mcp.Session.Config {
         instructions: .Some(
-            "Bloodprint Bambu Lab X1C 3D printing service. Inspect live printer state with get_status, get_ams, get_camera_snapshot, list_jobs, get_job_preview, and get_events. Starting a print is a strict 2-step flow: call prepare_print first (bed_leveling, flow_cali, and layer_inspect default true) to inspect AMS match, safety blockers, and thumbnail, confirm the build plate is clear with the user (or camera) before calling set_plate_clear, then call confirm_start_print with the single-use confirm_token. To monitor an active print, DO NOT write Python/bash sleep loops: run `bloodprint wait --until print.first_layer_done,print.finished,print.ready_to_remove,print.paused,print.failed,hms.alert --json` as a single background shell command (it streams live SSE events with auto-reconnect) and end your turn to wake on exit. If the shell runner terminates `bloodprint wait` externally (exit 143), check get_status, get_events(after_seq=<last_seq>), and get_camera_snapshot, then restart `bloodprint wait --until ... --after <latest_seq> --json`.",
+            "Bloodprint Bambu Lab X1C 3D printing service (0.4mm nozzle, Textured PEI Plate, 256x256mm bed, AMS). Inspect live printer state with get_status, get_ams, get_camera_snapshot, list_jobs, get_job_preview, and get_events. When slicing via slice_model, always review the returned model_info (first_layer_time_sec, filament_grams vs AMS remaining, effective settings, footprint bounds, and X1C advisories) before presenting to the user: on an X1C Textured PEI plate, keep first_layer_height=0.20mm and first_layer_speed 25-50 mm/s (never slow bed-slinger 8 mm/s defaults), and use 2 walls + 10-15% gyroid/adaptivecubic/lightning for decorative or articulated prints. Starting a print is a strict 2-step flow: call prepare_print first (bed_leveling, flow_cali, and layer_inspect default true) to inspect AMS match, safety blockers, and thumbnail, confirm the build plate is clear with the user (or camera) before calling set_plate_clear, then call confirm_start_print with the single-use confirm_token. To monitor an active print, DO NOT write Python/bash sleep loops: run `bloodprint wait --until print.first_layer_done,print.finished,print.ready_to_remove,print.paused,print.failed,hms.alert --json` as a single background shell command (SSE-backed with auto-reconnect) and end your turn to wake on exit. If the shell runner terminates `bloodprint wait` externally (exit 143), check get_status, get_events(after_seq=<last_seq>), and get_camera_snapshot, then restart `bloodprint wait --until ... --after <latest_seq> --json`.",
         ),
         resource_changes: .Notify,
         modern_subscriptions: true,
@@ -313,8 +319,8 @@ pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
         )?,
         make_tool(
             "slice_model",
-            "Slice a 3D model (.stl or .3mf) via OrcaSlicer, save a PrintJob in the store, append a job.updated event, and return the PrintJob JSON.",
-            r#"{"type":"object","properties":{"input_path":{"type":"string","description":"Path to the input .stl or .3mf model file."},"printer_profile":{"type":"string","description":"OrcaSlicer printer profile name."},"process_profile":{"type":"string","description":"OrcaSlicer process profile name."},"filament_profile":{"type":"string","description":"OrcaSlicer filament profile name."},"layer_height":{"type":"number","description":"Optional layer height override in mm."},"infill_pct":{"type":"integer","minimum":0,"maximum":100,"description":"Optional sparse infill percentage."},"supports":{"type":"boolean","description":"Enable support structures (default false)."},"brim":{"type":"boolean","description":"Enable outer brim (default false)."},"name":{"type":"string","description":"Optional friendly job name."}},"required":["input_path"],"additionalProperties":false}"#,
+            "Slice a 3D model (.stl, .3mf, or .step) via OrcaSlicer — or import a pre-sliced .gcode.3mf — save a PrintJob, and return the job JSON, full post-slice ModelInfo (dimensions, first-layer time, effective speed/wall/infill settings, X1C advisories), and preview image.",
+            r#"{"type":"object","properties":{"input_path":{"type":"string","description":"Path to the input .stl, .3mf, .step, or pre-sliced .gcode.3mf file."},"printer_profile":{"type":"string","description":"OrcaSlicer printer profile name."},"process_profile":{"type":"string","description":"OrcaSlicer process profile name (default '0.20mm Standard @BBL X1C')."},"filament_profile":{"type":"string","description":"OrcaSlicer filament profile name (default 'Bambu PLA Basic @BBL X1C')."},"layer_height":{"type":"number","description":"Optional layer height override in mm."},"infill_pct":{"type":"integer","minimum":0,"maximum":100,"description":"Optional sparse infill percentage (e.g. 10-15 for decorative/articulated models)."},"wall_loops":{"type":"integer","minimum":1,"maximum":12,"description":"Optional wall loop count (2 is typical for decorative/articulated models; 3-4 for functional parts)."},"infill_pattern":{"type":"string","description":"Optional sparse infill pattern (e.g. gyroid, cubic, adaptivecubic, lightning, grid)."},"first_layer_height":{"type":"number","description":"Optional first-layer height in mm (X1C 0.4mm standard is 0.20mm)."},"first_layer_speed":{"type":"number","description":"Optional first-layer perimeter speed in mm/s (X1C Textured PEI standard is 50; cautious articulated 25-35)."},"first_layer_infill_speed":{"type":"number","description":"Optional first-layer infill speed in mm/s (X1C Textured PEI standard is 105; cautious articulated 45-60)."},"process_overrides_json":{"type":"string","description":"Optional JSON object string of additional OrcaSlicer process profile overrides (e.g. '{\"top_shell_layers\":\"4\",\"bottom_shell_layers\":\"3\"}')."},"supports":{"type":"boolean","description":"Enable support structures (default false)."},"brim":{"type":"boolean","description":"Enable outer brim (default false)."},"name":{"type":"string","description":"Optional friendly job name."}},"required":["input_path"],"additionalProperties":false}"#,
             false,
             false,
             false,
@@ -794,6 +800,12 @@ priv fn handle_tool_slice_model(
         },
         layer_height: args.layer_height,
         infill_pct: args.infill_pct,
+        wall_loops: args.wall_loops,
+        infill_pattern: args.infill_pattern,
+        first_layer_height: args.first_layer_height,
+        first_layer_speed: args.first_layer_speed,
+        first_layer_infill_speed: args.first_layer_infill_speed,
+        process_overrides_json: args.process_overrides_json,
         supports: args.supports ?? false,
         brim: args.brim ?? false,
         plate_type: defaults.plate_type,
@@ -870,7 +882,27 @@ priv fn handle_tool_slice_model(
         store.StoreError { .. } => false
     }
 
-    structured_ok(job)
+    let info: Option<slicer.ModelInfo> = if !job.sliced_3mf_path.is_empty() {
+        try {
+            .Some(slicer.inspect_model_info(job.sliced_3mf_path)?)
+        } catch {
+            slicer.SlicerError { .. } => .None
+        }
+    } else {
+        .None
+    }
+    let result = structured_ok(JobPreviewOutput {
+        job: job.clone()
+        model_info: info
+    })
+    if ensure_and_read_job_thumbnail(cfg, st, job) is .Some((bytes, mime)) {
+        let b64 = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+        result.content.push(mcp.Content.Image {
+            data_base64: move b64,
+            mime_type: mime,
+        })
+    }
+    result
 }
 
 priv fn handle_tool_prepare_print(

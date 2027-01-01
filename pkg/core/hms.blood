@@ -60,8 +60,15 @@ pub fn decode_hms(attr: u64, code: u64) -> HmsAlert {
         "0700_2000_0002_0004" => "AMS failed to feed filament into toolhead"
         "0700_2100_0002_0001" => "AMS failed to pull back filament"
         "0700_4000_0002_0002" => "AMS assist motor overloaded"
+        "0C00_0100_0001_0001" => "Micro LiDAR calibration failed; check lens or lighting"
+        "0C00_0100_0001_0004" => "Micro LiDAR lens may be dirty; clean lens"
+        "0C00_0100_0002_0001" => "Micro LiDAR camera calibration warning"
+        "0C00_0200_0002_0001" => "Build plate localization marker not recognized"
         "0C00_0300_0002_0001" => "Spaghetti defect detected by AI camera"
+        "0C00_0300_0002_0002" => "Possible first-layer or spaghetti defect detected by AI camera"
         "0C00_0300_0002_0008" => "First layer inspection detected a defect"
+        "0C00_0300_0003_0001" => "First-layer inspection completed with minor surface notice"
+        "0C00_0300_0003_000B" => "Micro LiDAR first-layer inspection notice (routine vision check)"
         _ => "HMS alert $code_str ($module / $severity)"
     }
     HmsAlert {

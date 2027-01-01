@@ -606,7 +606,7 @@ pub fn merge_report_json(
         })
     }
 
-    if state.gcode_state == "FINISH" && prev_gcode_state != "FINISH" {
+    if state.gcode_state == "FINISH" && prev_gcode_state != "FINISH" && prev_gcode_state != "UNKNOWN" {
         let target_c = safe_removal_temp_for(state)
         state.cooldown_target_c = target_c
         state.cooldown_dismissed = false
@@ -652,7 +652,7 @@ pub fn merge_report_json(
         }
     }
 
-    if state.gcode_state == "FAILED" && prev_gcode_state != "FAILED" {
+    if state.gcode_state == "FAILED" && prev_gcode_state != "FAILED" && prev_gcode_state != "UNKNOWN" {
         events.push(core.PrintEvent {
             seq: 0
             kind: "print.failed"

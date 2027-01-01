@@ -6,6 +6,12 @@ test "hms_format_and_decode" {
     assert(alert.module == "ams")
     assert(alert.severity == "serious")
     assert(alert.message.contains("feed filament"))
+
+    let lidar = decode_hms(0x0C00_0300, 0x0003_000B)
+    assert(lidar.code_str == "0C00_0300_0003_000B")
+    assert(lidar.module == "vision")
+    assert(lidar.severity == "common")
+    assert(lidar.message.contains("Micro LiDAR"))
 }
 
 test "ams_match_finds_pla_slot" {
